@@ -268,6 +268,7 @@ extension Store {
 
     /// 整個框搬到另一組（拖掛件列到組標題上）
     func moveBundle(_ b: UUID, toGroup g: UUID) {
+        if isVocabSaveProtected && isInVocabGroup(g) { return }
         // 不走 move(_:toGroup:)：一段一段搬的時候，先搬的會因為「跟框裡其他段不同組」被踢出框
         let frames = windowFrames   // 取過名字的 Window 的框：成員的 bundle 是 nil，要靠這個才找得到
         for i in conversations.indices where !conversations[i].isGadget && (conversations[i].bundle == b || frames[conversations[i].id]?.window == b) {

@@ -1,11 +1,30 @@
 import Foundation
 
-// 換模型交接：換到另一家（Claude ↔ Gemini／Codex／Copilot／本機／Apple，紀錄檔不同）時，
-// 把前一段的紀錄整理成精簡文字——只留使用者和 AI 說的話，工具輸出、思考、codenv 自己附的那幾行都拿掉。
+// 換模型交接：換到另一家（Claude ↔ Gemini／Codex／Copilot／本機，紀錄檔不同）時，
+// 把前一段的紀錄整理成精簡文字——保留雙方對話與重要工具摘要，拿掉思考與舊交接。
 // 最近的一段直接附在下一則訊息裡（新模型不用先讀檔就接得上），全文存成一個檔，需要時再讀。
 // 同一家換模型（Opus ↔ Sonnet）紀錄是同一份，不會走到這裡。
 
 enum ModelCarry {
+    struct Pending: Codable {
+        let source: URL
+        let name: String?
+        let forced: Bool
+        let jobs: [String]
+
+        func switched(to destination: URL?, adding newJobs: [String]) -> Pending? {
+            // 跨次切換只補新增的工作，同一批內同名的不同程序仍分別保留。
+            var unmatched = jobs
+            var merged = jobs
+            for job in newJobs {
+                if let i = unmatched.firstIndex(of: job) { unmatched.remove(at: i) }
+                else { merged.append(job) }
+            }
+            if source == destination && merged.isEmpty { return nil }
+            return Pending(source: source, name: name, forced: forced, jobs: merged)
+        }
+    }
+
     /// 全文放哪：Application Support/AI 工作台/carry（不放專案資料夾，免得弄髒使用者的 repo）；測試 App 放 --state-dir 裡
     static let dir: URL = {
         let a = CommandLine.arguments
@@ -53,7 +72,8 @@ enum ModelCarry {
     static func turns(text data: String) -> [(user: Bool, text: String)] {
         var out: [(Bool, String)] = []
         for line in data.split(separator: "\n") {
-            guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+            guard line.contains("\"message\""), line.contains("\"user\"") || line.contains("\"assistant\""),
+                  let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let type = o["type"] as? String, type == "user" || type == "assistant",
                   o["isMeta"] as? Bool != true, o["isReplay"] as? Bool != true,
                   o["isCompactSummary"] as? Bool != true,   // 自動壓縮的摘要不是的話（前面的原文都還在紀錄裡）
@@ -66,7 +86,7 @@ enum ModelCarry {
             }
             var text = parts.joined(separator: "\n")
             if type == "user" {
-                if text.hasPrefix("<local-command") || text.hasPrefix("<command-") { continue }
+                if text.hasPrefix("<task-notification") || text.hasPrefix("<local-command") || text.hasPrefix("<command-") { continue }
                 // codenv 自己附的：程式碼區的位置、上一次的交接
                 for m in ["\n\n" + marker, "\n\n" + codeLabMarker, "\n\n" + ChatSession.nameMarker, "\n\n" + QuoteText.marker] { if let r = text.range(of: m) { text = String(text[..<r.lowerBound]) } }
             }
@@ -86,50 +106,37 @@ enum ModelCarry {
     }
 
     static func files(text data: String, max: Int = 40) -> [(path: String, edited: Bool)] {
-        var order: [String] = [], edited: Set<String> = []
-        for line in data.split(separator: "\n") where line.contains("\"tool_use\"") {
-            guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                  let blocks = (o["message"] as? [String: Any])?["content"] as? [[String: Any]] else { continue }
-            for b in blocks where b["type"] as? String == "tool_use" {
-                let name = (b["name"] as? String ?? "").lowercased()
-                let input = b["input"] as? [String: Any] ?? [:]
-                let fileTool = name.contains("read") || name.contains("edit") || name.contains("write")
-                guard let p = (input["file_path"] ?? input["notebook_path"] ?? (fileTool ? input["path"] : nil)) as? String, !p.isEmpty else { continue }
-                order.removeAll { $0 == p }; order.append(p)
-                if name.contains("edit") || name.contains("write") { edited.insert(p) }
-            }
-        }
-        return order.suffix(max).map { ($0, edited.contains($0)) }
+        Summary(data).files(max: max)
     }
 
     static func renderFiles(_ fs: [(path: String, edited: Bool)]) -> String {
-        fs.map { "- \($0.path)（\($0.edited ? "改過" : "讀過")）" }.joined(separator: "\n")
+        fs.map { "- \(redact($0.path))（\($0.edited ? "改過" : "讀過")）" }.joined(separator: "\n")
     }
 
     private static let genLock = NSLock()
     nonisolated(unsafe) private static var generations: [UUID: Int] = [:]
     /// 換代和同步寫檔在同一把鎖裡：背景那邊「比對代數＋寫檔」也在這把鎖，所以不會有舊一代的內容在新一代寫完之後才落地
-    private static func bumpAndWrite(_ s: UUID, name: String, turns: [(user: Bool, text: String)], files: [(path: String, edited: Bool)], to f: URL, partial: Bool) -> (Int, Bool) {
+    private static func bumpAndWrite(_ s: UUID, name: String, turns: [(user: Bool, text: String)], files: [(path: String, edited: Bool)], to f: URL, partial: Bool, header: String = "") -> (Int, Bool) {
         genLock.lock(); defer { genLock.unlock() }
         let g = (generations[s] ?? 0) + 1; generations[s] = g
-        return (g, writeDoc(name: name, turns: turns, files: files, to: f, partial: partial))
+        return (g, writeDoc(name: name, turns: turns, files: files, to: f, partial: partial, header: header))
     }
     private static func isLatestGeneration(_ s: UUID, _ g: Int) -> Bool { genLock.lock(); defer { genLock.unlock() }; return generations[s] == g }
     /// 比對代數和寫檔在同一把鎖裡：比對完到寫完之間，新的交接進不來
-    private static func writeDocIfLatest(_ s: UUID, _ g: Int, name: String, turns: [(user: Bool, text: String)], files: [(path: String, edited: Bool)], to f: URL) {
-        let doc = renderDoc(name: name, turns: turns, files: files, partial: false)
+    private static func writeDocIfLatest(_ s: UUID, _ g: Int, name: String, turns: [(user: Bool, text: String)], files: [(path: String, edited: Bool)], to f: URL, header: String) {
+        let doc = renderDoc(name: name, turns: turns, files: files, partial: false, header: header)
         genLock.lock(); defer { genLock.unlock() }
         guard generations[s] == g else { return }
         _ = writeRenderedDoc(doc, to: f)
     }
 
     /// 全文檔（atomically：讀的人只會看到舊版或新版）。partial＝只有檔尾那一段，背景補完整前先這樣
-    static func writeDoc(name: String, turns: [(user: Bool, text: String)], files: [(path: String, edited: Bool)], to f: URL, partial: Bool) -> Bool {
-        writeRenderedDoc(renderDoc(name: name, turns: turns, files: files, partial: partial), to: f)
+    static func writeDoc(name: String, turns: [(user: Bool, text: String)], files: [(path: String, edited: Bool)], to f: URL, partial: Bool, header: String = "") -> Bool {
+        writeRenderedDoc(renderDoc(name: name, turns: turns, files: files, partial: partial, header: header), to: f)
     }
 
-    private static func renderDoc(name: String, turns: [(user: Bool, text: String)], files: [(path: String, edited: Bool)], partial: Bool) -> String {
-        var doc = "# 換模型前的對話（\(name)，精簡版：只留雙方說的話）\n\n"
+    private static func renderDoc(name: String, turns: [(user: Bool, text: String)], files: [(path: String, edited: Bool)], partial: Bool, header: String = "") -> String {
+        var doc = header + "# 換模型前的對話（\(name)，精簡版：對話與重要工具摘要）\n\n"
         if partial { doc += "（這是先寫的檔尾版，只有最近的一段；完整版幾秒內會蓋過這個檔，更早的內容晚點再讀一次。）\n\n" }
         doc += render(turns, model: name) + "\n"
         if !files.isEmpty { doc += "\n# \(name) 讀過／改過的檔案（最近的在最後）\n\n" + renderFiles(files) + "\n" }
@@ -147,41 +154,45 @@ enum ModelCarry {
     }
 
     static func render(_ turns: [(user: Bool, text: String)], model: String) -> String {
-        turns.map { ($0.user ? "【使用者】" : "【\(model)】") + "\n" + KeyScan.redact($0.text, strongOnly: true) }.joined(separator: "\n\n")
+        turns.map { ($0.user ? "【使用者】" : "【\(model)】") + "\n" + redact($0.text) }.joined(separator: "\n\n")
     }
 
-    /// 交接那段（附在訊息後面）：最近的對話（最多 limit 個字）＋全文檔的位置；前面沒聊過什麼就 nil。
-    /// canRead＝新模型有讀檔工具（Apple 模型沒有，就不提檔案）
-    static func note(from url: URL, session: UUID, model: String? = nil, limit: Int, canRead: Bool) -> String? {
-        // 主執行緒：只讀檔尾（大檔不卡）。窗內解不出任何對話（最後一行超過窗、或只有工具往返）就放大再試，到整份為止
-        var all: [(user: Bool, text: String)] = []
-        var fs: [(path: String, edited: Bool)] = []
-        var truncated = false
-        for window in [tailBytes, tailBytes * 4, tailBytes * 16, nil] as [Int?] {
-            guard let r = readLines(url, tail: window) else { return nil }
-            truncated = r.truncated
-            all = turns(text: r.text)
-            if !all.isEmpty || !r.truncated {
-                // 讀過／改過的檔（Apple 模型讀不了檔，列了也沒用）；跟對話同一份文字，不再讀第二次
-                if canRead { fs = files(text: r.text) }
-                break
-            }
+    static func recentWindow(_ url: URL, initial: Int = tailBytes) -> (turns: [(user: Bool, text: String)], summary: Summary, truncated: Bool) {
+        for window in [initial, initial * 4, initial * 16, nil] as [Int?] {
+            guard let r = readLines(url, tail: window) else { break }
+            let all = turns(text: r.text)
+            if !all.isEmpty || !r.truncated { return (all, Summary(r.text), r.truncated) }
         }
-        guard !all.isEmpty else { return nil }
+        return ([], Summary(""), false)
+    }
+
+    /// Apple 沒有讀檔工具，整段交接與背景寫檔都略過。
+    static func note(from url: URL, session: UUID, model: String? = nil, limit: Int, canRead: Bool, forced: Bool = false, jobs: [String] = [], destination: URL? = nil, directory: URL = dir) -> String? {
+        guard canRead else { return nil }
+        if url == destination {
+            guard !jobs.isEmpty else { return nil }
+            return "\n\n" + marker + Summary("").header(forced: false, jobs: jobs)
+        }
+        let (all, summary, truncated) = recentWindow(url)
+        let fs = summary.files(max: 40)
+        let header = summary.header(forced: forced, jobs: jobs)
+        guard !all.isEmpty || !header.isEmpty else { return nil }
         let name = model.flatMap { $0.isEmpty ? nil : $0 } ?? ChatSession.claudeModelName(url) ?? family(url)
         var file: URL?
-        if canRead {
-            let f = dir.appendingPathComponent(session.uuidString.lowercased() + ".md")
+        do {
+            let f = directory.appendingPathComponent(session.uuidString.lowercased() + ".md")
             // 每次交接（同步寫）都換一代：背景補全文的工作寫之前要確認自己還是最新一代，不然會把較新的內容蓋回舊的
-            let (gen, wrote) = bumpAndWrite(session, name: name, turns: all, files: fs, to: f, partial: truncated)
+            let (gen, wrote) = bumpAndWrite(session, name: name, turns: all, files: fs, to: f, partial: truncated, header: header)
             if wrote { file = f }
             if truncated {
-                let d = dir
                 fullDocQueue.async {      // 序列佇列：同一個聊天室連換好幾次模型時，一件一件跑
                     guard isLatestGeneration(session, gen) else { return }      // 已經有更新的交接了：不用白解析整份
-                    let allTurns = turns(url), allFiles = files(url)
+                    guard let data = readLines(url, tail: nil)?.text else { return }
+                    let full = Summary(data)
+                    let allTurns = turns(text: data), allFiles = full.files(max: 40)
                     guard !allTurns.isEmpty else { return }
-                    writeDocIfLatest(session, gen, name: name, turns: allTurns, files: allFiles, to: d.appendingPathComponent(session.uuidString.lowercased() + ".md"))
+                    writeDocIfLatest(session, gen, name: name, turns: allTurns, files: allFiles, to: f,
+                                     header: full.header(forced: forced, jobs: jobs))
                 }
             }
         }
@@ -189,7 +200,7 @@ enum ModelCarry {
         var recent: [String] = []
         var used = 0
         for t in all.reversed() {
-            var s = (t.user ? "【使用者】" : "【\(name)】") + "\n" + t.text
+            var s = (t.user ? "【使用者】" : "【\(name)】") + "\n" + redact(t.text)
             if used + s.count > limit {
                 let room = limit - used
                 if room > 200 { s = "…" + String(s.suffix(room)); recent.insert(s, at: 0) }
@@ -199,7 +210,7 @@ enum ModelCarry {
         }
         var note = "\n\n" + marker + "這個聊天室前面是用「\(name)」聊的，那段對話不在你的紀錄裡。下面是交接：最近的對話（精簡版，工具輸出已拿掉）"
         note += recent.count < all.count ? "，更早的省略了" : ""
-        note += "。\n<<<\n" + recent.joined(separator: "\n\n") + "\n>>>"
+        note += "。\n" + header + "<<<\n" + recent.joined(separator: "\n\n") + "\n>>>"
         if !fs.isEmpty {
             note += "\n「\(name)」讀過／改過這些檔案（最近的在最後；當時看到的內容沒有交接，要用就自己再讀，內容可能已經變了）：\n" + renderFiles(fs)
         }

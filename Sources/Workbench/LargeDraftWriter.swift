@@ -27,6 +27,8 @@ struct LargeDraftSnapshot: @unchecked Sendable {
     let testBeforePrimaryJSONWrite: (() -> Void)?
     // 只供 --state-dir 探針在 primary writer 完成或作廢時同步取樣磁碟狀態。
     let testAfterPrimaryWrite: ((Bool) -> Void)?
+    // 測試接縫：commitIfCurrent 成功後、removeReferencedImages 之前的同步掛鉤（預設 nil，不影響正式行為）。
+    var testAfterPrimaryCommitBeforeImageCleanup: (@Sendable () -> Void)? = nil
 }
 
 private struct LargeDraftImageRecord: Codable {
@@ -94,6 +96,20 @@ final class LargeDraftWriteState: @unchecked Sendable {
         return commit()
     }
 
+    func runIfCurrent(_ candidate: UInt64, _ body: () -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        guard revision == candidate else { return }
+        body()
+    }
+
+    func withInvalidatedLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock(); defer { lock.unlock() }
+        revision &+= 1
+        pending = false
+        latest = nil
+        return try body()
+    }
+
     func finish(_ candidate: UInt64, succeeded: Bool) {
         lock.lock(); defer { lock.unlock() }
         guard revision == candidate else { return }
@@ -159,14 +175,22 @@ enum LargeDraftFileWriter {
             if !committed {
                 return false
             }
-            if let displacedRecoveryURL { cleanup(displacedRecoveryURL) }
-            removeReferencedImages(previousPrimaryImages, in: snapshot.directory,
-                                   keeping: Set(images.map(\.file)), imagePrefix: snapshot.imagePrefix)
-            if displacedRecoveryURL != nil {
-                removeReferencedImages(previousRecoveryImages, in: snapshot.recoveryDirectory, keeping: [],
-                                       imagePrefix: snapshot.imagePrefix)
-            }
             writtenImageURLs.removeAll()
+            if let displacedRecoveryURL { cleanup(displacedRecoveryURL) }
+            snapshot.testAfterPrimaryCommitBeforeImageCleanup?()
+            state.runIfCurrent(snapshot.revision) {
+                if let activePrimaryImages = activeReferencedImages(snapshot.fileURL, imagePrefix: snapshot.imagePrefix) {
+                    let keeping = Set(images.map(\.file)).union(activePrimaryImages)
+                    removeReferencedImages(previousPrimaryImages, in: snapshot.directory,
+                                           keeping: keeping, imagePrefix: snapshot.imagePrefix)
+                }
+                if displacedRecoveryURL != nil,
+                   let activeRecoveryImages = activeReferencedImages(snapshot.recoveryURL, imagePrefix: snapshot.imagePrefix,
+                                                                     recovery: true) {
+                    removeReferencedImages(previousRecoveryImages, in: snapshot.recoveryDirectory,
+                                           keeping: activeRecoveryImages, imagePrefix: snapshot.imagePrefix)
+                }
+            }
             return committed
         } catch {
             NSLog("codenv 大草稿寫入失敗：%@", String(describing: error))
@@ -206,10 +230,16 @@ enum LargeDraftFileWriter {
                 }
             }
             guard committed else { return false }
-            removeReferencedImages(previousRecoveryImages, in: snapshot.recoveryDirectory,
-                                   keeping: Set(imagePlan.records.map { URL(fileURLWithPath: $0.file).lastPathComponent }),
-                                   imagePrefix: snapshot.imagePrefix)
             writtenImageURLs.removeAll()
+            state.runIfCurrent(snapshot.revision) {
+                if let activeRecoveryImages = activeReferencedImages(snapshot.recoveryURL, imagePrefix: snapshot.imagePrefix,
+                                                                     recovery: true) {
+                    let keeping = Set(imagePlan.records.map { URL(fileURLWithPath: $0.file).lastPathComponent })
+                        .union(activeRecoveryImages)
+                    removeReferencedImages(previousRecoveryImages, in: snapshot.recoveryDirectory,
+                                           keeping: keeping, imagePrefix: snapshot.imagePrefix)
+                }
+            }
             return committed
         } catch {
             NSLog("codenv 大草稿復原快照寫入失敗：%@", String(describing: error))
@@ -253,6 +283,25 @@ enum LargeDraftFileWriter {
             guard isOwnedImageName(name, imagePrefix: imagePrefix) else { return nil }
             return name
         }
+    }
+
+    /// 讀取磁碟上目前草稿檔正在引用的圖片；檔案不存在回空集合，檔案存在但讀不懂回 nil（寧可多留不可誤刪）。
+    private static func activeReferencedImages(_ url: URL, imagePrefix: String, recovery: Bool = false) -> Set<String>? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        guard let data = try? Data(contentsOf: url),
+              let record = try? JSONDecoder().decode(LargeDraftRecord.self, from: data) else { return nil }
+        return Set(record.images.compactMap { image in
+            let name: String
+            if recovery {
+                let recoveryPrefix = ".recovery/"
+                guard image.file.hasPrefix(recoveryPrefix) else { return nil }
+                name = String(image.file.dropFirst(recoveryPrefix.count))
+            } else {
+                name = image.file
+            }
+            guard isOwnedImageName(name, imagePrefix: imagePrefix) else { return nil }
+            return name
+        })
     }
 
     private static func removeReferencedImages(_ names: [String], in directory: URL, keeping: Set<String>,

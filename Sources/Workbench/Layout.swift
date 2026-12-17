@@ -146,7 +146,7 @@ struct SessionLayout: Codable, Identifiable, Equatable {
     var name: String
     var windows: [WindowLayout]
     var current: UUID?
-    /// 屬於哪一區：nil＝首頁、"codelab"＝程式碼學習專區（codelab 的 Session／Window 跟首頁分開）。舊存檔沒有這欄＝首頁
+    /// 屬於哪一區：nil＝首頁、"codelab"＝程式碼學習專區、"vocab"＝單字學習專區。舊存檔沒有這欄＝首頁；未知字串視為非首頁且不污染首頁 Session
     var area: String? = nil
     /// 總指揮涵蓋的頂層組（查詢時包含所有子組）；nil＝一般版面，空陣列仍是已設定的總指揮
     var groups: [UUID]? = nil
@@ -157,12 +157,16 @@ struct SessionLayout: Codable, Identifiable, Equatable {
     var graphLayout: GraphLayoutSettings? = nil
     /// 側欄名稱顏色語意鍵（red／orange／yellow／green／cyan／blue／purple／pink）；nil＝預設。未知字串原樣保留。
     var nameColor: String? = nil
+    /// 單聊天室模式（實驗開關）：true＝開啟；nil／false＝關閉。舊存檔沒有這欄＝nil（關閉）
+    var soloMode: Bool? = nil
+
+    var isSoloMode: Bool { soloMode == true }
 }
 
 /// 舊存檔沒有總指揮欄位，照 WindowLayout 的慣例用手寫解碼保留相容性；選「預設」時以 encodeIfPresent 省略 nameColor 鍵
 extension SessionLayout {
     enum CodingKeys: String, CodingKey {
-        case id, name, windows, current, area, groups, chief, commanderKind, graphLayout, nameColor
+        case id, name, windows, current, area, groups, chief, commanderKind, graphLayout, nameColor, soloMode
     }
 
     init(from decoder: Decoder) throws {
@@ -178,6 +182,7 @@ extension SessionLayout {
         let decodedGraphLayout = try c.decodeIfPresent(GraphLayoutSettings.self, forKey: .graphLayout)
         graphLayout = (decodedGraphLayout == .legacyDefaults) ? nil : decodedGraphLayout
         nameColor = try c.decodeIfPresent(String.self, forKey: .nameColor)
+        soloMode = try c.decodeIfPresent(Bool.self, forKey: .soloMode)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -192,6 +197,7 @@ extension SessionLayout {
         try c.encodeIfPresent(commanderKind, forKey: .commanderKind)
         try c.encodeIfPresent(graphLayout, forKey: .graphLayout)
         try c.encodeIfPresent(nameColor, forKey: .nameColor)
+        try c.encodeIfPresent(soloMode, forKey: .soloMode)
     }
 }
 
@@ -242,11 +248,26 @@ extension Store {
         return f()
     }
 
-    // MARK: 兩區（首頁／程式碼學習專區）各一套 Session
+    // MARK: 各區（首頁／程式碼學習專區／單字學習專區）各一套 Session
 
     static let codeLabArea = "codelab"
+    static let vocabArea = "vocab"
+    /// 將未知的 area 值安全正規化回首頁（相容舊存檔或未來新增專區）。
+    static func normalizedArea(_ raw: String?) -> String {
+        switch raw {
+        case Store.codeLabArea: return Store.codeLabArea
+        case Store.vocabArea: return Store.vocabArea
+        default: return "home"
+        }
+    }
     /// 目前這區的 Session 在 area 欄位存什麼（首頁是 nil）
-    var areaKey: String? { area == Store.codeLabArea ? Store.codeLabArea : nil }
+    var areaKey: String? {
+        switch area {
+        case Store.codeLabArea: return Store.codeLabArea
+        case Store.vocabArea: return Store.vocabArea
+        default: return nil
+        }
+    }
     func inArea(_ s: SessionLayout) -> Bool { s.area == areaKey }
     var areaSessions: [SessionLayout] { sessions.filter(inArea) }
 
@@ -259,28 +280,35 @@ extension Store {
     /// 目前的 Session 換到另一區的（點了那區的對話、⌘ ⇧ T 找回之類）：側欄跟著換區；也記下每區上次看的是哪個 Session
     func followSessionArea() {
         guard let id = currentSession, let s = sessions.first(where: { $0.id == id }) else { return }
-        let a = s.area ?? "home"
+        let a = Self.normalizedArea(s.area)
         appDefaults.set(id.uuidString, forKey: "areaSession." + a)
         if area != a { area = a }
     }
 
     /// 側欄圖示列換區：上面的 Session／Window 換成那一區的那一套（回到上次看的那個）
     func switchArea(_ a: String) {
-        guard a != area else { return }
+        let target = Self.normalizedArea(a)
+        guard target != area else { return }
         scope = nil      // 換區是主視窗的事：不要讓後面的 editWindow 落在獨立視窗身上
-        area = a
+        area = target
         ensureAreaSession()
-        if let last = appDefaults.string(forKey: "areaSession." + a).flatMap(UUID.init(uuidString:)),
+        if let last = appDefaults.string(forKey: "areaSession." + target).flatMap(UUID.init(uuidString:)),
            sessions.contains(where: { $0.id == last && inArea($0) }) { currentSession = last }
         else { currentSession = areaSessions.first?.id }
         syncSelection()
     }
 
-    /// 這一區還沒有 Session（第一次進 codelab、或關光了）：開一個空的
+    /// 這一區還沒有 Session（第一次進 codelab／vocab、或關光了）：開一個空的
     func ensureAreaSession() {
         guard areaSessions.isEmpty else { return }
         let w = WindowLayout(name: "1")
-        var s = SessionLayout(name: area == Store.codeLabArea ? "codelab" : "main", windows: [w], current: w.id)
+        let name: String
+        switch area {
+        case Store.codeLabArea: name = "codelab"
+        case Store.vocabArea: name = "vocab"
+        default: name = "main"
+        }
+        var s = SessionLayout(name: name, windows: [w], current: w.id)
         s.area = areaKey
         sessions.append(s)
     }
@@ -446,7 +474,7 @@ extension Store {
     func ensureLayout() {
         if sessions.isEmpty {
             var w = WindowLayout(name: "1")
-            if let s = selected, conversation(s) != nil { w.root = .leaf(s); w.focused = s }
+            if let s = selected, let c = conversation(s), !wantsVocab(c) { w.root = .leaf(s); w.focused = s }
             sessions = [SessionLayout(name: "main", windows: [w], current: w.id)]
             currentSession = sessions[0].id
         }
@@ -492,8 +520,11 @@ extension Store {
     func show(_ id: UUID, replaceFocused: Bool = false) {
         guard Prefs.shared.webFeaturesEnabled || conversation(id)?.isBrowser != true else { return }
         if windowSelected { windowSelected = false }
-        // 這段對話屬於哪一區（codelab 的對話放 codelab 那套 Session，其他放首頁那套）
-        let want = conversation(id).map(wantsCodeLab) == true ? Store.codeLabArea : "home"
+        // 這段對話屬於哪一區（codelab／vocab 的對話放各自專區的 Session，其他放首頁那套）
+        let want: String
+        if let c = conversation(id), wantsCodeLab(c) { want = Store.codeLabArea }
+        else if let c = conversation(id), wantsVocab(c) { want = Store.vocabArea }
+        else { want = "home" }
         // 擺在另一區、可是它本來屬於這一區（例：codelab 的對話以前開在首頁的 Window 裡）：從那邊拿下來，放到這一區
         if let (si, _) = locate(id), sessions[si].area != areaKey, want == area { unplace(id) }
         if let (si, wi) = locate(id) {
@@ -519,7 +550,7 @@ extension Store {
     /// 未擺出的聊天室先回到所屬總指揮；版面已經有它時，保留原本的跨組協作配置。
     func routeUnplacedToCommander(_ id: UUID) {
         guard Prefs.shared.sidebarMode == "commander", locate(id) == nil,
-              let c = conversation(id), !wantsCodeLab(c),
+              let c = conversation(id), !wantsCodeLab(c), !wantsVocab(c),
               let g = groupOf(c), let sid = commanderSessionID(forGroup: g) else { return }
         scope = nil
         if area != "home" { switchArea("home") }
@@ -540,14 +571,14 @@ extension Store {
                 return
             }
             if si == target || w.root?.leaves.count != 1 || w.renamed {
-                let a = sessions[si].area ?? "home"
+                let a = Self.normalizedArea(sessions[si].area)
                 if area != a { switchArea(a) }
                 sessions[si].windows[wi].focused = id
                 makeCurrent(si, wi)
                 return
             }
         }
-        let a = sessions[target].area ?? "home"
+        let a = Self.normalizedArea(sessions[target].area)
         if area != a { switchArea(a) }
         movePaneToNewWindow(id, inSession: sid, reuseEmpty: true)
     }

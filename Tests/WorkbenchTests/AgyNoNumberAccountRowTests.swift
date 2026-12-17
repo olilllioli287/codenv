@@ -7,7 +7,7 @@ import XCTest
 @MainActor
 final class AgyNoNumberAccountRowTests: XCTestCase {
     private func makeIsolatedDefaults() -> UserDefaults {
-        let suite = "com.local.aiworkbench.test.agynonumber.\(UUID().uuidString)"
+        let suite = temporaryTestSuiteName("agynonumber")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         addTeardownBlock { removeTestSuiteFile(suite) }

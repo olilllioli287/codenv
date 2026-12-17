@@ -78,6 +78,20 @@ enum CommanderWorktree {
             guard FileManager.default.fileExists(atPath: registered.path) else {
                 throw Failure.worktreeMismatch("分支「\(branch)」的 worktree 目錄不存在：\(registered.path)")
             }
+            let registeredGitDir = git(["rev-parse", "--git-dir"], cwd: registered.path)
+            // 查不出登記路徑是哪一種 worktree 就不重用（寧可派工失敗，也不要派進主工作目錄）
+            guard registeredGitDir.status == 0 else {
+                throw Failure.worktreeMismatch("無法確認分支「\(branch)」的 worktree：\(registered.path)")
+            }
+            let rawGitDir = registeredGitDir.out.trimmingCharacters(in: .whitespacesAndNewlines)
+            let registeredGitDirURL = URL(
+                fileURLWithPath: rawGitDir,
+                isDirectory: true,
+                relativeTo: URL(fileURLWithPath: registered.path, isDirectory: true)
+            )
+            if canonicalPath(registeredGitDirURL.path) == canonicalPath(commonURL.path) {
+                throw Failure.worktreeMismatch(L("分支「\(branch)」目前在主工作目錄 checkout 中，不能重用為派工 worktree。"))
+            }
             return Assignment(branch: branch, path: canonicalPath(registered.path), reused: true)
         }
 

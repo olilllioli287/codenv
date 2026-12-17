@@ -87,16 +87,25 @@ enum BangStore {
         let url = outputURL(chat, id)
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let contents = segments.compactMap(outputLine).reduce(into: Data()) { $0.append($1) }
+            var contents = Data()
+            for segment in segments {
+                guard let line = outputLine(segment), line.count <= Bang.fullOutputMaxBytes - contents.count else { return nil }
+                contents.append(line)
+            }
             try contents.write(to: url, options: .atomic)
             return url
         } catch { return nil }
     }
 
     /// 追加截斷後的輸出；回傳 false 表示完整輸出檔已無法保證完整。
-    static func appendFullOutput(_ segment: BangSeg, to path: String) -> Bool {
+    static func appendFullOutput(_ segment: BangSeg, to path: String, maxBytes: Int = Bang.fullOutputMaxBytes) -> Bool {
         guard let data = outputLine(segment), let handle = FileHandle(forWritingAtPath: path) else { return false }
         do {
+            let size = (try FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value ?? UInt64.max
+            guard size <= UInt64(maxBytes), UInt64(data.count) <= UInt64(maxBytes) - size else {
+                try handle.close()
+                return false
+            }
             try handle.seekToEnd()
             try handle.write(contentsOf: data)
             try handle.close()
@@ -111,6 +120,7 @@ enum BangStore {
 enum Bang {
     static let maxBytes = 1_000_000             // 一個指令最多存 1 MB 輸出
     static let attachLimit = 30_000             // 附給模型：stdout、stderr 各最多這麼多字，超過留頭尾
+    static let fullOutputMaxBytes = 100 * 1024 * 1024   // 超過卡片容量時另存的完整輸出檔上限（防止失控指令寫滿磁碟）
 
     /// 逾時（秒）：預設 10 分鐘；測試 App 可以用 --bang-timeout 縮短
     static var timeout: Double {
@@ -180,27 +190,16 @@ final class BangRun {
     private var started = Date()
     private var ended = false
     private var status = "done"
-    private var lidInterruptTerminationRequested = false
-    private var lidInterruptGroupGone = false
-    private(set) var lidInterruptForceKillOccurred = false
     private let q = DispatchQueue(label: "codenv.bang.read")
     // 以下只在 q 上碰
     private var leftover: [Bool: Data] = [false: Data(), true: Data()]
+    private let mainChunkSlots = DispatchSemaphore(value: 16)
     private var pipes: [(fd: Int32, isErr: Bool, source: DispatchSourceRead)] = []
     private var keep: [Pipe] = []
 
     init(id: String, cmd: String, dir: String) { self.id = id; self.cmd = cmd; self.dir = dir }
 
     var isRunning: Bool { proc != nil && !ended }
-
-    /// 闔蓋中斷後，整個 ! 指令程序群組是否還沒排空。
-    var isDrainingForLidInterrupt: Bool {
-        guard lidInterruptTerminationRequested, !lidInterruptGroupGone,
-              let pid = proc?.processIdentifier, pid > 1 else { return false }
-        if killpg(pid, 0) == 0 || errno == EPERM { return true }
-        lidInterruptGroupGone = true
-        return false
-    }
 
     func start() {
         let p = Process()
@@ -252,15 +251,18 @@ final class BangRun {
     @discardableResult
     private func readAvailable(_ fd: Int32, _ isErr: Bool) -> Bool {
         var buf = [UInt8](repeating: 0, count: 1 << 16)
-        while true {
-            let n = read(fd, &buf, buf.count)
-            if n > 0 { received(Data(buf[0..<n]), isErr); continue }
+        var total = 0
+        let readLimit = 1 << 20
+        while total < readLimit {
+            let n = read(fd, &buf, min(buf.count, readLimit - total))
+            if n > 0 { total += n; received(Data(buf[0..<n]), isErr); continue }
             if n == 0 {     // EOF：不用再聽了
                 pipes.first { $0.fd == fd }?.source.cancel()
                 return true
             }
             return false    // EAGAIN（沒資料了）或其他錯誤
         }
+        return false        // 本次讀取配額用完，讓出 q；管線可讀時 DispatchSource 會再喚醒
     }
 
     /// 在 q 上：收尾。每條管線再非阻塞讀一次，然後把還沒完整的位元組也送出，最後在主執行緒 finish（排在所有 onChunk 後面）
@@ -276,7 +278,13 @@ final class BangRun {
     }
 
     private func emit(_ s: String, _ isErr: Bool) {
-        DispatchQueue.main.async { [weak self] in self?.onChunk?(s, isErr) }
+        mainChunkSlots.wait()
+        let slots = mainChunkSlots
+        DispatchQueue.main.async { [weak self] in
+            defer { slots.signal() }
+            guard let self else { return }
+            self.onChunk?(s, isErr)
+        }
     }
 
     /// 在 q 上
@@ -308,31 +316,8 @@ final class BangRun {
         terminate()
     }
 
-    /// 闔蓋專用：即使 zsh 已結束、背景子程序仍留在獨立群組，也要停止並等待該群組排空。
-    func terminateForLidInterrupt() {
-        guard let p = proc, p.processIdentifier > 1 else { return }
-        let pid = p.processIdentifier
-        lidInterruptTerminationRequested = true
-        lidInterruptGroupGone = false
-        lidInterruptForceKillOccurred = false
-        status = "stopped"
-        _ = killpg(pid, SIGTERM)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, self.isDrainingForLidInterrupt else { return }
-            if killpg(pid, SIGKILL) == 0 { self.lidInterruptForceKillOccurred = true }
-        }
-    }
-
-    @discardableResult
-    func forceKillForLidInterrupt() -> Bool {
-        guard isDrainingForLidInterrupt, let pid = proc?.processIdentifier, pid > 1 else { return false }
-        let sent = killpg(pid, SIGKILL) == 0
-        if sent { lidInterruptForceKillOccurred = true }
-        return sent
-    }
-
-    private func terminate() {
-        guard let p = proc, p.isRunning else { return }
+    func terminate(process override: Process? = nil) {
+        guard let p = override ?? proc else { return }
         let pid = p.processIdentifier
         guard pid > 1 else { return }       // killpg(0) 會殺到 codenv 自己的群組
         killpg(pid, SIGTERM)

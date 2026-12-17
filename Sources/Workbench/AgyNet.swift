@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Network
 
 // 斷網時別叫 agy（斷網那段時間 Chrome 開了二十幾個 Google 登入頁）。
@@ -16,6 +17,16 @@ enum AgyNet {
     private static var _up = true
     private static var _blockedUntil: Date?
     private static var started = false
+
+    /// 只供單元測試隔離斷路器狀態；不啟動網路監視器，也不改變正式狀態流程。
+    static var isBlockedForTesting: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return (_blockedUntil ?? .distantPast) > Date()
+    }
+
+    static func resetBlockForTesting() {
+        lock.lock(); _blockedUntil = nil; lock.unlock()
+    }
 
     private static var testOffline: Bool { CommandLine.arguments.contains("--state-dir") && CommandLine.arguments.contains("--agy-offline") }
 
@@ -70,9 +81,85 @@ enum AgyNet {
     /// agy 跑完：看它這次的紀錄有沒有走到「互動登入」，有就暫停 30 分鐘（或到網路有變化）
     static func check(log url: URL) {
         defer { try? FileManager.default.removeItem(at: url) }
-        guard let s = try? String(contentsOf: url, encoding: .utf8),
-              s.contains("silent auth failed") || s.contains("triggering interactive OAuth") else { return }
+        guard let log = readLog(url, maxBytes: maxLogTextBytes), log.containsAuthFailureMarker else { return }
         lock.lock(); _blockedUntil = Date().addingTimeInterval(30 * 60); lock.unlock()
+    }
+
+    /// 回傳受限的開頭與尾端視窗；maxBytesForTesting 只能縮小正式上限。
+    static func logText(_ url: URL, maxBytesForTesting: Int? = nil) -> String? {
+        let maxBytes = max(0, min(maxLogTextBytes, maxBytesForTesting ?? maxLogTextBytes))
+        return readLog(url, maxBytes: maxBytes)?.text
+    }
+
+    private static let maxLogTextBytes = 1024 * 1024
+    private struct LogRead { let text: String; let containsAuthFailureMarker: Bool }
+
+    /// 只保留固定大小的開頭與尾端，並以小緩衝掃描整份檔案，避免登入標記在中段時漏判。
+    private static func readLog(_ url: URL, maxBytes: Int) -> LogRead? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+
+        let cap = max(0, maxBytes)
+        let headBudget = (cap + 1) / 2
+        let tailBudget = cap - headBudget
+        let markers = [Data("silent auth failed".utf8), Data("triggering interactive OAuth".utf8)]
+        let carryLimit = (markers.map(\.count).max() ?? 1) - 1
+        var carry = Data()
+        var head = Data()
+        var tail = Data()
+        var bytesRead: Int64 = 0
+        var containsMarker = false
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+
+        while true {
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { break }
+            let chunk = Data(buffer.prefix(n))
+            bytesRead += Int64(n)
+
+            if head.count < cap {
+                head.append(contentsOf: chunk.prefix(cap - head.count))
+            }
+            if cap > 0 {
+                tail.append(chunk)
+                if tail.count > cap { tail.removeFirst(tail.count - cap) }
+            }
+            if !containsMarker {
+                var scan = carry
+                scan.append(chunk)
+                containsMarker = markers.contains { scan.range(of: $0) != nil }
+                if !containsMarker { carry = Data(scan.suffix(carryLimit)) }
+            }
+        }
+
+        var selected = Data()
+        if bytesRead <= Int64(cap) {
+            selected = head
+        } else {
+            selected.append(contentsOf: head.prefix(headBudget))
+            if tailBudget > 0 { selected.append(contentsOf: tail.suffix(tailBudget)) }
+        }
+        return LogRead(text: decode(selected, maxUTF8Bytes: cap), containsAuthFailureMarker: containsMarker)
+    }
+
+    private static func decode(_ data: Data, maxUTF8Bytes: Int) -> String {
+        let decoded = String(decoding: data, as: UTF8.self)
+        var scalars = String.UnicodeScalarView()
+        var bytes = 0
+        for scalar in decoded.unicodeScalars {
+            let count = scalar.value < 0x80 ? 1 : scalar.value < 0x800 ? 2 : scalar.value < 0x1_0000 ? 3 : 4
+            guard bytes + count <= maxUTF8Bytes else { break }
+            scalars.append(scalar)
+            bytes += count
+        }
+        return String(scalars)
     }
 
     /// 給這次 agy 用的紀錄檔（--log-file）：跑完交給 check(log:)

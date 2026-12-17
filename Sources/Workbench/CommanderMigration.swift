@@ -5,8 +5,15 @@ extension Store {
     /// 所有 Session 一起存檔，因此任一首頁 Session 的 groups 已設（包含 []）就表示做過；
     /// 改名、改涵蓋組或關掉某個總指揮之後，都不會在重開時把使用者的配置重建回來。
     @discardableResult
-    func migrateCommandersIfNeeded() -> Bool {
-        guard !Edition.isPublic, !appDefaults.bool(forKey: Store.commanderMigrationDoneKey), area == "home", Prefs.shared.sidebarMode == "commander", !loadFailed, !isSaveProtected,
+    func migrateCommandersIfNeeded(
+        sidebarModeOverride: String? = nil,
+        areaOverride: String? = nil,
+        ignoreMigrationDoneFlag: Bool = false
+    ) -> Bool {
+        let effectiveSidebarMode = sidebarModeOverride ?? Prefs.shared.sidebarMode
+        let effectiveArea = areaOverride ?? area
+        let alreadyDone = !ignoreMigrationDoneFlag && appDefaults.bool(forKey: Store.commanderMigrationDoneKey)
+        guard !Edition.isPublic, !alreadyDone, effectiveArea == "home", effectiveSidebarMode == "commander", !loadFailed, !isSaveProtected,
               !sessions.contains(where: { $0.area == nil && $0.groups != nil }),
               !projects.isEmpty else { return false }
 
@@ -21,6 +28,7 @@ extension Store {
         var nextConversations = conversations
         var commanders: [SessionLayout] = []
         let main = sessions.first { $0.area == nil && $0.name == "main" }
+        let sessionsWithWindowsBefore = Set(sessions.filter { !$0.windows.isEmpty }.map(\.id))
 
         // 跟正式歸屬一樣：最深的涵蓋組勝出（B 涵蓋 A，但另一個組涵蓋得更深）
         let allRoots: [(name: String, root: UUID)] = definitions.flatMap { d in d.groups.compactMap { n in tops.first { $0.name == n }.map { (d.name, $0.id) } } }
@@ -90,7 +98,14 @@ extension Store {
                     session.name = definition.name
                     // 整個 Window 的聊天室都屬於別的總指揮：搬去那邊（阿公 11/7）；混排的留在 codenv
                     session.windows.removeAll { movedWindows.values.flatMap { $0 }.map(\.id).contains($0.id) }
-                    if !session.windows.contains(where: { $0.id == session.current }) { session.current = session.windows.first?.id }
+                    // 一般視窗全被搬空（或只剩獨立視窗）時，在最前面補一個空白視窗，避免主視窗沒有一般分頁而打不開聊天室。
+                    if !session.windows.contains(where: { !$0.detached }) {
+                        let blank = WindowLayout(name: "1")
+                        session.windows.insert(blank, at: 0)
+                        session.current = blank.id
+                    } else if !session.windows.contains(where: { $0.id == session.current && !$0.detached }) {
+                        session.current = session.windows.first(where: { !$0.detached })?.id
+                    }
                 } else {
                     var windows = movedWindows[definition.name] ?? []
                     // 總指揮聊天室已經在某個 Window 裡（含留在 codenv 的混排 Window）：不再放第二份，同一段不能同時擺兩處
@@ -120,6 +135,18 @@ extension Store {
         conversations = nextConversations
         // 原本其他的首頁 Session 保留為一般版面；codelab 的 Session 與區內順序完全保留。
         sessions = commanders + sessions.filter { $0.id != main?.id }
+        // 搬遷結束兜底：任何本來有視窗（或 main／目前）的 Session 若沒有任何一般（非 detached）視窗，補一個空白視窗並將 current 指向它。
+        for i in sessions.indices {
+            let sid = sessions[i].id
+            // 只動這次搬遷建出來的總指揮 Session；其他首頁 Session 原樣保留
+            guard commanders.contains(where: { $0.id == sid }),
+                  sessionsWithWindowsBefore.contains(sid) || sid == main?.id || sid == currentSession else { continue }
+            if let addedID = ensureVisibleWindow(i) {
+                sessions[i].current = addedID
+            } else {
+                normalizeCurrent(i, near: 0)
+            }
+        }
         // 不切目前的 Session、不改選取；一次存入全部標記，失敗則沿用 Store 的存檔重試。
         if saveNow() { EventLog.log(L("檔案"), L("已建立總指揮版面（原有 Window 保留）")) }
         return true
@@ -147,7 +174,7 @@ extension Store {
             languageGroup = g.id
         }
         // 測試實例不在真正的家目錄寫學習檔，所有新增檔案留在 --state-dir 內。
-        let home = CommandLine.arguments.contains("--state-dir") ? directory : FileManager.default.homeDirectoryForCurrentUser
+        let home = CommandLine.arguments.contains("--state-dir") ? directory : Edition.home
         let root = home.appendingPathComponent(Edition.languageRoot ?? "語言區", isDirectory: true)   // 私人版的 Info.plist 指到專案資料夾底下
         for language in ["日文", "韓文", "英文"] {
             let folder = root.appendingPathComponent(language, isDirectory: true)

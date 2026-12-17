@@ -24,6 +24,9 @@ extension Store {
         worktree: String? = nil,
         permissionOverrides: CommanderPermissionOverrides? = nil
     ) -> (reply: [String: Any], conversation: Conversation?) {
+        if let soloErr = soloModeCommandError(cmd: "new_engine", caller: caller) {
+            return (["ok": false, "error": soloErr], nil)
+        }
         let engine = rawEngine.lowercased()
         guard let permEngine = PermissionMode.Engine(rawValue: engine) else { return (["ok": false, "error": "--engine 只接受 claude、codex、copilot、agy"], nil) }
         let raw = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -36,10 +39,21 @@ extension Store {
         if engine == "codex" && !CodexBridge.installed { return (["ok": false, "error": "找不到 codex，請先安裝 Codex CLI"], nil) }
         if engine == "copilot" && !CopilotBridge.installed { return (["ok": false, "error": "找不到 copilot，請先安裝 Copilot CLI"], nil) }
         if engine == "agy" && !AgyBridge.enabled { return (["ok": false, "error": "agy 尚未啟用，請先在設定完成啟用"], nil) }
-        let proposed = raw.isEmpty ? (engine == "codex" ? "gpt-6-luna" : engine == "agy" ? "gemini-4-hydrogen-high" : "auto") : raw
+        let proposed: String
+        if raw.isEmpty {
+            if engine == "codex" {
+                proposed = ModelCatalog.shared.resolvedDefaultModelID(for: .codex, preferred: "gpt-6-luna")
+            } else if engine == "agy" {
+                proposed = ModelCatalog.shared.resolvedDefaultModelID(for: .agy, preferred: "gemini-4-hydrogen-high")
+            } else {
+                proposed = "auto"
+            }
+        } else {
+            proposed = raw
+        }
         var id = proposed
         if id.hasPrefix(engine + ":") { id = String(id.dropFirst(engine.count + 1)) }
-        let allowed = engine == "codex" ? CodexBridge.models.map(\.id) : engine == "copilot" ? CopilotBridge.models.map(\.id) : AgyBridge.models.map(\.id)
+        let allowed = engine == "codex" ? CodexBridge.models.map(\.id) : engine == "copilot" ? CopilotBridge.models.map(\.id) : AgyBridge.allowedModelIDs
         guard allowed.contains(id) else { return (["ok": false, "error": "\(engine) 的 --model 必須是：\(allowed.joined(separator: "、"))"], nil) }
         var storedID = id
         if engine == "agy", let e = effort, !e.isEmpty {
@@ -244,11 +258,32 @@ extension MainWindowController {
 
     /// 對非 Claude 聊天室送訊息，可非同步等待回答。
     func commanderSendChat(caller: String?, target: String, text: String, wait: Bool, timeout: TimeInterval, interrupt: Bool = false, steer: Bool = false, allowClaudeAfterInterrupt: Bool = false, worktree: String? = nil, supervisedRetry: Bool = false, dispatchID: String? = nil, parentMessageID: String? = nil, watchRequest: AutoWatchRequest = AutoWatchRequest(), scoped: Bool = false, done: @escaping ([String: Any]) -> Void) {
+        if let soloErr = store.soloModeCommandError(cmd: "send", caller: caller, target: target) {
+            return done(["ok": false, "error": soloErr])
+        }
+        guard store.conversation(callerPrefix: caller)?.claudeAccountID == nil else {
+            return done(["ok": false, "error": "非預設帳號不支援派工"])
+        }
         guard !(interrupt && steer) else { return done(["ok": false, "error": "--steer 與 --interrupt 不能同時使用"]) }
-        let (c, commanderName, error) = commanderEngineTarget(caller: caller, target: target,
+        var (c, commanderName, error) = commanderEngineTarget(caller: caller, target: target,
                                                                allowClaude: interrupt || steer || worktree != nil || allowClaudeAfterInterrupt,
                                                                allowAreaLeadReport: true)
-        guard let c, let commanderName else { return done(["ok": false, "error": error ?? "目標無效"]) }
+        // 自己總指揮底下找不到時，純 send（含 --wait）可以送進程式學習區（codelab）的聊天室；
+        // --steer／--interrupt／worktree 派工不開放。訊息開頭另標「來自 <總指揮>／<寄件聊天室>」。
+        var viaCodeLab = false
+        if c == nil, !interrupt, !steer, worktree == nil, !allowClaudeAfterInterrupt {
+            switch store.codeLabSendTarget(caller: caller, target: target) {
+            case .found(let id, let name):
+                if let hit = store.conversation(id) { c = hit; commanderName = name; error = nil; viaCodeLab = true }
+            case .ambiguous(let message):
+                return done(["ok": false, "error": message])
+            case .claudeChat:
+                return done(["ok": false, "error": "這是 Claude 聊天室，請用 SendMessage 傳訊息"])
+            case .notFound:
+                break
+            }
+        }
+        guard let c, c.claudeAccountID == nil, let commanderName else { return done(["ok": false, "error": error ?? "目標無效"]) }
         if worktree != nil {
             do { try CommanderWorktree.validate(engine: c.modelCategory, isNewChat: false) }
             catch { return done(["ok": false, "error": error.localizedDescription]) }
@@ -269,7 +304,7 @@ extension MainWindowController {
         let initialWorkDir = c.worktreePath ?? store.project(c.projectID)?.path
         var pendingWatchPlan: (assigner: Conversation, params: ResolvedAutoWatchParams)? = nil
         switch watchRequest.mode {
-        case .off:
+        case .off, .keep:
             break
         case .explicit:
             if scoped {
@@ -358,7 +393,7 @@ extension MainWindowController {
             do { worktreeAssignment = try CommanderWorktree.assign(repoDirectory: repoDirectory, branch: branch, engine: c.modelCategory, isNewChat: false) }
             catch { return done(["ok": false, "error": error.localizedDescription]) }
             if !sameWorktree {
-                if cached != nil { workspace.close(c.id) }
+                if cached != nil { workspace.close(c.id, reason: .switchWorktree) }
                 guard let i = store.conversations.firstIndex(where: { $0.id == c.id }) else {
                     return done(["ok": false, "error": "找不到聊天室，worktree 已建立但沒有變更對話設定"])
                 }
@@ -374,7 +409,9 @@ extension MainWindowController {
         let id = String(c.id.uuidString.prefix(8)).lowercased()
         let sender = store.conversation(callerPrefix: caller)
         let baseHeader: String
-        if let lead = store.areaLeadContext(caller: caller) {
+        if viaCodeLab {
+            baseHeader = "〔來自 \(commanderName)／\(sender?.title ?? "總指揮")〕\n"
+        } else if let lead = store.areaLeadContext(caller: caller) {
             baseHeader = "〔來自「\(store.areaPath(lead.area.id, in: lead.session))」區長「\(lead.caller.title)」〕\n"
         } else if let sender, let session = store.commander(of: sender.id), session.chief != sender.id {
             baseHeader = "〔施工聊天室「\(sender.title)」回報〕\n"
@@ -506,6 +543,9 @@ extension MainWindowController {
                         finalResponse["watchInterval"] = Int(plan.params.interval)
                         if let wf = plan.params.watchFile { finalResponse["watchFile"] = wf }
                         if let root = effectiveRoot, !root.isEmpty { finalResponse["watchAllowedRoot"] = root }
+                        if AutoWatchPolicy.shouldQuietExitWhenIdle(targetModelCategory: c.modelCategory, watchFile: plan.params.watchFile) {
+                            finalResponse["watchQuietOnIdle"] = true
+                        }
                     } else {
                         EventLog.log("自動監看", "無法核發監看權杖（target=\(c.title)），本次派工未掛上自動監看")
                         finalResponse["watchError"] = "無法產生監看權杖，本次派工未掛上自動監看"
@@ -577,6 +617,7 @@ extension MainWindowController {
             if !deliveryContext.consumed, dispatch != nil {
                 _ = markCommanderDispatchSending(targetID: c.id, messageID: messageID, onlyIfQueued: true)
             }
+            quotaWakes.cancelScheduledWakeKeepingAttempts(for: c.id, reason: "codenv-todo send")
             return finish(response)
         }
         let deliveryTimeout: TimeInterval? = wait ? nil : 60
@@ -635,6 +676,7 @@ extension MainWindowController {
         if !deliveryContext.consumed, dispatch != nil {
             _ = markCommanderDispatchSending(targetID: c.id, messageID: messageID, onlyIfQueued: true)
         }
+        quotaWakes.cancelScheduledWakeKeepingAttempts(for: c.id, reason: "codenv-todo send")
     }
 
     private func commanderDispatchAssigner(caller: Conversation?, target: Conversation) -> Conversation? {
@@ -742,6 +784,7 @@ extension MainWindowController {
                 workspace.woken.remove(assigner.id)
                 EventLog.log("總指揮", "派工 #\(record.sequence) 完成通知送不進「\(assigner.title)」")
             } else {
+                quotaWakes.cancelScheduledWakeKeepingAttempts(for: assigner.id, reason: "施工完成通知")
                 AgyBridge.recordTestProbe(["event": "dispatch_notice_sent", "conversation": conversationID.uuidString.lowercased(),
                                            "assigner": assigner.id.uuidString.lowercased(), "sequence": record.sequence,
                                            "status": state, "summary": summary])
@@ -752,10 +795,13 @@ extension MainWindowController {
     /// 卡住監督使用和 07-1 完成通知相同的即時投遞通道，喚醒閒置區長／總指揮。
     @discardableResult
     func sendCommanderSupervisionNotice(to id: UUID, text: String) -> Bool {
-        guard let conversation = store.conversation(id), Store.isChat(conversation),
+        guard let conversation = store.conversation(id), conversation.claudeAccountID == nil, Store.isChat(conversation),
               !store.isArchived(conversation), let pane = workspace.pane(for: conversation) as? ChatPane else { return false }
         workspace.woken.insert(id)
-        if commanderDeliver(pane, QuoteText.neutralize(text), nil, false, nil, nil, "監督通知") { return true }
+        if commanderDeliver(pane, QuoteText.neutralize(text), nil, false, nil, nil, "監督通知") {
+            quotaWakes.cancelScheduledWakeKeepingAttempts(for: id, reason: "監督通知")
+            return true
+        }
         workspace.woken.remove(id)
         return false
     }
@@ -1256,6 +1302,7 @@ enum DispatchReconciler {
         var report = DispatchReconcileReport()
         let urlProvider = transcriptURLsProvider ?? { store.dispatchTranscriptURLs(for: $0) }
 
+        OutboxPersistence.scrubAllExpired(in: store.directory, now: now, ttl: ttl)
         let scannedOutboxes = OutboxPersistence.scanCommanderDispatches(in: store.directory)
         let hasNonTerminalLedger = store.conversations.contains { conv in
             (conv.commanderDispatches ?? []).contains { $0.state == nil || !$0.effectiveState.isTerminal }
@@ -1269,7 +1316,7 @@ enum DispatchReconciler {
         var interruptedTargets = Set<UUID>()
 
         // Pass 1：先處理所有 resuming 預約（崩潰點 R-A / R-B），完成父單定案或還原。
-        for ci in store.conversations.indices {
+        for ci in store.conversations.indices where store.conversations[ci].claudeAccountID == nil {
             guard var rows = store.conversations[ci].commanderDispatches,
                   rows.contains(where: { $0.effectiveState == .resuming }) else { continue }
             let conv = store.conversations[ci]
@@ -1356,7 +1403,7 @@ enum DispatchReconciler {
         }
 
         // Pass 2：掃描孤兒派工 outbox（崩潰點 2：outbox 有 isCommanderDispatch == true 或檔案讀不懂）→ 補建帳本或上報讀不懂檔案，並補清已終結之殘留寄件匣紀錄。
-        for entry in scannedOutboxes {
+        for entry in scannedOutboxes where store.conversation(entry.conversationID)?.claudeAccountID == nil {
             let outbox = OutboxPersistence(directory: store.directory, conversationID: entry.conversationID)
             let fileName = outbox.fileURL.lastPathComponent
             if entry.unreadable {
@@ -1479,7 +1526,7 @@ enum DispatchReconciler {
         }
 
         // Pass 3：對帳各聊天室的 queued／sending／running／舊存檔無 state／已中斷過期檢核。
-        for ci in store.conversations.indices {
+        for ci in store.conversations.indices where store.conversations[ci].claudeAccountID == nil {
             guard var rows = store.conversations[ci].commanderDispatches,
                   rows.contains(where: { $0.state == nil || !$0.effectiveState.isTerminal }) else { continue }
             let conv = store.conversations[ci]
@@ -1837,6 +1884,7 @@ extension Store {
 
     /// 取得對話在所有引擎的可能紀錄檔路徑（不須載入 ChatPane 即可供啟動對帳使用）。
     func dispatchTranscriptURLs(for c: Conversation) -> [URL] {
+        guard c.claudeAccountID == nil else { return [] }
         let dir = workingDirectory(for: c)
         let claude = Store.claudeTranscript(c.claudeSession, path: dir)
         let agy = AgyBridge.transcript(for: c.claudeSession)
@@ -1895,6 +1943,7 @@ extension Store {
 
     /// 通知收件人解析：優先 assignerID 本人（未封存聊天室）；若不可用改通知同 team 現任總指揮；仍不可用回 nil。
     func resolveDispatchNoticeRecipient(assignerID: UUID, targetID: UUID) -> UUID? {
+        guard conversation(assignerID)?.claudeAccountID == nil, conversation(targetID)?.claudeAccountID == nil else { return nil }
         if let assigner = conversation(assignerID), Store.isChat(assigner), !isArchived(assigner) {
             return assigner.id
         }
@@ -1908,7 +1957,7 @@ extension Store {
         }
         guard let session = teamSession,
               let chiefID = session.chief,
-              let chief = conversation(chiefID),
+              let chief = conversation(chiefID), chief.claudeAccountID == nil,
               Store.isChat(chief),
               !isArchived(chief),
               case .matched(let chiefSession) = resolveWakeCommanderSession(of: chief.id),
@@ -1934,7 +1983,7 @@ extension Store {
         guard let caller = conversation(callerPrefix: rawCaller) else {
             return .denied("找不到呼叫者聊天室（要在 codenv 的聊天室裡跑）")
         }
-        guard Store.isChat(caller) else {
+        guard caller.claudeAccountID == nil, Store.isChat(caller) else {
             return .denied("目前呼叫者不是可操作派工的聊天室")
         }
         guard !isArchived(caller) else {
@@ -2086,6 +2135,9 @@ extension Store {
         precheck: () -> String? = { nil },
         writeToEngine: (_ messageID: String, _ wireText: String) -> Bool
     ) -> [String: Any] {
+        guard conversation(targetID)?.claudeAccountID == nil, conversation(assignerID)?.claudeAccountID == nil else {
+            return ["ok": false, "error": "非預設帳號不支援派工"]
+        }
         let messageID = (rawDispatchID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 }
             ?? UUID().uuidString.lowercased()
         // Step 0
@@ -2212,6 +2264,9 @@ extension Store {
 
         switch auth {
         case .socket(let rawCaller):
+            if let soloErr = soloModeCommandError(cmd: "dispatch_resume", caller: rawCaller) {
+                return done(["ok": false, "error": soloErr])
+            }
             let caller: AuthenticatedDispatchCaller
             switch authenticateDispatchCaller(rawCaller) {
             case .authorized(let c): caller = c
@@ -2251,6 +2306,7 @@ extension Store {
         let parentRowIndex = matched[0].rowIndex
         let target = conversations[targetIndex]
         guard let parent = target.commanderDispatches?[parentRowIndex] else { return done(notFoundReply) }
+        guard target.claudeAccountID == nil, conversation(parent.assignerID)?.claudeAccountID == nil else { return done(notFoundReply) }
         let parentID = parent.messageID.lowercased()
         let parentState = parent.effectiveState
         let shortTargetID = String(target.id.uuidString.prefix(8)).lowercased()
@@ -2747,6 +2803,7 @@ extension Store {
 enum AutoWatchMode: String, Equatable {
     case explicit
     case `default`
+    case keep
     case off
 }
 
@@ -2797,10 +2854,51 @@ enum AutoWatchPolicy {
         ".ssh", ".claude", ".gnupg", ".aws", ".config", "Library", "Documents/claude-private",
     ]
 
+    struct WakeWatchDecision: Equatable {
+        let shouldAttachWatch: Bool
+        let shouldRevokeExistingWatches: Bool
+    }
+
+    /// 純喚醒（keep／default）不新掛監看也不撤銷既有監看；只有明確 --no-watch（off）才撤銷，明確 --watch（explicit）才新掛。
+    static func wakeWatchDecision(mode: AutoWatchMode) -> WakeWatchDecision {
+        switch mode {
+        case .explicit:
+            return WakeWatchDecision(shouldAttachWatch: true, shouldRevokeExistingWatches: false)
+        case .off:
+            return WakeWatchDecision(shouldAttachWatch: false, shouldRevokeExistingWatches: true)
+        case .keep, .default:
+            return WakeWatchDecision(shouldAttachWatch: false, shouldRevokeExistingWatches: false)
+        }
+    }
+
+    /// 只有「目標是 Claude 聊天室且未指定 --watch-file」時，才開啟「開工後閒置滿寬限即安靜結束」。
+    static func shouldQuietExitWhenIdle(targetModelCategory: String, watchFile: String?) -> Bool {
+        guard targetModelCategory.lowercased() == "claude" else { return false }
+        let trimmed = watchFile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty
+    }
+
+    /// 只有「Claude 目標且未指定 --watch-file 的 quiet 監看」在目標等待額度重置自動續做時，
+    /// 才略過停滯／逾時通知（waiting、missing、done，以及帶結果檔、非 Claude 或非 quiet 監看一律不抑制）。
+    static func shouldSuppressWatchNoticeForQuotaReset(
+        event: String,
+        targetModelCategory: String,
+        watchFile: String?,
+        isQuietWatch: Bool,
+        isTargetWaitingForQuotaReset: Bool
+    ) -> Bool {
+        guard isQuietWatch,
+              isTargetWaitingForQuotaReset,
+              shouldQuietExitWhenIdle(targetModelCategory: targetModelCategory, watchFile: watchFile) else {
+            return false
+        }
+        return event == "stalled" || event == "timeout"
+    }
+
     /// 判斷是否為隔離測試實例（同時涵蓋私人版 AI 工作台與公版 codenv，絕不寫死字串比對）。
     static func isIsolatedTestState(
         arguments: [String] = CommandLine.arguments,
-        productionSupportDir: URL = Edition.supportDir
+        productionSupportDir: URL = Edition.formalSupportDir
     ) -> Bool {
         guard let idx = arguments.firstIndex(of: "--state-dir"), idx + 1 < arguments.count else {
             return false
@@ -2909,10 +3007,13 @@ enum AutoWatchPolicy {
         let mode: AutoWatchMode
         if let rawMode = req["watchMode"], !(rawMode is NSNull) {
             guard let s = rawMode as? String, let parsed = AutoWatchMode(rawValue: s) else {
-                return .failure(AutoWatchPolicyError("watchMode 只接受 explicit、default 或 off"))
+                return .failure(AutoWatchPolicyError("watchMode 只接受 explicit、default、keep 或 off"))
             }
             if parsed == .off && hasAnyOption {
                 return .failure(AutoWatchPolicyError("--no-watch 不能與 --watch-* 參數同時使用"))
+            }
+            if parsed == .keep && hasAnyOption {
+                return .failure(AutoWatchPolicyError("watchMode=keep 不能與 --watch-* 參數同時使用"))
             }
             if parsed == .default && hasAnyOption {
                 mode = .explicit
@@ -2920,8 +3021,8 @@ enum AutoWatchPolicy {
                 mode = parsed
             }
         } else {
-            // 未傳 watchMode（相容既有直接打 socket 的測試／呼叫端）：有帶監看選項視為 explicit，否則 off。
-            mode = hasAnyOption ? .explicit : .off
+            // 未傳 watchMode（相容既有直接打 socket 的測試／呼叫端）：有帶監看選項視為 explicit，純 wake 保留既有監看（keep），其餘 off。
+            mode = hasAnyOption ? .explicit : (isWake ? .keep : .off)
         }
 
         if !isWake && isWait {
@@ -3510,7 +3611,10 @@ extension MainWindowController {
         event: String,
         detail: String?,
         rateLimiter: AutoWatchRateLimiter = .shared,
-        now: Date = Date()
+        now: Date = Date(),
+        watchFile: String? = nil,
+        isQuietWatch: Bool = false,
+        isTargetWaitingForQuotaReset: Bool = false
     ) -> [String: Any] {
         let text: String
         switch AutoWatchPolicy.formatNotice(event: event, targetTitle: targetTitle, watchID: watchID, detail: detail) {
@@ -3534,6 +3638,25 @@ extension MainWindowController {
                 "reason": event,
             ])
             return ["ok": false, "abandoned": true, "error": "派工者聊天室已封存、刪除或不可接收通知（已放棄，未改投他人）"]
+        }
+
+        let targetModelCategory = store.conversation(targetID)?.modelCategory ?? ""
+        if AutoWatchPolicy.shouldSuppressWatchNoticeForQuotaReset(
+            event: event,
+            targetModelCategory: targetModelCategory,
+            watchFile: watchFile,
+            isQuietWatch: isQuietWatch,
+            isTargetWaitingForQuotaReset: isTargetWaitingForQuotaReset
+        ) {
+            EventLog.log("自動監看", "目標「\(targetTitle)」正等待額度重置自動續做，略過 \(event) 通知（watchID=\(watchID.prefix(8))）")
+            AgyBridge.recordTestProbe([
+                "event": "auto_watch_notice_suppressed_quota_wait",
+                "assigner": assignerID.uuidString.lowercased(),
+                "target": targetID.uuidString.lowercased(),
+                "watchID": watchID,
+                "reason": event,
+            ])
+            return ["ok": true, "delivered": false, "suppressed": "quota_waiting", "watchID": watchID, "reason": event]
         }
 
         switch rateLimiter.checkAndRecord(assignerID: assignerID, targetID: targetID, watchID: watchID, event: event, now: now) {
@@ -3570,6 +3693,7 @@ extension MainWindowController {
         // 一律 now: false（排隊送入、絕不插斷正在工作的派工者）
         let delivered = commanderDeliver(pane, text, nil, false, nil, nil, "自動監看")
         if delivered {
+            quotaWakes.cancelScheduledWakeKeepingAttempts(for: assignerID, reason: "監看通知")
             AgyBridge.recordTestProbe([
                 "event": "auto_watch_notice_sent",
                 "assigner": assignerID.uuidString.lowercased(),
@@ -3612,13 +3736,21 @@ extension MainWindowController {
         case .slotExhausted:
             return ["ok": false, "error": "監看權杖該事件槽位已用完"]
         case .accepted(let entry):
+            let targetModelCategory = store.conversation(entry.targetID)?.modelCategory ?? ""
+            let isQuietWatch = AutoWatchPolicy.shouldQuietExitWhenIdle(
+                targetModelCategory: targetModelCategory,
+                watchFile: entry.watchFile
+            )
             return deliverAutoWatchNotice(
                 assignerID: entry.assignerID,
                 targetID: entry.targetID,
                 targetTitle: entry.targetTitle,
                 watchID: entry.watchID,
                 event: event,
-                detail: detail
+                detail: detail,
+                watchFile: entry.watchFile,
+                isQuietWatch: isQuietWatch,
+                isTargetWaitingForQuotaReset: quotaWakes.isWaitingForQuotaReset(entry.targetID)
             )
         }
     }

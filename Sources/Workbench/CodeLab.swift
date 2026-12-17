@@ -1593,12 +1593,22 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
         let files = scan.entries.map(\.relativePath)
         knownFileRelativePaths = Set(files)
         let cur = file.map(relativePath(of:))
-        if files.isEmpty {
-            filePopup.addItem(withTitle: L("（還沒有程式檔，點此開新檔案）"))
-            filePopup.lastItem?.isEnabled = false
-            filePopup.selectItem(at: 0)
-        } else {
-            for f in files {
+        // 「新檔案…」放最上面、接分隔線，再列檔案（檔案多時不用捲到底才找得到新檔案）
+        for entry in CodeLabFileBarModel.filePopupLayout(files: files) {
+            switch entry {
+            case .newFile:
+                let newItem = NSMenuItem(title: L("新檔案…"), action: #selector(newFileFromMenu), keyEquivalent: "")
+                newItem.target = self
+                newItem.isEnabled = true
+                newItem.image = Self.symbolImage("doc.badge.plus", size: 12.5 * sc, description: L("新檔案"))
+                filePopup.menu?.addItem(newItem)
+            case .separator:
+                filePopup.menu?.addItem(.separator())
+            case .emptyPlaceholder:
+                filePopup.addItem(withTitle: L("（還沒有程式檔，點此開新檔案）"))
+                filePopup.lastItem?.isEnabled = false
+                if let item = filePopup.lastItem { filePopup.select(item) }
+            case .file(let f):
                 let isCur = cur != nil && CodeLabFileBarModel.isSameRelativePath(f, cur!)
                 filePopup.addItem(withTitle: (isCur && dirty) ? "● " + f : f)
                 filePopup.lastItem?.representedObject = f
@@ -1606,12 +1616,6 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
                 if isCur, let item = filePopup.lastItem { filePopup.select(item) }
             }
         }
-        filePopup.menu?.addItem(.separator())
-        let newItem = NSMenuItem(title: L("新檔案…"), action: #selector(newFileFromMenu), keyEquivalent: "")
-        newItem.target = self
-        newItem.isEnabled = true
-        newItem.image = Self.symbolImage("doc.badge.plus", size: 12.5 * sc, description: L("新檔案"))
-        filePopup.menu?.addItem(newItem)
         filePopup.menu?.font = barFont
 
         let tree = CodeLabFileBarModel.buildTree(from: scan.entries)

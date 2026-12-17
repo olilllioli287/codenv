@@ -107,6 +107,13 @@ final class TerminalPane: NSView, LocalProcessTerminalViewDelegate {
         shelf?.background = pal.bg
     }
 
+    func startClaude(_ env: ClaudeEnvironment, arguments: [String]) throws {
+        guard env.executable.hasPrefix("/") else { throw ClaudeBlock("找不到 Claude CLI") }
+        let result = terminal.process.startProcessChecked(executable: env.executable, args: arguments,
+            environment: env.variables.map { "\($0.key)=\($0.value)" }, currentDirectory: env.cwd)
+        if case .failure = result { throw ClaudeBlock("無法建立 Claude 終端") }
+    }
+
     func start(executable: String, args: [String], directory: String?, environment: [String]? = nil) {
         var env = environment ?? Terminal.getEnvironmentVariables(termName: "xterm-256color")
         env.append("COLORTERM=truecolor")

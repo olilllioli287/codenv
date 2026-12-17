@@ -162,6 +162,15 @@ struct Conversation: Codable, Identifiable, Hashable {
     var title: String
     /// 交給 Claude Code 的對話編號：新開用 --session-id，之後用 --resume 接回同一段
     var claudeSession = UUID()
+    var claudeAccountID: UUID?
+    var claudeFallbackID: UUID?
+    var fallbackWeekly: Bool?
+    var fallbackFive: Bool?
+    var fallbackDaily: Bool?
+    var maxTrip: MaxTrip?
+    var automaticMoves: [Date]?
+    var claudeAwaitingResume: UUID?
+    var claudeHistoryExpected: Bool?
     var createdAt = Date()
     var lastOpened = Date()
     /// 使用者自己改過名字就不再跟著終端機標題變
@@ -213,7 +222,7 @@ struct Conversation: Codable, Identifiable, Hashable {
     var commanderDispatches: [CommanderDispatch]? = nil
     /// 每個聊天室單獨遞增，讓完成通知可以對回派工序號。
     var commanderDispatchSequence: Int? = nil
-    /// 休眠／闔蓋主動中斷時標記尚未做完的時間；舊 state 沒有此欄時為 nil（nil 不寫出）。
+    /// 主動中斷或派工中斷時標記尚未做完的時間；舊 state 沒有此欄時為 nil（nil 不寫出）。
     var interruptedAt: Date? = nil
     /// 舊模型已下架並自動遷移時，留待使用者首次看到該聊天室時顯示一次的提示文字；顯示後清除並落盤，舊 state 沒有此欄時為 nil。
     var pendingModelMigrationNotice: String? = nil
@@ -239,6 +248,8 @@ final class Store: ObservableObject {
     @Published var projects: [Project] = []
     /// 總指揮 Git 分頁的額外 repo 路徑（跟隨 state.json 保存）
     @Published var relatedGitRepos: [String] = []
+    lazy var claudeAccountManager = ClaudeAccountManager(store: self)
+    @Published var claudeAccounts: [ClaudeAccount] = []
     @Published var conversations: [Conversation] = []
     /// 「選取整個 Window」（點上方 Window 分頁、或 ⌘ 數字之後，當成框選目前 Window 的全部格子；此時 F2 改的是 Window 名字）。
     /// 點任一格、換紫框、打字就離開；不存檔
@@ -249,6 +260,10 @@ final class Store: ObservableObject {
     let selectionSynced = PassthroughSubject<UUID?, Never>()
     @Published var selected: UUID? {        // 目前打開的對話
         didSet {
+            if let id = selected, let c = conversation(id) {
+                if wantsVocab(c) { lastVocabSelected = id }
+                else { lastLegacySelected = id }
+            }
             if selected != oldValue { selectionSynced.send(selected) }
             guard readyForSelectionClear, selected != oldValue else { return }
             selectionClearSeq &+= 1
@@ -260,7 +275,22 @@ final class Store: ObservableObject {
             }
         }
     }
-    @Published var selectedProject: UUID?   // 「新對話」要開在哪個專案
+    @Published var selectedProject: UUID? {   // 「新對話」要開在哪個專案
+        didSet {
+            if let pid = selectedProject, let p = project(pid),
+               vocabGroupID == nil || p.groupID != vocabGroupID {
+                lastLegacySelectedProject = pid
+            }
+        }
+    }
+    /// 我們自己建立的單字專區群組與聊天室明確標記（不以群組名稱推斷；使用者既有「單字學習」群組一律視為一般群組）。
+    @Published var vocabGroupID: UUID? = nil
+    @Published var vocabConversationIDs: Set<UUID> = []
+    /// 切到單字區存檔時保留給舊版與首頁／codelab 的選取紀錄。
+    private var lastLegacySelected: UUID? = nil
+    private var lastLegacySelectedProject: UUID? = nil
+    private var lastVocabSelected: UUID? = nil
+    private var lastVocabCurrentSession: UUID? = nil
     /// 每段對話現在的狀態（側欄燈號用，不存檔）：工作中、等你；做完但還沒看的放 unread
     @Published var status: [UUID: ChatStatus] = [:] {
         didSet {   // 從閒著變成工作中／等你的那一刻（「正在跑」的 main 那行算時間用）
@@ -276,6 +306,9 @@ final class Store: ObservableObject {
     private(set) var busySince: [UUID: Date] = [:]
     /// 每段對話 Claude 實際回報在用的模型（claude-opus-5-5…，不存檔）：沒自己選模型時「預設」到底是哪個，看這裡
     @Published var liveModel: [UUID: String] = [:]
+    /// 每段對話尚未獲引擎確認的權限模式切換目標（不存檔）：新建聊天室時須與已確認模式取較嚴者，不可繼承尚未確認的放寬。
+    var pendingPermissionModes: [UUID: String] = [:]
+    var launchPermissionModes: [UUID: String] = [:]
     /// 在背景替這段對話跑的模型（本機模型自動壓縮時請 Claude Haiku 整理摘要）：右側欄「使用中」也列出來
     @Published var backgroundModel: [UUID: String] = [:]
 
@@ -303,23 +336,52 @@ final class Store: ObservableObject {
     @Published var browserZoom: [String: Double] = [:]
     @Published var currentSession: UUID? {
         didSet {
+            if let id = currentSession, sessions.first(where: { $0.id == id })?.area == Store.vocabArea {
+                lastVocabCurrentSession = id
+            }
             followSessionArea()
             if currentSession != oldValue { selectionSynced.send(selected) }
         }
     }
-    /// 目前看哪一區：home＝首頁、codelab＝程式碼學習專區（側欄最左邊的圖示列）。兩區各有自己的一套 Session／Window（Layout.swift）
+    static let workspaceAreaKey = "workspaceArea"
+    static let workspaceAreaV2Key = "workspaceAreaV2"
+
+    /// 讀取啟動專區：優先讀新版鍵（支援 vocab），沒有時沿用舊版 workspaceArea／sidebarMode（home／codelab）。
+    static func initialWorkspaceArea(defaults d: UserDefaults = appDefaults) -> String {
+        if let v2 = d.string(forKey: workspaceAreaV2Key),
+           v2 == Store.vocabArea || v2 == Store.codeLabArea || v2 == "home" {
+            return v2
+        }
+        let saved = d.string(forKey: workspaceAreaKey) ?? d.string(forKey: "sidebarMode")
+        return saved == Store.codeLabArea ? Store.codeLabArea : "home"
+    }
+
+    /// 持久化目前專區：舊鍵 workspaceArea 只寫舊版認得的 home／codelab；vocab 另存於 workspaceAreaV2。
+    static func persistWorkspaceArea(_ raw: String, defaults d: UserDefaults = appDefaults) {
+        let normalized = normalizedArea(raw)
+        d.set(normalized, forKey: workspaceAreaV2Key)
+        if normalized == "home" || normalized == Store.codeLabArea {
+            d.set(normalized, forKey: workspaceAreaKey)
+        } else {
+            let legacy = d.string(forKey: workspaceAreaKey)
+            if legacy != "home" && legacy != Store.codeLabArea {
+                d.set("home", forKey: workspaceAreaKey)
+            }
+        }
+    }
+
+    /// 目前看哪一區：home＝首頁、codelab＝程式碼學習專區、vocab＝單字學習專區（側欄最左邊的圖示列）。各區各有自己的一套 Session／Window（Layout.swift）
     @Published var area: String = {
-        // 舊版把首頁／codelab 記在 sidebarMode；先保留區域記憶，讓新左欄模式能獨立使用原本的鍵。
-        let saved = appDefaults.string(forKey: "workspaceArea") ?? appDefaults.string(forKey: "sidebarMode")
-        let area = saved == Store.codeLabArea ? Store.codeLabArea : "home"
-        appDefaults.set(area, forKey: "workspaceArea")
+        let area = Store.initialWorkspaceArea(defaults: appDefaults)
+        Store.persistWorkspaceArea(area, defaults: appDefaults)
         return area
     }() {
-        didSet { appDefaults.set(area, forKey: "workspaceArea") }
+        didSet { Store.persistWorkspaceArea(area, defaults: appDefaults) }
     }
 
     private let url: URL
-    /// 存檔所在的資料夾（分類檔 classification.json 也放這裡）
+    private let vocabURL: URL
+    /// 存檔所在的資料夾（分類檔 classification.json 與單字區狀態 vocab-state.json 也放這裡）
     var directory: URL { url.deletingLastPathComponent() }
     private var saveWork: DispatchWorkItem?
     /// 上次把 state.json 複製成 state.json.bak 的時間：每次開 App 第一次存檔前備一份，之後最多一小時一次
@@ -347,6 +409,8 @@ final class Store: ObservableObject {
     /// state.json 讀不懂、又沒能另存備份：保護原檔，不存檔
     private var lastProtectedWarn: Date?
     private var protectOriginal = false
+    /// vocab-state.json 解不開或無法另存備份：保護原檔，本次不覆寫 vocab-state.json（不影響 state.json 存檔）
+    private var protectVocabOriginal = false
     /// 唯讀保護模式（protectOriginal == true）下不改磁碟，將一次性遷移提示與已顯示紀錄留在記憶體，避免同次啟動重複洗版。
     private var ephemeralMigrationNotices: [UUID: String] = [:]
     private var shownEphemeralMigrationNotices: Set<UUID> = []
@@ -377,8 +441,16 @@ final class Store: ObservableObject {
     private(set) var loadFailed = false
     /// 設定檔現在不能存（保護原檔中）
     var isSaveProtected: Bool { protectOriginal }
+    /// 單字區設定檔現在不能覆寫（vocab-state.json 保護原檔中）
+    var isVocabSaveProtected: Bool { protectVocabOriginal }
+    /// vocab-state.json 讀不到時另存的備份檔名（位於 state 同資料夾）
+    private(set) var vocabBackupFilename: String? = nil
+    /// 單字區進入寫入保護時的明確提示（說明原檔讀不到與備份檔名）；未保護時為 nil
+    private(set) var vocabSaveProtectionMessage: String? = nil
     /// 對話真的被刪掉時通知（排程跟著清）；差集清理會在 state.json 壞掉時把排程全刪，所以改成只認明確的刪除
     var onConversationRemoved: ((UUID) -> Void)?
+    /// 對話被封存時通知（額度續做取消並歸零）
+    var onConversationArchived: ((UUID) -> Void)?
     /// 啟動時發現的大問題（讀不到 state.json）：App 開起來後跳一次提示，不能靜默不存檔
     var startupProblem: String?
     /// 開 App 提示的標題（nil＝「設定檔讀不到，這次不會存檔」）；用備份還原時換成還原的說法
@@ -388,6 +460,7 @@ final class Store: ObservableObject {
     private struct State: Codable {
         var projects: [Project]
         var relatedGitRepos: [String]? = nil
+        var claudeAccounts: [ClaudeAccount]? = nil
         var conversations: [Conversation]
         var selected: UUID?
         var selectedProject: UUID?
@@ -398,7 +471,108 @@ final class Store: ObservableObject {
         /// ⌘ W 關掉的 Window（重開 App 後 ⌘ ⇧ T、側欄點聊天室還找得回來）。只存關整個 Window 的，關單一格的不存
         var closedWindows: [ClosedWindow]? = nil
     }
+
+    /// 單字學習專區的獨立存檔（與 state.json 同資料夾的 vocab-state.json）：
+    /// 1. 舊版 App 不認得也不會改寫此檔，跨版本開啟並回寫 state.json 不影響單字區；
+    /// 2. 各欄位獨立容錯解碼，單一非版面欄位損壞時仍保留其餘版面、聊天室、群組、關閉與封存紀錄。
+    private struct VocabState: Codable {
+        var sessions: [SessionLayout]? = nil
+        var currentSession: UUID? = nil
+        var selected: UUID? = nil
+        var groupID: UUID? = nil
+        var group: ConvGroup? = nil
+        var conversationIDs: [UUID]? = nil
+        var conversations: [Conversation]? = nil
+        var projects: [Project]? = nil
+        var closedWindows: [ClosedWindow]? = nil
+
+        /// 非編碼欄位：紀錄本次解碼失敗的欄位與是否至少解出一個有效欄位。
+        var failedFields: [String] = []
+        var hasAnyValidField: Bool = false
+
+        enum CodingKeys: String, CodingKey {
+            case sessions, currentSession, selected
+            case groupID, group, conversationIDs, conversations, projects, closedWindows
+        }
+
+        init(
+            sessions: [SessionLayout]? = nil,
+            currentSession: UUID? = nil,
+            selected: UUID? = nil,
+            groupID: UUID? = nil,
+            group: ConvGroup? = nil,
+            conversationIDs: [UUID]? = nil,
+            conversations: [Conversation]? = nil,
+            projects: [Project]? = nil,
+            closedWindows: [ClosedWindow]? = nil
+        ) {
+            self.sessions = sessions
+            self.currentSession = currentSession
+            self.selected = selected
+            self.groupID = groupID
+            self.group = group
+            self.conversationIDs = conversationIDs
+            self.conversations = conversations
+            self.projects = projects
+            self.closedWindows = closedWindows
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            var failed: [String] = []
+            var valid = false
+            func decodeField<T: Decodable>(_ type: T.Type, forKey key: CodingKeys) -> T? {
+                do {
+                    let value = try c.decodeIfPresent(type, forKey: key)
+                    if value != nil { valid = true }
+                    return value
+                } catch {
+                    failed.append(key.rawValue)
+                    return nil
+                }
+            }
+            sessions = decodeField([SessionLayout].self, forKey: .sessions)
+            currentSession = decodeField(UUID.self, forKey: .currentSession)
+            selected = decodeField(UUID.self, forKey: .selected)
+            groupID = decodeField(UUID.self, forKey: .groupID)
+            group = decodeField(ConvGroup.self, forKey: .group)
+            conversationIDs = decodeField([UUID].self, forKey: .conversationIDs)
+            conversations = decodeField([Conversation].self, forKey: .conversations)
+            projects = decodeField([Project].self, forKey: .projects)
+            closedWindows = decodeField([ClosedWindow].self, forKey: .closedWindows)
+            failedFields = failed
+            hasAnyValidField = valid
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encodeIfPresent(sessions, forKey: .sessions)
+            try c.encodeIfPresent(currentSession, forKey: .currentSession)
+            try c.encodeIfPresent(selected, forKey: .selected)
+            try c.encodeIfPresent(groupID, forKey: .groupID)
+            try c.encodeIfPresent(group, forKey: .group)
+            try c.encodeIfPresent(conversationIDs, forKey: .conversationIDs)
+            try c.encodeIfPresent(conversations, forKey: .conversations)
+            try c.encodeIfPresent(projects, forKey: .projects)
+            try c.encodeIfPresent(closedWindows, forKey: .closedWindows)
+        }
+    }
     struct ClosedWindow: Codable { var session: UUID; var index: Int; var window: WindowLayout; var placeholder: UUID? }
+
+    private static func backupUnreadableFile(at dir: URL, filename: String, data: Data) -> URL? {
+        let f = DateFormatter(); f.dateFormat = "MMdd-HHmmss"
+        let stamp = f.string(from: Date())
+        var backupURL = dir.appendingPathComponent("\(filename).讀不到-\(stamp)")
+        if FileManager.default.fileExists(atPath: backupURL.path) {
+            backupURL = dir.appendingPathComponent("\(filename).讀不到-\(stamp)-\(UUID().uuidString.prefix(6).lowercased())")
+        }
+        do {
+            try data.write(to: backupURL)
+            return backupURL
+        } catch {
+            return nil
+        }
+    }
 
     /// 僅主檔為空檔或不存在（非「非空但損壞」），且備份有不可恢復資料時才走空／缺主檔保護分支；
     /// 兩檔皆非空且損壞時交由後續損壞主檔分支統一另存與記日誌，避免先寫一筆「空檔或不存在」日誌。
@@ -407,9 +581,10 @@ final class Store: ObservableObject {
     }
 
     init(directory: URL? = nil) {
-        let dir = directory ?? Edition.supportDir
+        let dir = directory ?? ClaudeTestRoots.state ?? Edition.supportDir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         url = dir.appendingPathComponent("state.json")
+        vocabURL = dir.appendingPathComponent("vocab-state.json")
         relatedGitRepos = Self.defaultRelatedGitRepos
         var raw = try? Data(contentsOf: url)
         let bakURL = dir.appendingPathComponent("state.json.bak")
@@ -459,17 +634,23 @@ final class Store: ObservableObject {
             startupProblem = L("state.json 是空檔或不存在，但 state.json.bak 非空且讀不懂或讀不到。為了保留備份，這次執行不會存檔；請先手動複製保存備份再修復。")
             EventLog.log("檔案", "state.json 空檔或不存在，state.json.bak 非空但讀不懂／讀不到，本次不存檔以保護備份")
         }
+        var loadedLegacyCurrentSession: UUID? = nil
+        var loadedLegacySelected: UUID? = nil
+        var legacyClosed: [Closed] = []
         if let data = raw, let s = try? JSONDecoder().decode(State.self, from: data) {
             projects = s.projects
             relatedGitRepos = s.relatedGitRepos ?? Self.defaultRelatedGitRepos
+            claudeAccounts = s.claudeAccounts ?? []
             conversations = s.conversations
-            selected = s.selected
+            groups = s.groups ?? []
+            lastLegacySelected = s.selected
+            lastLegacySelectedProject = s.selectedProject
             selectedProject = s.selectedProject
             sessions = s.sessions ?? []
-            currentSession = s.currentSession
-            groups = s.groups ?? []
+            loadedLegacyCurrentSession = s.currentSession
+            loadedLegacySelected = s.selected
             browserZoom = s.browserZoom ?? [:]
-            Store.closed = (s.closedWindows ?? []).map { .window(session: $0.session, index: $0.index, window: $0.window, placeholder: $0.placeholder) }
+            legacyClosed = (s.closedWindows ?? []).map { .window(session: $0.session, index: $0.index, window: $0.window, placeholder: $0.placeholder) }
         } else if let data = raw, !data.isEmpty {
             // 讀不懂（檔案壞了、或是新版的格式）：先另存一份，不然等一下存檔會把整份清單蓋成空的
             let f = DateFormatter(); f.dateFormat = "MMdd-HHmmss"
@@ -490,18 +671,103 @@ final class Store: ObservableObject {
                 EventLog.log("檔案", "state.json 無法讀取，另存副本失敗；原檔仍受保護")
             }
         } else if raw == nil, FileManager.default.fileExists(atPath: url.path) {
-            // 檔案在但讀不出來（權限、暫時讀不到）：只有確認為 0 byte 時才能當空檔重建；屬性也讀不到就保護原檔。
-            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-            let size = (attributes?[.size] as? NSNumber)?.intValue
-            if size == 0 {
-                // 空檔沒有可保留的資料，照預設空狀態繼續；saveNow 會正常重建。
+            // 檔案存在但讀不出來（權限、暫時讀不到；即使大小為 0 byte 也不例外）：走保護原檔流程，避免覆蓋原檔或備份。
+            protectOriginal = true
+            loadFailed = true
+            startupProblem = L("codenv 讀不到設定檔 state.json（可能是權限或磁碟問題）。為了不蓋掉它，這次執行不會存檔，改動關掉就沒了。請先確認「\(url.path)」讀得到（權限、iCloud 或外接碟），再重開 codenv。")
+            EventLog.log("檔案", "state.json 存在但讀不出來，本次不存檔以保護原檔")
+        }
+
+        // 獨立讀取單字區設定檔 vocab-state.json：不影響 state.json 載入與存檔。
+        var loadedVocab: [SessionLayout] = []
+        var loadedVocabCurrentSession: UUID? = nil
+        var loadedVocabSelected: UUID? = nil
+        var vocabClosed: [Closed] = []
+        if FileManager.default.fileExists(atPath: vocabURL.path) {
+            if let vocabRaw = try? Data(contentsOf: vocabURL) {
+                if !vocabRaw.isEmpty, let vs = try? JSONDecoder().decode(VocabState.self, from: vocabRaw) {
+                    if !vs.failedFields.isEmpty {
+                        let fieldsDesc = vs.failedFields.joined(separator: ", ")
+                        if let backupURL = Self.backupUnreadableFile(at: dir, filename: "vocab-state.json", data: vocabRaw) {
+                            vocabBackupFilename = backupURL.lastPathComponent
+                            EventLog.log("檔案", "vocab-state.json 部分欄位無法讀取（\(fieldsDesc)），已另存原檔備份 \(backupURL.lastPathComponent)")
+                        } else {
+                            protectVocabOriginal = true
+                            vocabSaveProtectionMessage = L("單字區設定檔 vocab-state.json 讀不到，且另存備份失敗，原檔仍保留在原位置。為避免覆蓋原檔，目前暫時無法建立或搬入單字聊天室；請先手動備份並修復原檔後重開 codenv。")
+                            EventLog.log("檔案", "vocab-state.json 部分欄位無法讀取（\(fieldsDesc)）且另存備份失敗，本次不覆寫原檔")
+                        }
+                        if !vs.hasAnyValidField {
+                            protectVocabOriginal = true
+                            if let backupName = vocabBackupFilename {
+                                vocabSaveProtectionMessage = L("單字區設定檔 vocab-state.json 讀不到，已將原檔備份為「\(backupName)」。為避免覆蓋原檔，目前暫時無法建立或搬入單字聊天室；請修復原檔後重開 codenv。")
+                            }
+                        }
+                    }
+                    if vs.hasAnyValidField || vs.failedFields.isEmpty {
+                        vocabGroupID = vs.groupID ?? vs.group?.id
+                        if var vg = vs.group {
+                            vg.parentID = nil
+                            if !groups.contains(where: { $0.id == vg.id }) {
+                                groups.append(vg)
+                            }
+                        }
+                        if let vps = vs.projects {
+                            for p in vps where !projects.contains(where: { $0.id == p.id }) {
+                                projects.append(p)
+                            }
+                        }
+                        if let vcs = vs.conversations {
+                            for c in vcs where !conversations.contains(where: { $0.id == c.id }) {
+                                conversations.append(c)
+                            }
+                        }
+                        vocabConversationIDs = Set(vs.conversationIDs ?? []).union((vs.conversations ?? []).map(\.id))
+                        lastVocabSelected = vs.selected
+                        loadedVocabSelected = vs.selected
+                        loadedVocab = (vs.sessions ?? []).map { session -> SessionLayout in
+                            var copy = session
+                            copy.area = Store.vocabArea
+                            return copy
+                        }
+                        let validVocabCurrent = vs.currentSession.flatMap { id in
+                            loadedVocab.contains(where: { $0.id == id }) ? id : nil
+                        }
+                        loadedVocabCurrentSession = validVocabCurrent ?? loadedVocab.first?.id
+                        lastVocabCurrentSession = loadedVocabCurrentSession
+                        vocabClosed = (vs.closedWindows ?? []).map { .window(session: $0.session, index: $0.index, window: $0.window, placeholder: $0.placeholder) }
+                    }
+                } else {
+                    protectVocabOriginal = true
+                    if !vocabRaw.isEmpty {
+                        if let backupURL = Self.backupUnreadableFile(at: dir, filename: "vocab-state.json", data: vocabRaw) {
+                            vocabBackupFilename = backupURL.lastPathComponent
+                            vocabSaveProtectionMessage = L("單字區設定檔 vocab-state.json 讀不到，已將原檔備份為「\(backupURL.lastPathComponent)」。為避免覆蓋原檔，目前暫時無法建立或搬入單字聊天室；請修復原檔後重開 codenv。")
+                            EventLog.log("檔案", "vocab-state.json 無法讀取，已另存備份 \(backupURL.lastPathComponent)，本次單字區開空且不覆寫原檔")
+                        } else {
+                            vocabSaveProtectionMessage = L("單字區設定檔 vocab-state.json 讀不到，且另存備份失敗，原檔仍保留在原位置。為避免覆蓋原檔，目前暫時無法建立或搬入單字聊天室；請先手動備份並修復原檔後重開 codenv。")
+                            EventLog.log("檔案", "vocab-state.json 無法讀取且另存備份失敗，本次單字區開空且不覆寫原檔")
+                        }
+                    } else {
+                        vocabSaveProtectionMessage = L("單字區設定檔 vocab-state.json 為空檔而無法讀取，原檔仍保留在原位置。為避免覆蓋原檔，目前暫時無法建立或搬入單字聊天室；請確認原檔後重開 codenv。")
+                        EventLog.log("檔案", "vocab-state.json 為空檔，本次單字區開空且不覆寫原檔")
+                    }
+                }
             } else {
-                protectOriginal = true
-                loadFailed = true
-                startupProblem = L("codenv 讀不到設定檔 state.json（可能是權限或磁碟問題）。為了不蓋掉它，這次執行不會存檔，改動關掉就沒了。請先確認「\(url.path)」讀得到（權限、iCloud 或外接碟），再重開 codenv。")
-                EventLog.log("檔案", "state.json 存在但讀不出來，本次不存檔以保護原檔")
+                protectVocabOriginal = true
+                vocabSaveProtectionMessage = L("單字區設定檔 vocab-state.json 存在但讀不出來（可能是權限或磁碟問題），原檔仍保留在原位置。為避免覆蓋原檔，目前暫時無法建立或搬入單字聊天室；請確認檔案可讀後重開 codenv。")
+                EventLog.log("檔案", "vocab-state.json 存在但讀不出來，本次單字區開空且不覆寫原檔")
             }
         }
+        let existingSessionIDs = Set(sessions.map(\.id))
+        sessions.append(contentsOf: loadedVocab.filter { !existingSessionIDs.contains($0.id) })
+        if area == Store.vocabArea {
+            currentSession = loadedVocabCurrentSession ?? loadedLegacyCurrentSession
+            selected = loadedVocabSelected ?? loadedLegacySelected
+        } else {
+            currentSession = loadedLegacyCurrentSession
+            selected = loadedLegacySelected
+        }
+        Store.closed = area == Store.vocabArea ? (legacyClosed + vocabClosed) : (vocabClosed + legacyClosed)
         let shouldMigrateHydrogenModels = !appDefaults.bool(forKey: Self.hydrogenModelMigrationDoneKey) && !loadFailed && !protectOriginal
         var migratedConversationModels = false
         if shouldMigrateHydrogenModels {
@@ -585,9 +851,117 @@ final class Store: ObservableObject {
 
     func saveNow() -> Bool {
         if CommandLine.arguments.contains("--state-dir") { probeSaveCount += 1 }
-        let s = State(projects: projects, relatedGitRepos: relatedGitRepos, conversations: conversations, selected: selected, selectedProject: selectedProject,
-                      sessions: sessions, currentSession: currentSession, groups: groups, browserZoom: browserZoom,
-                      closedWindows: Store.closed.compactMap { if case .window(let s, let i, let w, let p) = $0 { return ClosedWindow(session: s, index: i, window: w, placeholder: p) } else { return nil } })
+        let legacySessions = sessions.filter { $0.area != Store.vocabArea }
+        let savedVocabSessions = sessions.filter { $0.area == Store.vocabArea }
+        let vocabSessionIDs = Set(savedVocabSessions.map(\.id))
+        let currentIsVocab = currentSession.map { vocabSessionIDs.contains($0) } ?? false
+        let legacyCurrentSession: UUID?
+        let savedVocabCurrentSession: UUID?
+        if currentIsVocab {
+            savedVocabCurrentSession = currentSession
+            let legacyArea = appDefaults.string(forKey: Self.workspaceAreaKey) == Self.codeLabArea ? Self.codeLabArea : "home"
+            let remembered = appDefaults.string(forKey: "areaSession." + legacyArea).flatMap(UUID.init(uuidString:))
+            if let r = remembered, legacySessions.contains(where: { $0.id == r }) {
+                legacyCurrentSession = r
+            } else {
+                legacyCurrentSession = legacySessions.first(where: { $0.area == nil })?.id ?? legacySessions.first?.id
+            }
+        } else {
+            legacyCurrentSession = currentSession
+            let rememberedVocab = appDefaults.string(forKey: "areaSession." + Self.vocabArea).flatMap(UUID.init(uuidString:))
+            if let last = lastVocabCurrentSession, savedVocabSessions.contains(where: { $0.id == last }) {
+                savedVocabCurrentSession = last
+            } else if let r = rememberedVocab, savedVocabSessions.contains(where: { $0.id == r }) {
+                savedVocabCurrentSession = r
+            } else {
+                savedVocabCurrentSession = savedVocabSessions.first?.id
+            }
+        }
+        let savedVocabGroup = vocabGroupID.flatMap { vid in groups.first { $0.id == vid } }
+        let legacyGroups = groups.filter { $0.id != vocabGroupID }
+        let savedVocabConversations = conversations.filter { wantsVocab($0) }
+        let vocabConvIDSet = Set(savedVocabConversations.map(\.id))
+        let legacyConversations = conversations.filter { !vocabConvIDSet.contains($0.id) }
+        let legacyConvIDSet = Set(legacyConversations.map(\.id))
+        let legacyConvProjectIDs = Set(legacyConversations.map(\.projectID))
+        let savedVocabProjects = projects.filter { p in
+            vocabGroupID != nil && p.groupID == vocabGroupID && !legacyConvProjectIDs.contains(p.id)
+        }
+        let vocabOnlyProjectIDs = Set(savedVocabProjects.map(\.id))
+        let legacyProjects = projects.filter { !vocabOnlyProjectIDs.contains($0.id) }
+        let legacyProjectIDs = Set(legacyProjects.map(\.id))
+
+        func focusedID(in sessionID: UUID?, among pool: [SessionLayout], allowed: Set<UUID>) -> UUID? {
+            guard let sid = sessionID, let s = pool.first(where: { $0.id == sid }) else { return nil }
+            let win = s.windows.first { $0.id == s.current && !$0.detached } ?? s.windows.first { !$0.detached }
+            if let f = win?.focused, allowed.contains(f) { return f }
+            return nil
+        }
+
+        let legacySelected: UUID?
+        if let sel = selected, legacyConvIDSet.contains(sel) {
+            legacySelected = sel
+        } else if let last = lastLegacySelected, legacyConvIDSet.contains(last) {
+            legacySelected = last
+        } else {
+            legacySelected = focusedID(in: legacyCurrentSession, among: legacySessions, allowed: legacyConvIDSet)
+        }
+
+        let savedVocabSelected: UUID?
+        if let sel = selected, vocabConvIDSet.contains(sel) {
+            savedVocabSelected = sel
+        } else if let last = lastVocabSelected, vocabConvIDSet.contains(last) {
+            savedVocabSelected = last
+        } else {
+            savedVocabSelected = focusedID(in: savedVocabCurrentSession, among: savedVocabSessions, allowed: vocabConvIDSet)
+        }
+
+        let legacySelectedProject: UUID?
+        if let sp = selectedProject, legacyProjectIDs.contains(sp) {
+            legacySelectedProject = sp
+        } else if let last = lastLegacySelectedProject, legacyProjectIDs.contains(last) {
+            legacySelectedProject = last
+        } else {
+            legacySelectedProject = legacyProjects.first?.id
+        }
+
+        var legacyClosedWindows: [ClosedWindow] = []
+        var vocabClosedWindows: [ClosedWindow] = []
+        for item in Store.closed {
+            guard case .window(let s, let i, let w, let p) = item else { continue }
+            let cw = ClosedWindow(session: s, index: i, window: w, placeholder: p)
+            let isVocabClosed = vocabSessionIDs.contains(s)
+                || (w.root?.leaves.contains(where: { vocabConvIDSet.contains($0) }) ?? false)
+            if isVocabClosed {
+                vocabClosedWindows.append(cw)
+            } else {
+                legacyClosedWindows.append(cw)
+            }
+        }
+
+        let sortedVocabIDs = vocabConvIDSet.sorted { $0.uuidString < $1.uuidString }
+        let s = State(projects: legacyProjects, relatedGitRepos: relatedGitRepos, claudeAccounts: claudeAccounts.isEmpty ? nil : claudeAccounts, conversations: legacyConversations, selected: legacySelected, selectedProject: legacySelectedProject,
+                      sessions: legacySessions, currentSession: legacyCurrentSession,
+                      groups: legacyGroups, browserZoom: browserZoom,
+                      closedWindows: legacyClosedWindows)
+        let hasVocabData = !savedVocabSessions.isEmpty
+            || !savedVocabConversations.isEmpty
+            || vocabGroupID != nil
+            || savedVocabGroup != nil
+            || !savedVocabProjects.isEmpty
+            || !vocabClosedWindows.isEmpty
+            || savedVocabSelected != nil
+        let vocabState = VocabState(
+            sessions: savedVocabSessions.isEmpty ? nil : savedVocabSessions,
+            currentSession: savedVocabSessions.isEmpty ? nil : savedVocabCurrentSession,
+            selected: savedVocabSelected,
+            groupID: vocabGroupID,
+            group: savedVocabGroup,
+            conversationIDs: sortedVocabIDs.isEmpty ? nil : sortedVocabIDs,
+            conversations: savedVocabConversations.isEmpty ? nil : savedVocabConversations,
+            projects: savedVocabProjects.isEmpty ? nil : savedVocabProjects,
+            closedWindows: vocabClosedWindows.isEmpty ? nil : vocabClosedWindows
+        )
         guard !protectOriginal else {
             // 保護模式：有改動要存的時候（不是只有啟動那一次）每 10 分鐘提醒一次「這次的改動不會存」，免得使用者忙了半天才發現
             if lastProtectedWarn.map({ Date().timeIntervalSince($0) > 600 }) ?? true {
@@ -599,7 +973,8 @@ final class Store: ObservableObject {
         guard let data = try? JSONEncoder().encode(s) else { return false }
         // 備份：覆蓋前先把現在這份（讀得懂的才算）複製成 .bak，壞掉時開 App 會自動拿它還原
         if lastBackup.map({ Date().timeIntervalSince($0) > 3600 }) ?? true,
-           let cur = try? Data(contentsOf: url), !cur.isEmpty, (try? JSONDecoder().decode(State.self, from: cur)) != nil {
+           let cur = try? Data(contentsOf: url), !cur.isEmpty,
+           (try? JSONDecoder().decode(State.self, from: cur)) != nil {
             let bak = url.deletingLastPathComponent().appendingPathComponent("state.json.bak")
             let bt = bak.appendingPathExtension("tmp-\(getpid())")
             if (try? cur.write(to: bt)) != nil {
@@ -619,9 +994,6 @@ final class Store: ObservableObject {
             Store.fsyncFile(tmp.path)      // 改名前先把暫存檔落盤，當機時不會留下改名成功但內容是空的檔
             if FileManager.default.fileExists(atPath: url.path) { _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp) }
             else { try FileManager.default.moveItem(at: tmp, to: url) }      // 第一次存、或檔案被刪了：沒有東西可以替換，直接放進去
-            if saveFailures > 0 { EventLog.log("檔案", "state.json 存檔恢復（之前連續失敗 \(saveFailures) 次）") }
-            saveFailures = 0
-            return true
         } catch {
             let ns = error as NSError
             try? FileManager.default.removeItem(at: tmp)
@@ -639,11 +1011,41 @@ final class Store: ObservableObject {
             }
             return false
         }
+        // 獨立原子寫入 vocab-state.json（受保護時跳過，保留原檔不動）
+        if !protectVocabOriginal && (hasVocabData || FileManager.default.fileExists(atPath: vocabURL.path)) {
+            guard let vocabData = try? JSONEncoder().encode(vocabState) else { return false }
+            let vtmp = vocabURL.appendingPathExtension("tmp-\(getpid())")
+            do {
+                try vocabData.write(to: vtmp)
+                Store.fsyncFile(vtmp.path)
+                if FileManager.default.fileExists(atPath: vocabURL.path) { _ = try FileManager.default.replaceItemAt(vocabURL, withItemAt: vtmp) }
+                else { try FileManager.default.moveItem(at: vtmp, to: vocabURL) }
+            } catch {
+                let ns = error as NSError
+                try? FileManager.default.removeItem(at: vtmp)
+                EventLog.log("檔案", "vocab-state.json 存檔失敗（\(ns.domain) \(ns.code)）")
+                saveFailures += 1
+                if saveFailures == 1 { onSaveProblem?(L("codenv 的單字區設定檔 vocab-state.json 存不進去（\(ns.localizedDescription)）。剛才的改動還沒存好，先不要關掉 codenv；它會每 30 秒自動再試，磁碟空間或權限恢復後就會存好。")) }
+                if !retryPending {
+                    retryPending = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                        guard let self else { return }
+                        self.retryPending = false
+                        if self.saveFailures > 0 { self.scheduleSave() }
+                    }
+                }
+                return false
+            }
+        }
+        if saveFailures > 0 { EventLog.log("檔案", "state.json 存檔恢復（之前連續失敗 \(saveFailures) 次）") }
+        saveFailures = 0
+        return true
     }
 
     // MARK: 專案
 
     static var defaultRelatedGitRepos: [String] {
+        if ClaudeEnvironment.testing { return [] }
         let projectsDirectory = "claude-" + "projects"
         return [URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(projectsDirectory, isDirectory: true)
             .appendingPathComponent("ai-workbench").standardizedFileURL.path]
@@ -676,11 +1078,22 @@ final class Store: ObservableObject {
 
     func removeProject(_ id: UUID) {
         projects.removeAll { $0.id == id }
-        let gone = conversations.filter { $0.projectID == id }.map(\.id)
-        conversations.removeAll { $0.projectID == id }
+        let gone = conversations.filter { $0.projectID == id && !$0.isGadget }.map(\.id)
+        conversations.removeAll { $0.projectID == id && !$0.isGadget }
+        vocabConversationIDs.subtract(gone)
         gone.forEach { onConversationRemoved?($0) }
         if selectedProject == id { selectedProject = projects.first?.id }
         pruneBundles()      // 刪掉的專案裡的聊天室若是別處掛件框的最後成員，框和掛件跟著收掉
+        // 仍被其他專案聊天室使用的掛件：若原本掛在被移除的專案名下，改指向同框仍存在成員的專案
+        let frames = windowFrames
+        for i in conversations.indices where conversations[i].isGadget && conversations[i].projectID == id {
+            guard let b = conversations[i].gadgetOf else { continue }
+            let replacement = bundleMembers(b).first(where: { project($0.projectID) != nil })?.projectID
+                ?? conversations.first(where: { !$0.isGadget && frames[$0.id]?.window == b && project($0.projectID) != nil })?.projectID
+            if let replacement {
+                conversations[i].projectID = replacement
+            }
+        }
         ensureLayout()
     }
 
@@ -689,7 +1102,7 @@ final class Store: ObservableObject {
     /// 聊天引擎實際使用的工作目錄；worktree 聊室仍保留原 projectID 與左欄歸屬。
     func workingDirectory(for conversation: Conversation) -> String {
         if let path = conversation.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty { return path }
-        return project(conversation.projectID)?.path ?? NSHomeDirectory()
+        return project(conversation.projectID)?.path ?? ClaudeTestRoots.state?.path ?? NSHomeDirectory()
     }
 
     // MARK: 對話
@@ -699,8 +1112,8 @@ final class Store: ObservableObject {
     }
 
     var recent: [Conversation] {
-        // 封存的（一個禮拜沒碰）不算最近
-        Array(conversations.filter { !isArchived($0) && !$0.isGadget }.sorted { $0.lastOpened > $1.lastOpened }.prefix(8))
+        // 封存的（一個禮拜沒碰）與單字專區對話不算首頁最近項目
+        Array(conversations.filter { !isArchived($0) && !$0.isGadget && !wantsVocab($0) }.sorted { $0.lastOpened > $1.lastOpened }.prefix(8))
     }
 
     @discardableResult
@@ -777,6 +1190,9 @@ final class Store: ObservableObject {
 
     func removeConversation(_ id: UUID) {
         conversations.removeAll { $0.id == id }
+        vocabConversationIDs.remove(id)
+        if lastLegacySelected == id { lastLegacySelected = nil }
+        if lastVocabSelected == id { lastVocabSelected = nil }
         onConversationRemoved?(id)
         ensureLayout()
         pruneBundles()   // 框裡最後一段被刪：掛件也收掉
@@ -802,8 +1218,7 @@ final class Store: ObservableObject {
 
     /// Claude Code 把每段對話存在 ~/.claude/projects/<資料夾路徑，非英數字換成 -> /<編號>.jsonl
     static func claudeTranscript(_ session: UUID, path: String) -> URL {
-        let slug = String(path.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
-        return ClaudeSessions.home.appendingPathComponent("projects/\(slug)/\(session.uuidString.lowercased()).jsonl")
+        ClaudeEnvironment.transcript(session, root: ClaudeSessions.home.path, cwd: path)
     }
 
     static func claudeHasSession(_ session: UUID, path: String) -> Bool {

@@ -702,261 +702,6 @@ private final class KeyGuardAsyncProbeController {
     }
 }
 
-private final class LidInterruptProbeSession {
-    let work: LidInterruptWork
-    let pending: [LidQueuedMessage]
-    let pendingSources: [String: [String]]
-    let pendingSnapshot: [[String: Any]]
-    let turnPending: Bool
-    let codexStarting: LidQueuedMessage?
-    let codexSteering: [LidQueuedMessage]
-    let nextProbe: LidInterruptProbeNext?
-    let commander: UUID?
-    let archived: Bool
-    let available: Bool
-    let killable: Bool
-    let ignoreTerm: Bool
-    let outboxReadFailed: Bool
-    let drainSeconds: TimeInterval
-    let isActive: Bool
-    let deliveryCallbackIDs: Set<String>
-    var fakeProcessGroup: LidInterruptProbeProcessGroup?
-    let fakeProcessKind: String?
-    var terminated = false
-    var forced = false
-    var drainUntil = Date.distantPast
-    var queuesCleared = false
-    var terminationTime: TimeInterval?
-
-    init(work: LidInterruptWork, pending: [LidQueuedMessage], pendingSources: [String: [String]], pendingSnapshot: [[String: Any]],
-         turnPending: Bool, codexStarting: LidQueuedMessage?, codexSteering: [LidQueuedMessage],
-         nextProbe: LidInterruptProbeNext?, commander: UUID?, archived: Bool,
-         available: Bool, killable: Bool, ignoreTerm: Bool, outboxReadFailed: Bool,
-         drainSeconds: TimeInterval, isActive: Bool,
-         deliveryCallbackIDs: Set<String>, fakeProcessGroup: LidInterruptProbeProcessGroup?, fakeProcessKind: String?) {
-        self.work = work; self.pending = pending; self.pendingSources = pendingSources; self.pendingSnapshot = pendingSnapshot
-        self.turnPending = turnPending; self.codexStarting = codexStarting; self.codexSteering = codexSteering
-        self.nextProbe = nextProbe; self.commander = commander; self.archived = archived
-        self.available = available; self.killable = killable; self.ignoreTerm = ignoreTerm
-        self.outboxReadFailed = outboxReadFailed; self.drainSeconds = drainSeconds; self.isActive = isActive
-        self.deliveryCallbackIDs = deliveryCallbackIDs
-        self.fakeProcessGroup = fakeProcessGroup
-        self.fakeProcessKind = fakeProcessKind
-    }
-}
-
-private final class LidInterruptProbeProcessGroup {
-    let process: Process
-    let group: pid_t
-    let kind: String
-    let drain: ChatDrain
-    var terminationRequestedAt: TimeInterval?
-    var forceKillAt: TimeInterval?
-    private let endLock = NSLock()
-    private var recordedEndAt: TimeInterval?
-
-    init(process: Process, group: pid_t, kind: String) {
-        self.process = process; self.group = group; self.kind = kind
-        drain = ChatDrain(process: process, group: group, lidInterrupt: true)
-    }
-
-    var isAlive: Bool { drain.isAlive }
-    var endedAt: TimeInterval? { endLock.lock(); defer { endLock.unlock() }; return recordedEndAt }
-    func recordEnded(at time: TimeInterval) { endLock.lock(); recordedEndAt = time; endLock.unlock() }
-    func observeEnd(at time: TimeInterval) {
-        if !process.isRunning, endedAt == nil { recordEnded(at: time) }
-    }
-
-    func cleanup() {
-        guard isAlive else {
-            if process.isRunning { process.waitUntilExit() }
-            return
-        }
-        drain.sendTerm()
-        let deadline = Date().addingTimeInterval(0.3)
-        while isAlive && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-        if isAlive { drain.sendKill() }
-        if process.isRunning { process.waitUntilExit() }
-    }
-}
-
-/// 以真正的 CodexBridge／CopilotBridge queue、clearForLidInterrupt 與 next() 驗證不會啟動下一則；傳輸全是假回覆。
-private final class LidInterruptProbeNext {
-    // 編譯修正：改 var（預設 nil），init 內的 [weak self] 閉包才不會在屬性未初始化前捕獲 self
-    private var codex: CodexBridge?
-    private var copilot: CopilotBridge?
-    private(set) var nextMessageStarted = false
-
-    init(engine: String, id: UUID, root: URL, turnPending: Bool, starting: LidQueuedMessage?,
-         queued: [LidQueuedMessage], steering: [LidQueuedMessage]) {
-        if engine == "codex" {
-            let bridge = CodexBridge(session: id, directory: root.path, model: "gpt-6.1-sol",
-                                     transcriptURL: root.appendingPathComponent("codex-next-probe-\(id.uuidString.lowercased()).jsonl"))
-            bridge.send = { [weak self] message in
-                if message["method"] as? String == "turn/start" { self?.nextMessageStarted = true }
-            }
-            bridge.prepareForLidInterruptProbe(turnPending: turnPending, starting: starting,
-                                               queued: queued, steering: steering)
-            codex = bridge
-            copilot = nil
-        } else if engine == "copilot" {
-            let bridge = CopilotBridge(session: id, directory: root.path, model: "probe",
-                                       transcriptURL: root.appendingPathComponent("copilot-next-probe-\(id.uuidString.lowercased()).jsonl"))
-            bridge.send = { [weak self] message in
-                if message["method"] as? String == "session/prompt" { self?.nextMessageStarted = true }
-            }
-            bridge.prepareForLidInterruptProbe(queued: queued)
-            codex = nil
-            copilot = bridge
-        } else {
-            codex = nil
-            copilot = nil
-        }
-    }
-
-    func pendingForLidInterrupt() -> [LidQueuedMessage]? {
-        codex?.pendingForLidInterrupt() ?? copilot?.pendingForLidInterrupt()
-    }
-
-    func clearAndDeliverInterruptedCompletion() {
-        if let codex {
-            codex.clearForLidInterrupt()
-            codex.incoming(["method": "turn/completed", "params": ["turn": ["status": "interrupted"]]])
-        }
-        if let copilot {
-            copilot.clearForLidInterrupt()
-            copilot.incoming(["id": 1, "result": ["stopReason": "cancelled"]])
-        }
-    }
-}
-
-private final class LidInterruptProbeState {
-    var sessions: [UUID: LidInterruptProbeSession] = [:]
-    var terminations: [[String: Any]] = []
-    var forceKills: [[String: Any]] = []
-    var deliveryCallbacks: [[String: Any]] = []
-    var notifications: [[String: Any]] = []
-    var resumeSends: [[String: Any]] = []
-    var closeWindowSends: [[String: Any]] = []
-    var lidSimEvents: [[String: Any]] = []
-    var nonLidSleepEvents: [[String: Any]] = []
-    var legacyStops: [String] = []
-    var legacyResumes: [String] = []
-    var restoredToInput: [String] = []
-    var closeAt: TimeInterval?
-    var openAt: TimeInterval?
-    var freshDefaults: [String: Bool] = [:]
-    var migration: [String: Any]?
-    var settingsOptions: [[String: Any]] = []
-    var settingsOperations: [[String: Any]] = []
-    var untargetedProcessGroup: LidInterruptProbeProcessGroup?
-    var cleanupProbeFixtures: (() -> Void)?
-    var restoreProbeObservers: (() -> Void)?
-
-    func cleanupProcesses() {
-        sessions.values.compactMap(\.fakeProcessGroup).forEach { $0.cleanup() }
-        untargetedProcessGroup?.cleanup()
-        cleanupProbeFixtures?()
-        cleanupProbeFixtures = nil
-        restoreProbeObservers?()
-        restoreProbeObservers = nil
-    }
-}
-
-/// --lid-awake-closed-probe 專用的硬體替身；只由隔離測試掛鉤建立，所有決策仍由真正的 LidKeeper.tick() 執行。
-private final class AwakeClosedProbeEnv: LidEnv {
-    var closed = false
-    var screenOff = false
-    var suppressLidObservation = false
-    var external = false
-    var percent = 80
-    var onAC = false
-    var batteryAvailable = true
-    var temp: Double? = 50
-    var idleSeconds: TimeInterval? = 0
-    var remote = false
-    var helper = "ok" // ok | unsupported | fail | disconnect
-    var connDead = false
-    var noSleepValue = false
-    var actualOn = false
-    var fanSucceeds = true
-    var sleepSucceeds = true
-    var continuousOffset: TimeInterval = 0
-    var uptimeOffset: TimeInterval = 0
-    var wall: Date
-    var sleepEvidenceValue: LidSleepEvidence? = LidSleepEvidence(wakeTime: 0, sleepTime: 0)
-    var traceNow: () -> Date = Date.init
-    var onCall: (String) -> Void = { _ in }
-    var trace: [[String: Any]] = []
-
-    init(wall: Date) { self.wall = wall }
-    func lidClosed() -> Bool { closed }
-    func externalDisplayOnline() -> Bool { external }
-    func battery() -> (percent: Int, onAC: Bool)? { batteryAvailable ? (percent, onAC) : nil }
-    func maxTemperature() -> Double? { temp }
-    func hidIdleTime() -> TimeInterval? { idleSeconds }
-    func setNoSleep(_ on: Bool) -> NoSleepResult {
-        let result: NoSleepResult
-        if on {
-            if connDead || helper == "disconnect" { result = .failed("fixture disconnected") }
-            else if helper == "unsupported" { result = .unsupported }
-            else if helper == "fail" { result = .failed("fixture failure") }
-            else { result = .ok }
-            if result == .ok { noSleepValue = true; actualOn = true }
-        } else {
-            noSleepValue = false; actualOn = false
-            result = .ok
-        }
-        trace.append(["event": "setNoSleep", "enabled": on,
-                      "result": result == .ok ? "ok" : (result == .unsupported ? "unsupported" : "failed"),
-                      "time": traceNow().timeIntervalSince1970,
-                      "continuous": continuousTime()])
-        onCall("[假小幫手] nosleep \(on ? "on" : "off")（\(helper)）")
-        return result
-    }
-    func setFanAuto() -> Bool {
-        trace.append(["event": "setFanAuto", "result": fanSucceeds ? "ok" : "failed",
-                      "time": traceNow().timeIntervalSince1970, "continuous": continuousTime()])
-        onCall("[假小幫手] fan auto")
-        return fanSucceeds
-    }
-    func sleepNow() {
-        trace.append(["event": "sleepNow", "result": sleepSucceeds ? "ok" : "failed",
-                      "time": traceNow().timeIntervalSince1970, "continuous": continuousTime(), "remote": remote,
-                      "batteryAvailable": batteryAvailable, "batteryPercent": percent, "onAC": onAC])
-        onCall(sleepSucceeds ? "[假] pmset sleepnow" : "pmset sleepnow 失敗：fixture")
-    }
-    func noSleepStatus() -> Bool? { helper == "ok" && !connDead ? noSleepValue : nil }
-    func sleepEvidence() -> LidSleepEvidence? { sleepEvidenceValue }
-    func systemUptime() -> TimeInterval { 1_000 + uptimeOffset }
-    func continuousTime() -> TimeInterval { 1_000 + continuousOffset }
-    func remoteSessionActive() -> Bool { remote }
-}
-
-private final class AwakeClosedProbeRow {
-    let alias: String
-    let conversation: Conversation
-    let work: LidInterruptWork
-    let pending: [LidQueuedMessage]
-    let archived: Bool
-    let available: Bool
-    let drainSeconds: TimeInterval
-    var active: Bool
-    var terminated = false
-    var forced = false
-    var drainUntil = Date.distantPast
-
-    init(alias: String, conversation: Conversation, work: LidInterruptWork, pending: [LidQueuedMessage],
-         archived: Bool, available: Bool, drainSeconds: TimeInterval, active: Bool) {
-        self.alias = alias; self.conversation = conversation; self.work = work; self.pending = pending
-        self.archived = archived; self.available = available; self.drainSeconds = drainSeconds; self.active = active
-    }
-}
-
-/// C402–C408 由施工-codex2 的 TestHarnessAwakeRescue.swift 處理；接上新檔後移除此占位。
-enum TestHarness {
-}
-
 extension AppDelegate {
     private func startKeyGuardAsyncProbe(_ args: [String]) {
         guard let optionIndex = args.firstIndex(of: "--keyguard-async-probe"), optionIndex + 3 < args.count,
@@ -2019,21 +1764,6 @@ extension AppDelegate {
         pollNotice()
     }
 
-    /// 從 Store 使用的 --state-dir 與 Workspace 子程序環境取路徑，再解析絕對路徑及 symlink。
-    private func actualLidProbePaths(_ args: [String]) -> (state: String, compact: String)? {
-        // --lid-notice-dedupe-probe 在 Store 建立前執行；測試實例的 Store.directory
-        // 就是這個參數指定的目錄，因此從 argv 取值，避免碰到尚未初始化的 IUO store。
-        guard let stateIndex = args.firstIndex(of: "--state-dir"), stateIndex + 1 < args.count else { return nil }
-        let statePath = URL(fileURLWithPath: args[stateIndex + 1], isDirectory: true)
-        let compactValue = Workspace.environment().first { $0.hasPrefix("CODENV_COMPACT_DIR=") }
-        let compactPath = compactValue.map { String($0.dropFirst("CODENV_COMPACT_DIR=".count)) }
-            ?? statePath.appendingPathComponent("compact-state", isDirectory: true).path
-        return (
-            canonicalTestProbePath(statePath),
-            canonicalTestProbePath(URL(fileURLWithPath: compactPath, isDirectory: true))
-        )
-    }
-
     func installTestHooksEarly(_ args: [String]) {
         // --window-diag-r1-probe <state-dir 內的 JSON>：在主視窗安裝診斷前執行，讓兩個測試視窗的序號固定為 1、2。
         if let i = args.firstIndex(of: "--window-diag-r1-probe") {
@@ -2115,6 +1845,10 @@ extension AppDelegate {
             } catch { exit(2) }
         }
         NonoSandbox.configureSecurityBinary(arguments: args)
+        if let i = args.firstIndex(of: "--opencc-bin"), i + 1 < args.count,
+           Self.isolatedTestRun(args, "簡轉繁") {
+            S2T.testOpenCCExecutableOverride = args[i + 1]
+        }
         // --codex-recovery-probe <state-dir內的JSON>：假 app-server 回放 provider 不符、一般接回失敗與暫時錯誤，檢查對照備份、交接及不覆寫。
         if args.contains("--state-dir"), let i = args.firstIndex(of: "--codex-recovery-probe"), i + 1 < args.count,
            let stateIndex = args.firstIndex(of: "--state-dir"), stateIndex + 1 < args.count {
@@ -2294,36 +2028,6 @@ extension AppDelegate {
                 ])
             ]
             if let data = try? JSONSerialization.data(withJSONObject: scenarios, options: [.sortedKeys, .prettyPrinted]) {
-                try? data.write(to: output, options: .atomic)
-            }
-            exit(0)
-        }
-        // --lid-notice-dedupe-probe <state-dir內的JSON>：兩個假聊天室各連發兩次開蓋／闔蓋通知（間隔 0.5 秒），讀每種通知的實際送出數。
-        if args.contains("--state-dir"), let i = args.firstIndex(of: "--lid-notice-dedupe-probe"), i + 1 < args.count,
-           let stateIndex = args.firstIndex(of: "--state-dir"), stateIndex + 1 < args.count {
-            let root = URL(fileURLWithPath: args[stateIndex + 1], isDirectory: true)
-            let output = URL(fileURLWithPath: args[i + 1])
-            guard isTestProbeOutput(output, inside: root) else { exit(2) }
-            let deduplicator = LidNoticeDeduplicator()
-            let conversations = [("假聊天室 A", UUID()), ("假聊天室 B", UUID())]
-            let messages = [("close", LidKeeper.stopMessage), ("open", LidKeeper.resumeMessage)]
-            let origin = Date(timeIntervalSince1970: 1_800_000_000)
-            var counts: [String: [String: Int]] = [:]
-            for (name, id) in conversations {
-                for (kind, text) in messages {
-                    for duplicate in 0..<2 {
-                        _ = deduplicator.send(conversationID: id, text: text,
-                                              now: origin.addingTimeInterval(Double(duplicate) * 0.5)) {
-                            counts[name, default: [:]][kind, default: 0] += 1
-                            return true
-                        }
-                    }
-                }
-            }
-            guard let actualPaths = actualLidProbePaths(args) else { exit(2) }
-            let result: [String: Any] = ["windowSeconds": deduplicator.interval, "counts": counts,
-                "actualStateDir": actualPaths.state, "actualCompactDir": actualPaths.compact]
-            if let data = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .prettyPrinted]) {
                 try? data.write(to: output, options: .atomic)
             }
             exit(0)
@@ -2523,7 +2227,6 @@ extension AppDelegate {
                 if pair[0] == "archiveSummaryByEngine", ["0", "1"].contains(pair[1]) {
                     Prefs.shared.archiveSummaryByEngine = pair[1] == "1"
                 }
-                if pair[0] == "lidExternalIdleSleep", ["0", "1"].contains(pair[1]) { Prefs.shared.lidExternalIdleSleep = pair[1] == "1" }
                 if pair[0] == "petSlotOn" { PetSlot.enabled = pair[1] == "1" }
                 if pair[0] == "rightPanelPet", ["0", "1"].contains(pair[1]) { appDefaults.set(pair[1] == "1", forKey: "rightPanelPet"); RightPanelModel.shared.petSlotOn = pair[1] == "1" }   // 右欄最下面的桌寵空位開關（C580）
                 if pair[0] == "sidebarMode", ["commander", "tree"].contains(pair[1]) { Prefs.shared.sidebarMode = pair[1] }
@@ -2540,6 +2243,7 @@ extension AppDelegate {
                     Prefs.shared.setCommanderChatPermissionForTest(mode, for: engine, arguments: args)
                 }
                 if pair[0] == "commanderStuckMinutes", let n = Int(pair[1]), (1...180).contains(n) { Prefs.shared.commanderStuckMinutes = n }
+                if pair[0] == "chiefIdleMinutes" { Prefs.shared.chiefIdleMinutes = Prefs.normalizedChiefIdleMinutes(from: pair[1]) }
                 if pair[0] == "commanderCompletionNotices", ["0", "1"].contains(pair[1]) { Prefs.shared.commanderCompletionNotices = pair[1] == "1" }
                 if pair[0] == "compactGuard", ["0", "1"].contains(pair[1]) { Prefs.shared.compactGuard = pair[1] == "1" }
                 if pair[0] == "childMemoryWriteGuard", ["0", "1"].contains(pair[1]) { Prefs.shared.childMemoryWriteGuard = pair[1] == "1" }
@@ -2848,12 +2552,48 @@ extension AppDelegate {
 
 /// 測試啟動隔離守門（單一來源）：
 /// 1. 凡出現 `--state-dir`，值不得缺漏、空字串、全空白、以 `-` 開頭、為符號連結，或解析落入正式支援目錄（`AI 工作台`／`codenv`）。
-/// 2. 凡出現 `--store-op`，必須搭配有效的 `--state-dir`，否則於任何 App／Store／EventLog 初始化前直接拒絕並退出。
+/// 2. 正式啟動不帶任何 `--` 開頭參數（白名單為空集合）；只要命令列出現任何 `--` 旗標（不含其值），
+///    就必須同時有有效的 `--state-dir`，否則於任何 NSApplication／視窗／Store／EventLog 初始化前直接拒絕並退出。
+/// 3. 單破折號參數（`-NSAppSleepDisabled`、`-psn_…`、`-AppleLanguages` 等）一律放行，不算 `--` 參數。
+/// 4. 不碰資料的純邏輯自測（`--retry-policy-selftest`、`--agy-retry-selftest`）單獨使用時例外放行；
+///    但只要與任何其他 `--` 旗標並用（且無有效 `--state-dir`），仍一律拒絕。
 enum TestHarnessStateDirGuard {
     enum Outcome: Equatable {
         case allowed(URL?)
         case rejected(String)
     }
+
+    /// 不碰資料的純邏輯自測旗標：僅單獨使用時免 `--state-dir` 放行。
+    static let selfTestExemptFlags: Set<String> = [
+        "--retry-policy-selftest",
+        "--agy-retry-selftest",
+    ]
+
+    /// 已知不帶值的布林型 `--` 旗標；其後緊接的 token 仍視為下一個獨立參數，不當作此旗標的值。
+    /// 限制：目前沒有全程式共用的帶值旗標清單，因此採用保守規則——凡未列於此集合且不含 `=` 的 `--` 旗標，
+    /// 其緊接的下一個 token 會被視為該旗標的值而不算旗標（例如 `--chat-send "--foo"` 的 `"--foo"` 不會誤判為旗標）；
+    /// 但多值旗標（如接收 2 個以上參數的探針）第 2 個以後的參數若以 `--` 開頭，仍可能被視為旗標。
+    static let booleanDoubleDashFlags: Set<String> = [
+        "--background",
+        "--test-hidden",
+        "--sprint-check-model-off",
+        "--no-pet-tap",
+        "--usage-fake",
+        "--usage-panel-open",
+        "--agy-usage-test",
+        "--agy-offline",
+        "--dump-theme",
+        "--dump-interface-font",
+        "--dump-font-list",
+        "--dump-input-metrics",
+        "--input-attach-image",
+        "--quote-selftest",
+        "--outbox-selftest",
+        "--wait-stop",
+        "--handoff-selftest",
+        "--paged",
+        "--no-focus-heal",
+    ]
 
     static func isSymlink(_ url: URL) -> Bool {
         var st = stat()
@@ -2861,7 +2601,7 @@ enum TestHarnessStateDirGuard {
         return (st.st_mode & S_IFMT) == S_IFLNK
     }
 
-    static func formalSupportDirs(primary: URL = Edition.supportDir) -> [URL] {
+    static func formalSupportDirs(primary: URL = Edition.formalSupportDir) -> [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let extra = [
             home.appendingPathComponent("Library/Application Support/AI 工作台", isDirectory: true),
@@ -2878,7 +2618,7 @@ enum TestHarnessStateDirGuard {
 
     static func validateStateDir(
         _ args: [String],
-        formalSupportDir: URL = Edition.supportDir
+        formalSupportDir: URL = Edition.formalSupportDir
     ) -> Outcome {
         let tail = Array(args.dropFirst())
         var matched: URL? = nil
@@ -2915,39 +2655,74 @@ enum TestHarnessStateDirGuard {
         return .allowed(matched)
     }
 
+    /// 抽出命令列中所有 `--` 開頭的旗標（不含執行檔名、單破折號參數與非布林 `--` 旗標緊接的值）。
+    static func extractDoubleDashFlags(_ args: [String]) -> [String] {
+        let tail = Array(args.dropFirst())
+        var flags: [String] = []
+        var i = 0
+        while i < tail.count {
+            let tok = tail[i]
+            guard tok.hasPrefix("--") else {
+                i += 1
+                continue
+            }
+            flags.append(tok)
+            if tok == "--" || tok.contains("=") || booleanDoubleDashFlags.contains(tok) {
+                i += 1
+            } else {
+                // 非布林 `--` 旗標：將緊接的下一個 token 當作它的值跳過，避免把 `--chat-send "--foo"` 的值誤判成旗標。
+                i += 2
+            }
+        }
+        return flags
+    }
+
     static func containsStoreOp(_ args: [String]) -> Bool {
         args.dropFirst().contains { $0 == "--store-op" || $0.hasPrefix("--store-op=") }
     }
 
     static func validateLaunchArguments(
         _ args: [String],
-        formalSupportDir: URL = Edition.supportDir
+        formalSupportDir: URL = Edition.formalSupportDir
     ) -> Outcome {
         switch validateStateDir(args, formalSupportDir: formalSupportDir) {
         case .rejected(let why):
             return .rejected(why)
         case .allowed(let validDir):
-            if containsStoreOp(args), validDir == nil {
-                return .rejected("--store-op 為測試專用開關，必須搭配有效的 --state-dir（不可動到正式資料），已拒絕執行")
+            if validDir != nil {
+                return .allowed(validDir)
             }
-            return .allowed(validDir)
+            let flags = extractDoubleDashFlags(args)
+            if flags.isEmpty {
+                return .allowed(nil)
+            }
+            // 不碰資料的自測旗標：只有單獨出現才免 --state-dir 放行。
+            // 直接數原始 `--` token（不套「吃下一個值」的規則）：`--retry-policy-selftest --store-op` 兩個都算，會被拒。
+            let rawDoubleDash = args.dropFirst().filter { $0.hasPrefix("--") }
+            if rawDoubleDash.count == 1, selfTestExemptFlags.contains(rawDoubleDash[0]) {
+                return .allowed(nil)
+            }
+            var seen: Set<String> = []
+            var uniqueFlags: [String] = []
+            for f in flags where seen.insert(f).inserted {
+                uniqueFlags.append(f)
+            }
+            return .rejected("沒有 --state-dir 不能用測試旗標：\(uniqueFlags.joined(separator: "、"))")
         }
     }
 }
 
 extension AppDelegate {
-    /// 測試參數只在測試實例（有有效隔離 --state-dir）生效：沒有有效 --state-dir 就全部忽略，記一行說明
-    static func isolatedTestRun(_ args: [String], _ section: String, formalSupportDir: URL = Edition.supportDir) -> Bool {
-        if case .allowed(let dir) = TestHarnessStateDirGuard.validateStateDir(args, formalSupportDir: formalSupportDir), dir != nil {
-            return true
+    /// 測試參數只在測試實例（有有效隔離 --state-dir）生效：判定與 TestHarnessStateDirGuard.validateLaunchArguments 一致。
+    static func isolatedTestRun(_ args: [String], _ section: String, formalSupportDir: URL = Edition.formalSupportDir) -> Bool {
+        switch TestHarnessStateDirGuard.validateLaunchArguments(args, formalSupportDir: formalSupportDir) {
+        case .allowed(let dir):
+            return dir != nil
+        case .rejected(let why):
+            EventLog.log("測試", "沒有有效隔離 --state-dir，忽略測試參數（\(section)）：\(why)")
+            FileHandle.standardError.write(Data("codenv：\(why)\n".utf8))
+            return false
         }
-        let known: Set<String> = ["--background", "--claude-home", "--sprint-check-model-off"]
-        let flags = args.dropFirst().filter { $0.hasPrefix("--") && !known.contains($0) }
-        if !flags.isEmpty {
-            EventLog.log("測試", "沒有有效隔離 --state-dir，忽略測試參數（\(section)）：\(flags.prefix(8).joined(separator: " "))")
-            FileHandle.standardError.write(Data("codenv：沒有有效隔離 --state-dir，忽略測試參數 \(flags.prefix(8).joined(separator: " "))\n".utf8))
-        }
-        return false
     }
 
     func installChatTestHooks(_ args: [String]) {
@@ -2955,6 +2730,7 @@ extension AppDelegate {
         if let i = args.firstIndex(of: "--claude"), i + 1 < args.count { workspace.claudeCommand = args[i + 1] }
         // 背景 Session 閒置回收的門檻縮短（秒），測回收用
         if let i = args.firstIndex(of: "--bg-idle-seconds"), i + 1 < args.count, let sec = Double(args[i + 1]), sec > 0 { workspace.idleReleaseSeconds = sec }
+        if let i = args.firstIndex(of: "--chief-idle-seconds"), i + 1 < args.count, let sec = Double(args[i + 1]), sec > 0 { workspace.chiefIdleReleaseSecondsOverride = sec }
         if let i = args.firstIndex(of: "--cross-keep-seconds"), i + 1 < args.count, let sec = Double(args[i + 1]), sec > 0 { workspace.crossSessionKeepSeconds = sec }
         // 摘要測試完全不用真的 claude；讀不到假檔就回報失敗，不能退回花額度的路徑。第一則訊息另搭配 --chat-claude 假後端。
         if let i = args.firstIndex(of: "--handoff-fake"), i + 1 < args.count { Handoff.fakeFile = URL(fileURLWithPath: args[i + 1]) }
@@ -3055,994 +2831,6 @@ extension AppDelegate {
             let log = args.firstIndex(of: "--feedback-log").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
             Feedback.dump(to: args[i + 1], logFile: log)
         }
-    }
-
-    private func startLidRescueRecoveryProbe(_ args: [String]) -> Bool {
-        guard args.contains("--state-dir"),
-              let flag = args.firstIndex(of: "--lid-rescue-recovery-probe"), flag + 5 < args.count,
-              let stateIndex = args.firstIndex(of: "--state-dir"), stateIndex + 1 < args.count else { return false }
-        let caseID = args[flag + 2]
-        guard ["C415", "C416", "C417", "C418"].contains(caseID) else { return false }
-        let stateRoot = URL(fileURLWithPath: args[stateIndex + 1], isDirectory: true).standardizedFileURL
-        let contractURL = URL(fileURLWithPath: args[flag + 1])
-        let scenario = args[flag + 3]
-        let phase = args[flag + 4]
-        let outputURL = URL(fileURLWithPath: args[flag + 5])
-        let scenarioRoot = outputURL.deletingLastPathComponent().standardizedFileURL
-        let expectedStateRoot = scenarioRoot.appendingPathComponent("state", isDirectory: true)
-        guard isTestProbeOutput(outputURL, inside: scenarioRoot),
-              outputURL.lastPathComponent == "\(phase).json",
-              canonicalTestProbePath(stateRoot) == canonicalTestProbePath(expectedStateRoot) else { exit(2) }
-        guard let payload = TestHarness.lidRescueRecoveryProbe(caseID: caseID, contract: contractURL,
-                                                               scenario: scenario, phase: phase, stateRoot: stateRoot) else { exit(2) }
-        writeAwakeClosedProbe(payload, caseID: caseID, to: outputURL)
-        return true
-    }
-
-    private func startAwakeClosedProbe(_ args: [String]) -> Bool {
-        guard args.contains("--state-dir"), let flag = args.firstIndex(of: "--lid-awake-closed-probe"), flag + 4 < args.count,
-              let stateIndex = args.firstIndex(of: "--state-dir"), stateIndex + 1 < args.count else { return false }
-        let stateRoot = URL(fileURLWithPath: args[stateIndex + 1], isDirectory: true).standardizedFileURL
-        let contractURL = URL(fileURLWithPath: args[flag + 1])
-        let caseID = args[flag + 2]
-        let phase = args[flag + 3]
-        let outputURL = URL(fileURLWithPath: args[flag + 4])
-        guard isTestProbeOutput(outputURL, inside: stateRoot),
-              let contractData = try? Data(contentsOf: contractURL),
-              let contract = (try? JSONSerialization.jsonObject(with: contractData)) as? [String: Any] else { exit(2) }
-        let cases = contract["cases"] as? [String: Any] ?? contract
-        guard let testCase = cases[caseID] as? [String: Any] else { exit(2) }
-
-        if let delegated = TestHarness.awakeClosedRescueProbe(caseID: caseID, contract: contractURL,
-                                                              phase: phase, stateRoot: stateRoot) {
-            writeAwakeClosedProbe(delegated, caseID: caseID, to: outputURL)
-            return true
-        }
-        // C402–C408 由施工-codex2 的新檔處理；未連上新檔時不得用空結果假裝通過。
-        if (402...408).contains(Int(caseID.dropFirst()) ?? -1) { exit(2) }
-        guard let simulation = testCase["simulation"] as? [String: Any],
-              caseID.hasPrefix("C"), (380...413).contains(Int(caseID.dropFirst()) ?? -1) else { exit(2) }
-        let result = runAwakeClosedScenario(caseID: caseID, simulation: simulation, stateRoot: stateRoot)
-        writeAwakeClosedProbe(result, caseID: caseID, to: outputURL)
-        return true
-    }
-
-    /// 舊題的遷移探針使用題目固定的 legacy preferences 作為輸入；答案一律由 Prefs.initialLidModeValues 與 SimLidEnv 路徑產生。
-    private func startLidModeMigrationProbe(_ args: [String]) -> Bool {
-        guard args.contains("--state-dir"),
-              let flag = args.firstIndex(of: "--lid-mode-migration-probe"), flag + 2 < args.count,
-              let stateIndex = args.firstIndex(of: "--state-dir"), stateIndex + 1 < args.count,
-              let suiteName = AppDefaults.testSuiteName,
-              let defaults = UserDefaults(suiteName: suiteName) else { return false }
-
-        let caseID = args[flag + 1]
-        let outputURL = URL(fileURLWithPath: args[flag + 2])
-        let stateRoot = URL(fileURLWithPath: args[stateIndex + 1], isDirectory: true).standardizedFileURL
-        guard isTestProbeOutput(outputURL, inside: stateRoot),
-              let fixture = Self.lidModeMigrationFixture(caseID: caseID) else { exit(2) }
-
-        defaults.removePersistentDomain(forName: suiteName)
-        for (key, value) in fixture.legacyPrefs { defaults.set(value, forKey: key) }
-        let migrated = Prefs.initialLidModeValues(defaults: defaults)
-        let migration: [String: Any] = [
-            "lidKeepWorking": migrated.keepWorking,
-            "lidInterruptOnClose": migrated.interrupt,
-            "legacyPathEntered": migrated.keepWorking
-        ]
-
-        var simulation = fixture.simulation
-        simulation["probeInterruptEnabled"] = migrated.interrupt
-        var payload = runAwakeClosedScenario(caseID: caseID, simulation: simulation, stateRoot: stateRoot)
-        guard var observed = payload["observed"] as? [String: Any] else { exit(2) }
-        observed["migration"] = migration
-        payload["observed"] = observed
-        writeAwakeClosedProbe(payload, caseID: caseID, to: outputURL)
-        return true
-    }
-
-    private static func lidModeMigrationFixture(caseID: String) -> (legacyPrefs: [String: Any], simulation: [String: Any])? {
-        switch caseID {
-        case "C35":
-            return (["lidKeepWorking": true, "lidExternalIdleSleep": true, "lidInterruptOnClose": false],
-                    ["external": true, "lid": ["close", "display-flash", "10m"]])
-        case "C38":
-            return (["lidKeepWorking": true, "lidExternalIdleSleep": true, "lidInterruptOnClose": false],
-                    ["lid": ["close", "wakeGap", "external-return", "helper-failure"]])
-        case "C86":
-            return (["lidKeepWorking": true, "lidExternalIdleSleep": true, "lidInterruptOnClose": false],
-                    ["external": true, "lid": ["close", "work-finished", "idle=600"]])
-        case "C108":
-            return (["lidKeepWorking": true],
-                    ["sessions": ["codex-working", "background-only"], "lid": ["close"]])
-        case "C133":
-            return (["lidKeepWorking": true],
-                    ["external": true, "lid": ["close", "display-flash", "reclose"]])
-        default:
-            return nil
-        }
-    }
-
-    /// 由 ChatPrefsPage 的實際 SwiftUI 樹列出闔蓋選項；key 只標識選項，不代替可見性判斷。
-    private func observedLidSettingsOptions() -> [[String: Any]] {
-        let definitions: [(String, String)] = [
-            ("lidInterruptOnClose", L("闔蓋時中斷聊天室（保持醒著，30 分鐘後睡眠）")),
-            ("lidKeepWorking", L("闔上螢幕時，讓正在做事的聊天室做完這一段")),
-            ("lidExternalIdleSleep", L("接外接螢幕闔蓋時，做完且 10 分鐘沒操作就關風扇並睡眠")),
-            ("lidResumeNotifyEnabled", L("打開螢幕時通知它們繼續"))
-        ]
-        var budget = 2_000
-        func containsLabel(_ value: Any, depth: Int = 0, label: String) -> Bool {
-            guard depth < 20, budget > 0 else { return false }
-            budget -= 1
-            if let text = value as? String, text == label { return true }
-            for child in Mirror(reflecting: value).children {
-                if containsLabel(child.value, depth: depth + 1, label: label) { return true }
-            }
-            return false
-        }
-        let body = ChatPrefsPage().body
-        return definitions.compactMap { definition in
-            let (key, label) = definition
-            return containsLabel(body, label: label) ? ["key": key, "label": label] : nil
-        }
-    }
-
-    private func seedLidModeArguments(_ args: [String], defaults: UserDefaults) {
-        let keys: [String: String] = [
-            "-lidKeepWorking": "lidKeepWorking",
-            "-lidInterruptOnClose": "lidInterruptOnClose"
-        ]
-        for (index, argument) in args.enumerated() {
-            guard let key = keys[argument], index + 1 < args.count else { continue }
-            let value = args[index + 1].lowercased()
-            if ["yes", "true", "1"].contains(value) { defaults.set(true, forKey: key) }
-            else if ["no", "false", "0"].contains(value) { defaults.set(false, forKey: key) }
-        }
-    }
-
-    private func writeAwakeClosedProbe(_ payload: [String: Any], caseID: String, to output: URL) {
-        var result = payload
-        if result["schemaVersion"] == nil { result["schemaVersion"] = 1 }
-        if result["caseId"] == nil { result["caseId"] = caseID }
-        do {
-            let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .prettyPrinted])
-            try data.write(to: output, options: .atomic)
-        } catch { exit(2) }
-    }
-
-    private func runAwakeClosedScenario(caseID: String, simulation: [String: Any], stateRoot: URL) -> [String: Any] {
-        let scenarios = simulation["scenarios"] as? [[String: Any]]
-        if let scenarios, !scenarios.isEmpty {
-            var childResults: [String: Any] = [:]
-            for (index, child) in scenarios.enumerated() {
-                let childID = child["id"] as? String ?? "scenario\(index)"
-                childResults[childID] = runAwakeClosedSingleScenario(caseID: caseID, simulation: child, stateRoot: stateRoot, suffix: childID)
-            }
-            return ["schemaVersion": 1, "caseId": caseID, "observed": childResults]
-        }
-        return ["schemaVersion": 1, "caseId": caseID,
-                "observed": runAwakeClosedSingleScenario(caseID: caseID, simulation: simulation, stateRoot: stateRoot, suffix: "single")]
-    }
-
-    private func observedAwakeClosedFields(caseID: String, simulation: [String: Any], basic: [String: Any],
-                                           rows: [String: AwakeClosedProbeRow], store: Store) -> [String: Any] {
-        let resumeRecords = basic["resumedRecords"] as? [[String: Any]] ?? []
-        let sends = basic["automatedSends"] as? [[String: Any]] ?? []
-        let sessionAliases = basic["sendAliasBySessionId"] as? [String: String] ?? [:]
-        let noticeSends = sends.filter { $0["source"] as? String == "闔蓋中斷" }
-        let resumeSends = sends.filter { $0["source"] as? String == "闔蓋繼續" }
-        func aliasForSend(_ send: [String: Any]) -> String? {
-            guard let recipient = send["recipient"] as? String else { return nil }
-            return sessionAliases[recipient]
-        }
-        let noticeAliases = noticeSends.compactMap(aliasForSend)
-        let resumeAliases = resumeSends.compactMap(aliasForSend)
-        let allAliases = Set(rows.keys)
-        func counts(_ selected: [String]) -> [String: Int] {
-            Dictionary(uniqueKeysWithValues: allAliases.sorted().map { alias in (alias, selected.filter { $0 == alias }.count) })
-        }
-        func marked(_ alias: String) -> Bool {
-            guard let row = rows[alias] else { return false }
-            return store.conversation(row.work.id)?.interruptedAt != nil
-        }
-        let resumeText = resumeSends.compactMap { $0["content"] as? String }.joined(separator: "\n")
-        let noticeText = noticeSends.compactMap { $0["content"] as? String }.joined(separator: "\n")
-        let count = basic["terminatedCount"] as? Int ?? -1
-        let sleepCount = basic["sleepNowCount"] as? Int ?? -1
-        let noticeCount = noticeSends.count
-        let resumeCount = resumeRecords.count
-        let currentState = basic["state"] as? String ?? "unavailable"
-        let sourceQueue = simulation["queue"] as? [[String: Any]] ?? []
-        let probeLog = basic["probeLog"] as? String ?? ""
-        func occurrences(of text: String, in value: String) -> Int {
-            guard !text.isEmpty else { return 0 }
-            return max(0, value.components(separatedBy: text).count - 1)
-        }
-        let noSleepTrace = basic["noSleepTrace"] as? [[String: Any]] ?? []
-        let legacyStops = basic["legacyStopCount"] as? Int ?? 0
-        let closureInterrupts = basic["interruptionsByClosure"] as? [Int] ?? []
-
-        switch caseID {
-        case "C35":
-            let sleepRows = basic["sleepNowTrace"] as? [[String: Any]] ?? []
-            return ["holdingCount": occurrences(of: "闔蓋，撐著讓它做完", in: probeLog),
-                    "externalIdleSleepCount": (simulation["external"] as? Bool == true) ? sleepRows.count : 0]
-        case "C38":
-            var releasedOnce = false
-            var reholdCount = 0
-            for row in noSleepTrace {
-                if row["enabled"] as? Bool == false { releasedOnce = true }
-                else if row["enabled"] as? Bool == true && releasedOnce { reholdCount += 1 }
-            }
-            return ["legacyWakeGraceCount": occurrences(of: "外接螢幕給", in: probeLog),
-                    "legacyReholdCount": reholdCount]
-        case "C86":
-            return ["sleepNowCount": sleepCount,
-                    "legacyFanAutoCount": basic["setFanAutoCount"] as? Int ?? 0]
-        case "C108":
-            return ["terminableSessionTerminated": rows["codex-working"]?.terminated ?? false,
-                    "legacyStopCount": legacyStops, "state": currentState]
-        case "C133":
-            return ["holdStarted": occurrences(of: "闔蓋，撐著讓它做完", in: probeLog) > 0,
-                    "perClosureInterrupts": closureInterrupts]
-        case "C380":
-            return ["state": currentState, "terminatedCount": count, "nosleepOn": basic["nosleepOn"] as? Bool ?? false,
-                    "sleepNowCount": sleepCount, "setFanAutoCount": basic["setFanAutoCount"] as? Int ?? 0]
-        case "C381":
-            return ["state": currentState, "nosleepOffCount": basic["nosleepOffCount"] as? Int ?? 0, "sleepNowCount": sleepCount]
-        case "C382", "C383", "C394", "C396":
-            var result: [String: Any] = ["sleepNowCount": sleepCount,
-                                         "sleepNowElapsedSecondsFromAwakeClosedEntry": basic["sleepNowElapsedSecondsFromAwakeClosedEntry"] ?? NSNull()]
-            if caseID == "C382" { result["sleptByAwakeClosed"] = basic["sleptByAwakeClosed"] as? Bool ?? false }
-            if caseID == "C383" || caseID == "C396" { result["sleepReason"] = basic["sleepReason"] as? String ?? "" }
-            if caseID == "C394" { result["terminatedCount"] = count }
-            return result
-        case "C384", "C385":
-            let sleepInputs = (basic["sleepNowTrace"] as? [[String: Any]] ?? []).map { row -> [String: Any] in
-                ["batteryPercent": row["batteryPercent"] ?? NSNull(), "onAC": row["onAC"] ?? NSNull()]
-            }
-            return ["sleepNowCount": sleepCount, "sleepNowInputs": sleepInputs,
-                    "sleepReason": basic["sleepReason"] as? String ?? ""]
-        case "C386":
-            var cleared = false
-            if let rescue = basic["rescuePath"] as? String { cleared = !FileManager.default.fileExists(atPath: rescue) }
-            return ["resumeById": counts(resumeAliases), "noticeById": counts(noticeAliases),
-                    "resumeContainsSafetyText": resumeText.contains(LidInterruption.continuePrompt),
-                    "resumeContainsOriginalQueueText": sourceQueue.compactMap { $0["text"] as? String }.allSatisfy { resumeText.contains($0) },
-                    "queuePendingClearedAfterSuccess": cleared && resumeAliases.contains("terminated-foreground"),
-                    "resumeDispatchDiagnostics": basic["resumeDispatchDiagnostics"] as? [[String: Any]] ?? [],
-                    "resumeSendFailureCount": basic["resumeSendFailureCount"] as? Int ?? 0,
-                    "sendLidInterruptResumeCalls": basic["sendLidInterruptResumeCalls"] as? [String: Any] ?? ["count": 0, "calls": [[String: Any]]()],
-                    "resumeCandidateSnapshot": basic["resumeCandidateSnapshot"] as? [[String: Any]] ?? [],
-                    "resumeSendObserverCalls": basic["resumeSendObserverCalls"] as? [[String: Any]] ?? []]
-        case "C387":
-            return ["resumeById": counts(resumeAliases), "amberById": Dictionary(uniqueKeysWithValues: allAliases.sorted().map { ($0, marked($0)) })]
-        case "C388":
-            return ["resumeCount": resumeCount, "noticeCount": noticeCount, "amberFlag": rows.keys.contains(where: marked),
-                    "sleepNowCount": sleepCount,
-                    "sleepNowElapsedSecondsFromAwakeClosedEntry": basic["sleepNowElapsedSecondsFromAwakeClosedEntry"] ?? NSNull()]
-        case "C389":
-            let failedAlias = "terminated-pane-send-fails"
-            let attemptedResume = resumeAliases.contains(failedAlias)
-            let fellBackToNotice = noticeAliases.contains(failedAlias)
-            return ["resumeCount": resumeCount, "resumeSucceeded": attemptedResume && !fellBackToNotice,
-                    "noticeCount": noticeAliases.filter { $0 == failedAlias }.count,
-                    "amberFlag": rows.keys.contains(where: marked)]
-        case "C390":
-            return ["resumeCount": resumeCount, "recordCount": count]
-        case "C391":
-            let perCycle = basic["resumeByCycle"] as? [[String: Int]] ?? []
-            return ["resumeCount": resumeCount,
-                    "recordsByCycle": perCycle.map { $0.values.reduce(0, +) }]
-        case "C392":
-            let disconnectedAt = basic["remoteDisconnectedContinuousAt"] as? Double ?? .infinity
-            let sleepRows = basic["sleepNowTrace"] as? [[String: Any]] ?? []
-            let sleptBeforeDisconnect = sleepRows.contains { ($0["continuous"] as? Double ?? .infinity) < disconnectedAt }
-            let sleptAfterLimit = sleepRows.contains { ($0["continuous"] as? Double ?? -.infinity) >= disconnectedAt + 1800 }
-            return ["sleepBeforeDisconnect": sleptBeforeDisconnect,
-                    "sleepAfterRestarted30m": sleptAfterLimit,
-                    "awakeClosedSinceReset": basic["remoteResetLogged"] as? Bool ?? false]
-        case "C393":
-            let childID = simulation["id"] as? String ?? ""
-            if childID == "lowBatteryDuringRemote" {
-                return ["sleepNowCount": sleepCount, "sleepReason": basic["sleepReason"] as? String ?? "",
-                        "sleepNowElapsedSecondsFromAwakeClosedEntry": basic["sleepNowElapsedSecondsFromAwakeClosedEntry"] ?? NSNull()]
-            }
-            return ["sleepNowCount": sleepCount, "sleepReason": basic["sleepReason"] as? String ?? "",
-                    "sleepNowElapsedSecondsFromAwakeClosedEntry": basic["sleepNowElapsedSecondsFromAwakeClosedEntry"] ?? NSNull()]
-        case "C395":
-            return ["state": currentState, "nosleepOnCount": basic["nosleepOnCount"] as? Int ?? 0, "sleepNowCount": sleepCount]
-        case "C397":
-            let childID = simulation["id"] as? String ?? ""
-            return ["resumeCount": resumeCount, "noticeCount": noticeCount,
-                    "amberFlag": rows.keys.contains(where: marked)]
-        case "C398":
-            let times = basic["resumeTimes"] as? [Double] ?? []
-            let at: Any = times.first as Any? ?? NSNull()
-            return ["resumeAt": at, "resumeBeforeTermination": basic["resumeBeforeTermination"] as? Bool ?? false,
-                    "sleepNowCount": sleepCount]
-        case "C399":
-            let aliases = simulation["sessions"] as? [String] ?? []
-            let perCycle = basic["resumeByCycle"] as? [[String: Int]] ?? []
-            let cycleRows: [[String: Int]] = perCycle.map { cycle in
-                var row: [String: Int] = [:]
-                for alias in aliases { row[alias] = cycle[alias] ?? 0 }
-                return row
-            }
-            return ["recordsByCycle": cycleRows, "resumeById": counts(resumeAliases),
-                    "queueContentPreservedByCycle": Dictionary(uniqueKeysWithValues: aliases.enumerated().map { index, alias in
-                        let text = sourceQueue.first(where: { $0["session"] as? String == alias })?["text"] as? String ?? ""
-                        let cycleSends = resumeSends.filter { ($0["cycle"] as? Int) == index + 1 && aliasForSend($0) == alias }
-                        return (alias, cycleSends.contains { ($0["content"] as? String ?? "").contains(text) })
-                    }),
-                    "resumeDispatchDiagnostics": basic["resumeDispatchDiagnostics"] as? [[String: Any]] ?? [],
-                    "resumeSendFailureCount": basic["resumeSendFailureCount"] as? Int ?? 0]
-        case "C400":
-            let chiefAlias = (simulation["commander"] as? String) ?? "chief"
-            let team = simulation["team"] as? [String] ?? []
-            let chiefSends = resumeSends.filter { aliasForSend($0) == chiefAlias }
-            let memberSends = resumeSends.filter { aliasForSend($0).map { team.contains($0) } ?? false }
-            let aggregateSends = chiefSends.filter { send in
-                let content = send["content"] as? String ?? ""
-                return team.allSatisfy { member in
-                    rows[member].map { content.contains($0.conversation.title) } ?? false
-                }
-            }
-            let includesSelf = aggregateSends.contains { send in
-                let content = send["content"] as? String ?? ""
-                return rows[chiefAlias] != nil && content.contains(LidInterruption.continuePrompt)
-            }
-            return ["commanderAggregateCount": aggregateSends.count,
-                    "memberResumeCount": memberSends.count, "commanderSelfResumeSeparateCount": max(0, chiefSends.count - aggregateSends.count),
-                    "memberAmberFlags": team.allSatisfy(marked),
-                    "commanderSelfResumeIncludedInAggregate": includesSelf]
-        case "C401":
-            let childID = simulation["id"] as? String ?? ""
-            let memberAlias = (simulation["team"] as? [String])?.first ?? "memberA"
-            return ["memberResumeCount": resumeAliases.filter { $0 == memberAlias }.count,
-                    "memberNoticeCount": noticeAliases.filter { $0 == memberAlias }.count,
-                    "memberAmberFlag": marked(memberAlias),
-                    "memberNoticeContainsOriginalQueueText": noticeText.contains(sourceQueue.first?["text"] as? String ?? ""),
-                    "queueDeletedOnlyAfterNoticeSuccess": noticeAliases.contains(memberAlias) && !FileManager.default.fileExists(atPath: (basic["rescuePath"] as? String) ?? "")]
-        case "C409":
-            return ["resumeById": counts(resumeAliases), "amberById": Dictionary(uniqueKeysWithValues: allAliases.sorted().map { ($0, marked($0)) })]
-        case "C410":
-            return ["setFanAutoCount": basic["setFanAutoCount"] as? Int ?? 0,
-                    "fanFailureLogged": basic["fanFailureLogged"] as? Bool ?? false,
-                    "sleepNowCount": sleepCount, "state": currentState,
-                    "awakeClosedElapsedSeconds": basic["awakeClosedElapsedSeconds"] as? Double ?? 0]
-        case "C411":
-            return ["nosleepRetryCount": max(0, (basic["nosleepOnCount"] as? Int ?? 0) - 1),
-                    "awakeClosedCleared": basic["awakeClosedCleared"] as? Bool ?? false,
-                    "recordsCleared": basic["recordsCleared"] as? Bool ?? false, "sleepNowCount": sleepCount]
-        case "C412":
-            return ["crashed": false, "sleepNowCallCount": sleepCount,
-                    "sleepFailureLogged": basic["sleepFailureLogged"] as? Bool ?? false]
-        case "C413":
-            guard let suiteName = AppDefaults.testSuiteName,
-                  let defaults = UserDefaults(suiteName: suiteName) else { exit(2) }
-            defaults.removePersistentDomain(forName: suiteName)
-            if let legacy = simulation["legacyPrefs"] as? [String: Any] {
-                for (key, value) in legacy { defaults.set(value, forKey: key) }
-            }
-            let migrated = Prefs.initialLidModeValues(defaults: defaults)
-            let persistent = defaults.persistentDomain(forName: suiteName) ?? [:]
-            let storedLegacyKeep = persistent["lidKeepWorking"] as? Bool
-            let storedInterrupt = persistent["lidInterruptOnClose"] as? Bool
-            let legacyLabels = [
-                "闔上螢幕時，讓正在做事的聊天室做完這一段",
-                "接外接螢幕闔蓋時，做完且 10 分鐘沒操作就關風扇並睡眠",
-                "打開螢幕時通知它們繼續"
-            ]
-            var mirrorBudget = 2_000
-            func viewContainsLegacyLabel(_ value: Any, depth: Int = 0) -> Bool {
-                guard depth < 20, mirrorBudget > 0 else { return false }
-                mirrorBudget -= 1
-                if let text = value as? String, legacyLabels.contains(text) { return true }
-                for child in Mirror(reflecting: value).children {
-                    if viewContainsLegacyLabel(child.value, depth: depth + 1) { return true }
-                }
-                return false
-            }
-            let legacySettingsVisible = viewContainsLegacyLabel(ChatPrefsPage().body)
-            return ["lidKeepWorking": migrated.keepWorking, "lidInterruptOnClose": migrated.interrupt,
-                    "legacyPathEntered": migrated.keepWorking, "legacySettingsVisible": legacySettingsVisible,
-                    "legacyPreferenceCleared": storedLegacyKeep == false,
-                    "persistedInterruptValue": storedInterrupt as Any? ?? NSNull()]
-        default:
-            return basic
-        }
-    }
-
-    private func runAwakeClosedSingleScenario(caseID: String, simulation: [String: Any], stateRoot: URL, suffix: String) -> [String: Any] {
-        main.lidTimer?.invalidate()
-        let clockOrigin = appLaunchDate
-        var wallClock = clockOrigin
-        let sim = AwakeClosedProbeEnv(wall: clockOrigin)
-        let keeper = LidKeeper(env: sim, logURL: stateRoot.appendingPathComponent("awake-closed-\(suffix).log"),
-                               markerURL: stateRoot.appendingPathComponent("awake-closed-\(suffix).marker"),
-                               rescueURL: stateRoot.appendingPathComponent("awake-closed-\(suffix)-rescue.json"), now: { wallClock })
-        keeper.resumeDelay = 0.05
-        keeper.limits.awakeClosedMax = 1800
-        keeper.limits.awakeClosedMinBattery = 20
-        keeper.limits.hotCelsius = 95
-        keeper.limits.hotSeconds = 60
-        let oldKeeper = main.lidKeeper
-        main.lidKeeper = keeper
-        defer { main.lidKeeper = oldKeeper }
-        sim.closed = false
-        sim.external = simulation["external"] as? Bool ?? false
-        sim.batteryAvailable = !(simulation["battery"] is NSNull)
-        sim.percent = simulation["battery"] as? Int ?? 80
-        sim.onAC = simulation["onAC"] as? Bool ?? false
-        if let value = simulation["temperature"] as? Double { sim.temp = value }
-        else if let value = simulation["temperature"] as? Int { sim.temp = Double(value) }
-        else { sim.temp = 50 }
-        sim.remote = false
-        sim.helper = simulation["helper"] as? String ?? "ok"
-        if simulation["id"] as? String == "lowBatteryDuringRemote" { sim.remote = true }
-        sim.connDead = false; sim.actualOn = false
-        sim.continuousOffset = 0; sim.uptimeOffset = 0
-        sim.sleepEvidenceValue = LidSleepEvidence(wakeTime: 0, sleepTime: 0)
-        sim.traceNow = { wallClock }
-
-        var modeEnabled = simulation["probeInterruptEnabled"] as? Bool ?? true
-        keeper.enabled = { modeEnabled }
-        keeper.interruptOnCloseEnabled = { modeEnabled }
-        keeper.resumeEnabled = { true }
-        keeper.externalIdleSleepEnabled = { true }
-        keeper.now = { wallClock }
-        sim.onCall = { [weak keeper] message in keeper?.log(message) }
-
-        var preholdPrime = false
-
-        var rawSessions = simulation["sessions"] as? [String] ?? []
-        if let singularSession = simulation["session"] as? String {
-            rawSessions.append(singularSession)
-        }
-        let teamNames = simulation["team"] as? [String] ?? []
-        let commanderName: String? = {
-            if let value = simulation["commander"] as? String { return value }
-            if simulation["commander"] is [String: Any] || !teamNames.isEmpty { return "chief" }
-            return nil
-        }()
-        // 獨立 fixture 歸到保留的程式碼學習專區；Groups.commanderSessionID 對此根組及其子組回 nil，避免預設總指揮兜底。
-        // 明確宣告 commander/team 的 Q6 fixture 保留原本的探針群組與成員 layout。
-        let fixtureGroupID: UUID
-        var createdCodeLabGroupID: UUID?
-        if commanderName == nil {
-            if let codeLab = store.groups.first(where: { $0.name == Store.codeLabGroupName && $0.parentID == nil }) {
-                fixtureGroupID = codeLab.id
-            } else {
-                let codeLab = ConvGroup(name: Store.codeLabGroupName)
-                store.groups.append(codeLab)
-                fixtureGroupID = codeLab.id
-                createdCodeLabGroupID = codeLab.id
-            }
-        } else {
-            let group = ConvGroup(name: "闔蓋探針 (suffix)")
-            store.groups.append(group)
-            fixtureGroupID = group.id
-        }
-        defer {
-            if let createdCodeLabGroupID {
-                store.groups.removeAll { $0.id == createdCodeLabGroupID }
-            }
-        }
-        var aliases = rawSessions + teamNames
-        if let commanderName { aliases.append(commanderName) }
-        for q in simulation["queue"] as? [[String: Any]] ?? [] {
-            if let alias = q["session"] as? String { aliases.append(alias) }
-        }
-        var uniqueAliases: [String] = []
-        for alias in aliases where !uniqueAliases.contains(alias) { uniqueAliases.append(alias) }
-        aliases = uniqueAliases
-
-        var project = Project(name: "闔蓋探針 (suffix)", path: stateRoot.path)
-        project.groupID = fixtureGroupID
-        store.projects.append(project)
-        var rows: [String: AwakeClosedProbeRow] = [:]
-        for alias in aliases {
-            var conversation = Conversation(projectID: project.id, title: "\(alias)-fixture")
-            // Resume/notice 的真實 ChatPane 路徑由隔離 fake app-server 接收，不碰登入中的引擎。
-            conversation.model = "codex:gpt-6-luna"
-            conversation.groupID = fixtureGroupID
-            if alias == "archived" { conversation.manualArchive = true }
-            if alias == commanderName,
-               (simulation["commander"] as? [String: Any])?["archived"] as? Bool == true {
-                conversation.manualArchive = true
-            }
-            if alias == "draft" || alias == "terminated-draft-with-draft" { conversation.draft = true }
-            let id = conversation.id
-            store.conversations.append(conversation)
-            let archived = conversation.manualArchive == true || ((simulation["commander"] as? [String: Any])? ["archived"] as? Bool == true && alias == commanderName)
-            let unavailableCommander = (simulation["commander"] as? [String: Any])?["paneAvailable"] as? Bool == false && alias == commanderName
-            let available = !unavailableCommander
-            if available { _ = workspace.pane(for: conversation) }
-            if alias == "draft" {
-                MainActor.assumeIsolated {
-                    if let pane = workspace.panes[id] as? ChatPane {
-                        pane.inputBar.textView.string = "AWAKE_CLOSED_DRAFT_FIXTURE"
-                    }
-                }
-            }
-            store.status[id] = rawSessions.contains(alias) ? .working : .idle
-            let localOnly = alias == "local-model"
-            let backgroundOnly = alias == "background-only"
-            let supports = !localOnly && !backgroundOnly
-            let engine = localOnly ? "本機模型" : "Codex"
-            let isActive = rawSessions.contains(alias) && alias != "idle"
-            let pending = (simulation["queue"] as? [[String: Any]] ?? []).filter { $0["session"] as? String == alias }.map { item -> LidQueuedMessage in
-                let text = item["text"] as? String ?? ""
-                let hasImage = item["image"] as? Bool ?? false
-                return LidQueuedMessage(id: UUID().uuidString.lowercased(), text: LidQueuedMessage.formattedText(text, hasImages: hasImage))
-            }
-            let details = backgroundOnly ? ["背景工作 fixture"] : []
-            let work = LidInterruptWork(id: id, title: conversation.title, engine: engine,
-                                        supportsTermination: supports, hasBangCommand: false,
-                                        details: details, foreground: !backgroundOnly)
-            let drainSeconds: TimeInterval = alias == "ignoresTerm" ? 8 : 0
-            rows[alias] = AwakeClosedProbeRow(alias: alias, conversation: conversation, work: work, pending: pending,
-                                              archived: archived, available: available, drainSeconds: drainSeconds,
-                                              active: isActive || alias == "ignoresTerm")
-        }
-        if let commanderName, let chief = rows[commanderName] {
-            store.sessions.append(SessionLayout(name: "闔蓋探針 (suffix)", windows: [], groups: [fixtureGroupID], chief: chief.conversation.id))
-        }
-
-        var terminatedRecords: [LidInterruption] = []
-        var resumeRecords: [LidInterruption] = []
-        var resumeDispatchDiagnostics: [[String: Any]] = []
-        var sendLidInterruptResumeCallRows: [[String: Any]] = []
-        var resumeCandidateSnapshot: [[String: Any]] = []
-        var resumeRoutingSessionsAtDispatch: [[String: Any]] = []
-        var sessionsCountAtDispatch: Int?
-        var sessionsCountAtDispatchSamples: [Int] = []
-        var resumeSendObserverCalls: [[String: Any]] = []
-        var resumeTimes: [TimeInterval] = []
-        var resumeBeforeTermination = false
-        var noticeCallCount = 0
-        var automatedSends: [[String: Any]] = []
-        var sendWhileClosed: [[String: Any]] = []
-        var cycleIndex = 0
-        var interruptionEvaluatedByCycle: [Bool] = []
-        var legacyStopCount = 0
-        var legacyResumeCount = 0
-        var resumeByCycle: [[String: Int]] = []
-        var resumeQueueByCycle: [[String: String]] = []
-        var remoteDisconnectedAt: TimeInterval?
-        var remoteDisconnectedContinuousAt: TimeInterval?
-        var remoteWasActive = false
-        let scenarioContinuousStart = sim.continuousTime()
-        let aliasesByRecordID = Dictionary(uniqueKeysWithValues: rows.values.map { ($0.work.id, $0.alias) })
-        let previousNoticeObserver = LidIndicatorNoticeProbe.observe
-        let previousSendObserver = ChatPane.lidInterruptSendObserver
-        // 關閉探針的「只觀察路由即 return」短路；native runner 提供本機假 Codex app-server。
-        LidIndicatorNoticeProbe.observe = nil
-        ChatPane.lidInterruptSendObserver = { id, text, source, now in
-            automatedSends.append(["recipient": id.uuidString.lowercased(), "content": text,
-                                   "source": source ?? "user", "now": now, "cycle": cycleIndex])
-            if source == "闔蓋繼續" {
-                resumeSendObserverCalls.append(["recipientSession": id.uuidString.lowercased(),
-                                                "source": source ?? "", "cycle": cycleIndex])
-            }
-            if sim.closed { sendWhileClosed.append(["recipient": id.uuidString.lowercased(), "content": text, "source": source ?? "user", "now": now]) }
-        }
-        defer {
-            LidIndicatorNoticeProbe.observe = previousNoticeObserver
-            ChatPane.lidInterruptSendObserver = previousSendObserver
-        }
-        keeper.interruptWork = {
-            if cycleIndex > 0 {
-                while interruptionEvaluatedByCycle.count < cycleIndex { interruptionEvaluatedByCycle.append(false) }
-                interruptionEvaluatedByCycle[cycleIndex - 1] = true
-            }
-            if preholdPrime {
-                return [LidInterruptWork(id: UUID(uuidString: "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee")!,
-                                         title: "prehold fixture", engine: "Codex", supportsTermination: true,
-                                         hasBangCommand: false, details: [])]
-            }
-            return rows.values.filter { $0.active }.map(\.work).sorted { $0.id.uuidString < $1.id.uuidString }
-        }
-        keeper.workingIDs = { rows.values.filter { $0.active }.map { $0.work.id } }
-        keeper.workingCount = { rows.values.filter { $0.active }.count }
-        keeper.workDescriptions = { rows.values.filter { $0.active }.map { $0.work.title } }
-        keeper.pendingMessagesForInterrupt = { id in
-            guard let row = rows.values.first(where: { $0.work.id == id }) else { return LidInterruptPendingMessages() }
-            return LidInterruptPendingMessages(messages: row.pending)
-        }
-        keeper.terminateForInterrupt = { id, _ in
-            guard let row = rows.values.first(where: { $0.work.id == id }), row.available else { return false }
-            row.terminated = true; row.active = false; row.drainUntil = wallClock.addingTimeInterval(row.drainSeconds)
-            self.store.status[id] = .idle
-            return true
-        }
-        keeper.isDraining = { id in
-            guard let row = rows.values.first(where: { $0.work.id == id }), row.terminated else { return false }
-            return wallClock < row.drainUntil
-        }
-        keeper.forceKillDraining = { id in
-            guard let row = rows.values.first(where: { $0.work.id == id }), keeper.isDraining(id) else { return false }
-            row.forced = true; row.drainUntil = wallClock; return true
-        }
-        keeper.didForceKillForInterrupt = { id in rows.values.first(where: { $0.work.id == id })?.forced ?? false }
-        keeper.sendInterruptNotices = { records, late in
-            noticeCallCount += 1
-            terminatedRecords.append(contentsOf: records)
-            self.main.sendLidInterruptNotices(records, late: late)
-        }
-        keeper.sendInterruptResume = { records in
-            resumeRecords.append(contentsOf: records)
-            resumeTimes.append(sim.continuousTime())
-            let callNumber = sendLidInterruptResumeCallRows.count + 1
-            let dispatchSessionsCount = self.store.sessions.count
-            if sessionsCountAtDispatch == nil { sessionsCountAtDispatch = dispatchSessionsCount }
-            sessionsCountAtDispatchSamples.append(dispatchSessionsCount)
-            let layoutsAtDispatch: [[String: Any]] = self.store.sessions.map { layout in
-                var row: [String: Any] = [:]
-                row["name"] = layout.name
-                row["area"] = layout.area as Any? ?? NSNull()
-                row["groupsIsNil"] = layout.groups == nil
-                row["chiefIsNil"] = layout.chief == nil
-                row["idPrefix"] = String(layout.id.uuidString.prefix(8)).lowercased()
-                return row
-            }
-            resumeRoutingSessionsAtDispatch.append(["call": callNumber,
-                                                    "cycle": cycleIndex,
-                                                    "sessionsCount": dispatchSessionsCount,
-                                                    "sessions": layoutsAtDispatch])
-            let observerStart = resumeSendObserverCalls.count
-            let noticeStart = noticeCallCount
-            let snapshotRows: [[String: Any]] = records.map { record in
-                let conversation = self.store.conversation(record.id)
-                let groupID: UUID? = conversation.flatMap { self.store.groupOf($0) }
-                let commanderSessionIDForGroup: UUID? = groupID.flatMap { self.store.commanderSessionID(forGroup: $0) }
-                let commander = self.store.commander(of: record.id)
-                let commanderChiefID = commander?.chief
-                let archivedValue: Any
-                if let conversation {
-                    archivedValue = self.store.isArchived(conversation)
-                } else {
-                    archivedValue = NSNull()
-                }
-                let pane = self.workspace.panes[record.id] as? ChatPane
-                let pendingInputValue: Any
-                if let pane {
-                    pendingInputValue = pane.inputBar.hasPendingInput
-                } else {
-                    pendingInputValue = NSNull()
-                }
-                let working = self.store.status[record.id] == .working
-                let chiefID = commanderChiefID
-                let notArchived = conversation.map { !self.store.isArchived($0) } ?? false
-                let candidate = record.supportsTermination && record.terminated && conversation != nil
-                    && notArchived && !working && record.foreground
-                var row: [String: Any] = [:]
-                row["call"] = callNumber
-                row["cycle"] = cycleIndex
-                row["alias"] = aliasesByRecordID[record.id] ?? ""
-                row["supportsTermination"] = record.supportsTermination
-                row["terminated"] = record.terminated
-                row["conversationExists"] = conversation != nil
-                row["isArchived"] = archivedValue
-                row["storeStatusWorking"] = working
-                row["foreground"] = record.foreground
-                row["paneAvailable"] = pane != nil
-                row["inputHasPendingInput"] = pendingInputValue
-                row["commanderChiefExists"] = chiefID != nil
-                row["commanderChiefExistsAlgorithm"] = "let chiefID = store.commander(of: record.id)?.chief; chiefID != nil"
-                row["commanderChiefIsSelf"] = chiefID == record.id
-                row["commanderChiefAlias"] = chiefID.flatMap { aliasesByRecordID[$0] } ?? ""
-                row["groupOfID"] = groupID.map { String($0.uuidString.prefix(8)).lowercased() } as Any? ?? NSNull()
-                row["commanderSessionIDForGroup"] = commanderSessionIDForGroup.map { String($0.uuidString.prefix(8)).lowercased() } as Any? ?? NSNull()
-                row["commanderOfID"] = commander.map { String($0.id.uuidString.prefix(8)).lowercased() } as Any? ?? NSNull()
-                row["commanderOfName"] = commander?.name as Any? ?? NSNull()
-                row["commanderOfChiefID"] = commanderChiefID.map { String($0.uuidString.prefix(8)).lowercased() } as Any? ?? NSNull()
-                row["isInterruptedCandidateAtDispatch"] = candidate
-                return row
-            }
-            resumeCandidateSnapshot.append(contentsOf: snapshotRows)
-            resumeDispatchDiagnostics.append(contentsOf: records.map { record in
-                let pane = self.workspace.panes[record.id] as? ChatPane
-                let conversation = self.store.conversation(record.id)
-                let liveElsewhere = pane?.liveElsewhere()
-                return [
-                    "cycle": cycleIndex,
-                    "alias": aliasesByRecordID[record.id] ?? "",
-                    "supportsTermination": record.supportsTermination,
-                    "terminated": record.terminated,
-                    "foreground": record.foreground,
-                    "stillRunning": record.stillRunning,
-                    "storeStatusWorking": self.store.status[record.id] == .working,
-                    "conversationExists": conversation != nil,
-                    "archived": conversation.map { self.store.isArchived($0) } ?? true,
-                    "paneAvailable": pane != nil,
-                    "paneSessionRunning": pane?.session.isRunning ?? false,
-                    "liveElsewhere": liveElsewhere != nil,
-                    "liveElsewhereKind": liveElsewhere?.kind ?? "",
-                    "queuedMessageCount": record.queuedMessages.count,
-                    "outboxReadFailed": record.outboxReadFailed
-                ] as [String: Any]
-            })
-            if records.contains(where: { record in
-                guard let row = rows.values.first(where: { $0.work.id == record.id }) else { return false }
-                return row.terminated && wallClock < row.drainUntil
-            }) { resumeBeforeTermination = true }
-            while resumeByCycle.count < cycleIndex { resumeByCycle.append([:]) }
-            while resumeQueueByCycle.count < cycleIndex { resumeQueueByCycle.append([:]) }
-            if cycleIndex > 0 {
-                var counts = resumeByCycle[cycleIndex - 1]
-                var queueByAlias = resumeQueueByCycle[cycleIndex - 1]
-                for record in records {
-                    if let alias = aliasesByRecordID[record.id] {
-                        counts[alias, default: 0] += 1
-                        if let row = rows[alias] {
-                            let resumeText = LidInterruption.continueMessage(for: LidInterruption(
-                                id: record.id, title: row.work.title, engine: row.work.engine,
-                                supportsTermination: row.work.supportsTermination, details: row.work.details,
-                                queuedMessages: row.pending, terminated: true, forceKilled: row.forced,
-                                stillRunning: false, outboxReadFailed: false, foreground: row.work.foreground))
-                            queueByAlias[alias] = resumeText
-                        }
-                    }
-                }
-                resumeByCycle[cycleIndex - 1] = counts
-                resumeQueueByCycle[cycleIndex - 1] = queueByAlias
-            }
-            // 讓實際 resume 分流／team 彙總路徑執行；此探針的 Codex session 只接 native.sh 傳入的假 app-server。
-            self.main.sendLidInterruptResume(records, log: { keeper.log($0) })
-            let observerCalls = Array(resumeSendObserverCalls.dropFirst(observerStart))
-            let fallbackNoticeCount = noticeCallCount - noticeStart
-            let inferredReturn: Any
-            let inference: String
-            if records.count == 1 && observerCalls.count == 1 {
-                let succeeded = fallbackNoticeCount == 0
-                inferredReturn = succeeded
-                inference = succeeded
-                    ? "單筆 record：已觀察到 send，且沒有續送失敗 fallback notice，推定回傳 true"
-                    : "單筆 record：已觀察到 send，且有續送失敗 fallback notice，推定回傳 false"
-            } else {
-                inferredReturn = NSNull()
-                inference = observerCalls.isEmpty
-                    ? "observer 未觸發；sendAutomatedText 可能未呼叫或在 observer 前被擋，無法取得回傳值"
-                    : "多筆／多收件路徑無法將 fallback notice 對應到單一 send，回傳值未能推定"
-            }
-            sendLidInterruptResumeCallRows.append([
-                "call": callNumber,
-                "cycle": cycleIndex,
-                "recordCount": records.count,
-                "expectedSource": "闔蓋繼續",
-                "sendObserverCalls": observerCalls,
-                "fallbackNoticeCallCount": fallbackNoticeCount,
-                "sendAutomatedTextReturnValue": inferredReturn,
-                "returnValueInference": inference
-            ])
-        }
-        keeper.sessionIsAvailable = { id in rows.values.first(where: { $0.work.id == id })?.available ?? false }
-        keeper.sessionIsArchived = { id in rows.values.first(where: { $0.work.id == id })?.archived ?? true }
-        keeper.sendStop = { _ in legacyStopCount += 1; return true }
-        keeper.sendResume = { _ in legacyResumeCount += 1 }
-
-        if simulation["preheld"] as? Bool == true {
-            // 先走真實 tick 的螢幕開啟預擋，再清掉臨時工作 fixture，接著才闔蓋測無工作收尾。
-            preholdPrime = true
-            keeper.tick()
-            preholdPrime = false
-        }
-        if let settings = simulation["setFanAutoSucceeds"] as? Bool { sim.fanSucceeds = settings }
-        if let settings = simulation["sleepNowSucceeds"] as? Bool { sim.sleepSucceeds = settings }
-        if let battery = simulation["battery"] as? Int { sim.percent = battery; sim.batteryAvailable = true }
-        if simulation["battery"] is NSNull { sim.batteryAvailable = false }
-        let closeContinuousStart = sim.continuousTime()
-        var elapsedTarget: TimeInterval = 0
-        let wallJumps = simulation["wallClockJumps"] as? [Double] ?? []
-        var wallJumpsApplied = false
-        var sawClose = false
-
-        func tick(waitForCallbacks: Bool = true) {
-            keeper.tick()
-            if waitForCallbacks { RunLoop.main.run(until: Date().addingTimeInterval(0.06)) }
-        }
-        func advance(_ seconds: TimeInterval, slept: Bool = false) {
-            guard seconds.isFinite else { return }
-            wallClock.addTimeInterval(seconds)
-            sim.continuousOffset += seconds
-            if !slept { sim.uptimeOffset += seconds }
-            if slept {
-                var evidence = sim.sleepEvidenceValue ?? LidSleepEvidence(wakeTime: 0, sleepTime: 0)
-                evidence.sleepTime += 1; evidence.wakeTime += max(1, seconds); sim.sleepEvidenceValue = evidence
-            }
-            elapsedTarget += seconds
-        }
-        let lidEvents = simulation["lid"] as? [String] ?? []
-        for event in lidEvents {
-            let selectedAlias: String? = {
-                guard let open = event.firstIndex(of: "("),
-                      let close = event[event.index(after: open)...].firstIndex(of: ")") else { return nil }
-                return String(event[event.index(after: open)..<close])
-            }()
-            let name = event.firstIndex(of: "(").map { String(event[..<$0]) } ?? event
-            if let at = name.firstIndex(of: "@"), let scheduled = Double(name[name.index(after: at)...]), scheduled > elapsedTarget {
-                advance(scheduled - elapsedTarget)
-            }
-            if name.hasPrefix("continuous+") {
-                if !wallJumpsApplied {
-                    for jump in wallJumps { wallClock.addTimeInterval(jump) }
-                    wallJumpsApplied = true
-                }
-                let add = Double(name.dropFirst("continuous+".count)) ?? 0
-                advance(add)
-                tick()
-            } else if name.hasPrefix("open") {
-                if name.contains("<"), name.contains("1800") { /* 開蓋延遲低於上限，不額外推進時間。 */ }
-                sim.closed = false; sim.screenOff = false; sim.suppressLidObservation = false
-                if caseID == "C387", let row = rows["working"] {
-                    // fixture 表示該格在開蓋處置前已自行回到工作中；讓產品候選篩選讀到真實 Store 狀態。
-                    store.status[row.work.id] = .working
-                }
-                let drainingCase = caseID == "C398" && (simulation["lid"] as? [String] ?? []).contains(where: { $0.hasPrefix("terminationCompletes@") })
-                tick(waitForCallbacks: !drainingCase)
-            } else if name.hasPrefix("close") {
-                cycleIndex += 1
-                interruptionEvaluatedByCycle.append(false)
-                if caseID == "C399", let selectedAlias {
-                    for row in rows.values {
-                        row.active = row.alias == selectedAlias
-                        store.status[row.work.id] = row.active ? .working : .idle
-                    }
-                } else if caseID == "C391", cycleIndex > 1 {
-                    let resumedIDs = Set(resumeRecords.map(\.id))
-                    for row in rows.values where resumedIDs.contains(row.work.id) {
-                        row.active = store.status[row.work.id] == .working
-                    }
-                }
-                sim.closed = true; sim.suppressLidObservation = false; sawClose = true; tick()
-                if keeper.isAwakeClosed { tick() }
-            } else if caseID == "C133", name == "display-flash" {
-                let previousExternal = sim.external
-                sim.external = !previousExternal
-                tick()
-                sim.external = previousExternal
-                tick()
-            } else if caseID == "C133", name == "reclose" {
-                cycleIndex += 1
-                interruptionEvaluatedByCycle.append(false)
-                sim.closed = true; sim.suppressLidObservation = false; sawClose = true; tick()
-                if keeper.isAwakeClosed { tick() }
-            } else if caseID == "C35", name == "10m" || caseID == "C86", name == "idle=600" {
-                if caseID == "C86" { sim.idleSeconds = 600 }
-                advance(600)
-                tick()
-            } else if caseID == "C86", name == "work-finished" {
-                for row in rows.values {
-                    row.active = false
-                    store.status[row.work.id] = .idle
-                }
-                tick()
-            } else if caseID == "C38", name == "wakeGap" {
-                var evidence = sim.sleepEvidenceValue ?? LidSleepEvidence(wakeTime: 0, sleepTime: 0)
-                evidence.sleepTime += 1; evidence.wakeTime += 12; sim.sleepEvidenceValue = evidence
-                advance(12, slept: true)
-                tick()
-            } else if caseID == "C38", name == "external-return" {
-                sim.external = true
-                tick()
-            } else if caseID == "C38", name == "helper-failure" {
-                sim.helper = "fail"; sim.connDead = true
-                tick()
-            } else if name == "tick" {
-                tick()
-            } else if name.hasPrefix("remote=") {
-                sim.remote = name.hasSuffix("1")
-                if sim.remote { remoteWasActive = true }
-                else { remoteDisconnectedAt = elapsedTarget; remoteDisconnectedContinuousAt = sim.continuousTime() }
-                tick()
-            } else if name.hasPrefix("temperature=") || name.hasPrefix("temp=") {
-                let value = name.split(separator: "=", maxSplits: 1).last.flatMap { Double($0) } ?? sim.temp
-                sim.temp = value; tick()
-            } else if name.hasPrefix("battery=") || name.hasPrefix("batt=") {
-                let value = name.split(separator: "=", maxSplits: 1).last.flatMap { Int($0) } ?? sim.percent
-                sim.percent = value; tick()
-            } else if name.hasPrefix("ac=") {
-                sim.onAC = name.hasSuffix("1"); tick()
-            } else if name == "sleepEvidence<10" || name == "darkWake" {
-                var evidence = sim.sleepEvidenceValue ?? LidSleepEvidence(wakeTime: 0, sleepTime: 0)
-                evidence.sleepTime += 1; evidence.wakeTime += 2; sim.sleepEvidenceValue = evidence
-                advance(2, slept: true); tick()
-            } else if name.hasPrefix("setting=") {
-                modeEnabled = name.hasSuffix("on"); tick()
-            } else if name.hasPrefix("helper=") {
-                sim.helper = String(name.dropFirst("helper=".count))
-                sim.connDead = sim.helper == "disconnect"
-                if !sim.connDead, sim.helper == "ok" { sim.actualOn = false; sim.noSleepValue = false }
-                tick()
-            } else if name.hasPrefix("terminationCompletes@") {
-                let at = Double(name.dropFirst("terminationCompletes@".count)) ?? elapsedTarget
-                if at > elapsedTarget { advance(at - elapsedTarget) }
-                for row in rows.values where row.terminated { row.drainUntil = wallClock }
-                tick()
-            }
-        }
-        if !sawClose, simulation["lid"] as? [String] != nil { tick() }
-        RunLoop.main.run(until: Date().addingTimeInterval(keeper.resumeDelay + 0.15))
-        let trace = sim.trace
-        let logText = (try? String(contentsOf: keeper.logURL, encoding: .utf8)) ?? ""
-        let resumeSendFailureCount = logText.components(separatedBy: .newlines)
-            .filter { $0.contains("開蓋自動繼續送出失敗") }.count
-        let sleepRows = trace.filter { $0["event"] as? String == "sleepNow" }
-        let closeTime = closeContinuousStart
-        let firstSleepContinuous = sleepRows.first?["continuous"] as? Double
-        let sleepElapsed: TimeInterval? = firstSleepContinuous.map { $0 - closeTime }
-        let aliasesByID = Dictionary(uniqueKeysWithValues: rows.values.map { ($0.work.id, $0.alias) })
-        let aliasesBySessionID = Dictionary(uniqueKeysWithValues: rows.values.compactMap { row -> (String, String)? in
-            guard let pane = workspace.panes[row.work.id] as? ChatPane else { return nil }
-            return (pane.session.claudeSession.uuidString.lowercased(), row.alias)
-        })
-        let sleepState: String
-        if keeper.isAwakeClosed { sleepState = "awakeClosed" }
-        else if keeper.noSleepOn { sleepState = "holding" }
-        else if !sleepRows.isEmpty { sleepState = "open" } // 預擋已釋放且已要求系統睡眠
-        else if sim.closed { sleepState = "systemDefault" }
-        else { sleepState = "open" }
-        var basic: [String: Any] = [
-            "state": sleepState,
-            "terminatedCount": rows.values.filter(\.terminated).count,
-            "nosleepOn": keeper.noSleepOn,
-            "nosleepOnCount": trace.filter { $0["event"] as? String == "setNoSleep" && $0["enabled"] as? Bool == true }.count,
-            "nosleepOffCount": trace.filter { $0["event"] as? String == "setNoSleep" && $0["enabled"] as? Bool == false }.count,
-            "sleepNowCount": sleepRows.count,
-            "sleepNowCallCount": sleepRows.count,
-            "setFanAutoCount": trace.filter { $0["event"] as? String == "setFanAuto" }.count,
-            "sleepNowElapsedSecondsFromAwakeClosedEntry": sleepElapsed as Any? ?? NSNull(),
-            "sleepNowElapsedSeconds": sleepElapsed as Any? ?? NSNull(),
-            "sleepReason": logText.contains("電量低於") ? "lowBattery" : (logText.contains("溫度過高") ? "overheat" : "maxHold"),
-            "sleptByAwakeClosed": logText.contains("已保持醒著滿"),
-            "fanFailureLogged": logText.contains("交還風扇失敗"),
-            "sleepFailureLogged": !sim.sleepSucceeds && logText.contains("pmset sleepnow 失敗"),
-            "remoteResetLogged": logText.contains("遠端連線已全部中斷，重新計算"),
-            "awakeClosedElapsedSeconds": elapsedTarget,
-            "awakeClosedCleared": !keeper.isAwakeClosed,
-            "awakeClosedSinceActive": keeper.awakeClosedSince != nil,
-            "records": terminatedRecords.map { ["id": $0.id.uuidString.lowercased(), "title": $0.title] },
-            "resumedRecords": resumeRecords.map { ["id": $0.id.uuidString.lowercased(), "title": $0.title] },
-            "resumeDispatchDiagnostics": resumeDispatchDiagnostics,
-            "sendLidInterruptResumeCalls": ["count": sendLidInterruptResumeCallRows.count,
-                                            "calls": sendLidInterruptResumeCallRows],
-            "resumeCandidateSnapshot": resumeCandidateSnapshot,
-            "resumeSendObserverCalls": resumeSendObserverCalls,
-            "resumeSendFailureCount": resumeSendFailureCount,
-            "resumeTimes": resumeTimes.map { $0 - scenarioContinuousStart },
-            "resumeBeforeTermination": resumeBeforeTermination,
-            "resumeQueueByCycle": resumeQueueByCycle,
-            "automatedSends": automatedSends,
-            "sendAliasBySessionId": aliasesBySessionID,
-            "noticeCallCount": noticeCallCount,
-            "resumeByCycle": resumeByCycle,
-            "closeWindowSends": sendWhileClosed,
-            "sleepNowTrace": sleepRows,
-            "noSleepTrace": trace.filter { $0["event"] as? String == "setNoSleep" },
-            "recordAliasById": Dictionary(uniqueKeysWithValues: aliasesByID.map { ($0.key.uuidString.lowercased(), $0.value) }),
-            "amberByAlias": Dictionary(uniqueKeysWithValues: rows.values.map { ($0.alias, store.conversation($0.work.id)?.interruptedAt != nil) }),
-            "probeLog": logText,
-            "legacyStopCount": legacyStopCount,
-            "legacyResumeCount": legacyResumeCount,
-            "interruptionsByClosure": interruptionEvaluatedByCycle.map { $0 ? 1 : 0 },
-            "resumeDelay": keeper.resumeDelay,
-            "remoteWasActive": remoteWasActive,
-            "remoteDisconnectedContinuousAt": remoteDisconnectedContinuousAt as Any? ?? NSNull(),
-            "batteryWasNil": !sim.batteryAvailable,
-            "recordsCleared": !keeper.hasPendingInterruptNotice,
-            "rescuePath": keeper.rescueURL?.path as Any? ?? NSNull(),
-            "wallClockJumpsApplied": wallJumpsApplied ? wallJumps : [],
-            "remoteDisconnectedAt": remoteDisconnectedAt as Any? ?? NSNull()
-        ]
-        var result = observedAwakeClosedFields(caseID: caseID, simulation: simulation, basic: basic, rows: rows, store: store)
-        if caseID == "C386" {
-            result["sessionsCountAtDispatch"] = sessionsCountAtDispatch as Any? ?? NSNull()
-            result["sessionsCountAtDispatchSamples"] = sessionsCountAtDispatchSamples
-            result["resumeRoutingSessionsAtDispatch"] = resumeRoutingSessionsAtDispatch
-        }
-        return result
     }
 
     @MainActor
@@ -5052,7 +3840,6 @@ extension AppDelegate {
         installCommanderRowProbe(args)
         installAlertFieldFocusProbe(args)
         installFocusDualProbe(args)
-        if startLidModeMigrationProbe(args) { return }
         installIdleBenchProbe(args)
         installTabBarCollapseProbe(args)
         installTabDoubleClickProbe(args)
@@ -5136,6 +3923,11 @@ extension AppDelegate {
             let caseID = args[i + 1]
             var result: [String: Any] = ["schemaVersion": 1, "caseId": caseID]
             if caseID == "C348" {
+                if args.contains("--codex-bin") || args.contains("--agy-bin") {
+                    ModelCatalog.shared.refreshSync(force: true)
+                }
+                result["codexSource"] = ModelCatalog.shared.source(for: .codex).rawValue
+                result["agySource"] = ModelCatalog.shared.source(for: .agy).rawValue
                 result["codexMenu"] = CodexBridge.models.map { m -> [String: Any] in
                     ["id": m.id, "displayName": m.name, "levels": CodexBridge.levels(for: m.id), "defaultLevel": CodexBridge.defaultLevel(for: m.id)]
                 }
@@ -5285,14 +4077,14 @@ extension AppDelegate {
                 child.groupID = group.id
                 store.conversations.append(contentsOf: [chief, child])
                 store.sessions.append(SessionLayout(name: "indicator fixture", windows: [], groups: [group.id], chief: chief.id))
-                func record(_ id: UUID) -> LidInterruption {
-                    LidInterruption(id: id, title: "fixture", engine: "Codex", supportsTermination: true,
-                                    details: [], queuedMessages: [], terminated: true, forceKilled: false,
-                                    stillRunning: false, outboxReadFailed: false)
+                func deliver(_ ids: [UUID]) {
+                    let now = Date()
+                    for id in ids {
+                        guard let conversation = store.conversation(id), !store.isArchived(conversation),
+                              store.status[id] != .working else { continue }
+                        store.markInterrupted(id, at: now)
+                    }
                 }
-                LidIndicatorNoticeProbe.observe = { _ in }
-                defer { LidIndicatorNoticeProbe.observe = nil }
-                func deliver(_ ids: [UUID]) { main.sendLidInterruptNotices(ids.map(record), late: false) }
                 switch caseID {
                 case "C360":
                     deliver([child.id])
@@ -5306,54 +4098,6 @@ extension AppDelegate {
                     result["stroke"] = InterruptedIndicatorPresentation.stroke
                     result["pulsing"] = InterruptedIndicatorPresentation.pulsing
                     result["tooltip"] = InterruptedIndicatorPresentation.tooltip
-                case "C364", "C367":
-                    let sim = SimLidEnv()
-                    var clock = Date()
-                    let keeper = LidKeeper(env: sim, logURL: root.appendingPathComponent("indicator-lid.log"), markerURL: root.appendingPathComponent("indicator-lid.json"), now: { clock })
-                    keeper.resumeDelay = 0.05
-                    let enabled = caseID != "C367"
-                    keeper.enabled = { true }
-                    keeper.interruptOnCloseEnabled = { enabled }
-                    keeper.workingCount = { 1 }
-                    keeper.interruptWork = { [LidInterruptWork(id: child.id, title: child.title, engine: "Codex", supportsTermination: true, hasBangCommand: false, details: [])] }
-                    var records: [LidInterruption] = []
-                    var noticeCallbackCount = 0
-                    keeper.sendInterruptNotices = { rows, late in
-                        noticeCallbackCount += 1
-                        records.append(contentsOf: rows)
-                        self.main.sendLidInterruptNotices(rows, late: late)
-                    }
-                    keeper.tick()
-                    if caseID == "C364" {
-                        clock = clock.addingTimeInterval(30)
-                        sim.continuousOffset += 30; sim.uptimeOffset += 30
-                        keeper.tick()
-                        result["workingFixture"] = keeper.workingCount() > 0
-                        result["jumpNoSleepSeconds"] = 30
-                    } else {
-                        sim.closed = true; keeper.tick()
-                        sim.closed = false; clock = clock.addingTimeInterval(4); keeper.tick()
-                        result["interruptOnCloseEnabled"] = keeper.interruptOnCloseEnabled()
-                        result["settingExplainsNoIndicator"] = LidIndicatorSettingsText.explanation.contains("關掉時不會有休眠後未完成燈號")
-                    }
-                    // 假時鐘不會推進 DispatchQueue 的 deadline；讓真主 runloop 跑過通知延遲才取樣。
-                    RunLoop.main.run(until: Date().addingTimeInterval(keeper.resumeDelay + 0.25))
-                    result["noticeCallbackCount"] = noticeCallbackCount
-                    result["noticeWaitSeconds"] = keeper.resumeDelay + 0.25
-                    result["recordsCount"] = records.count
-                    result["markedCount"] = [chief.id, child.id].filter { marked($0) }.count
-                    if caseID == "C364" {
-                        // 正對照：同一 keeper 有明確睡眠證據後，必須能觀測到延遲通知。
-                        let previousCallbacks = noticeCallbackCount
-                        let previousRecords = records.count
-                        clock = clock.addingTimeInterval(30)
-                        sim.continuousOffset += 30
-                        sim.sleepEvidenceValue = LidSleepEvidence(wakeTime: 30, sleepTime: 1)
-                        keeper.tick()
-                        RunLoop.main.run(until: Date().addingTimeInterval(keeper.resumeDelay + 0.25))
-                        result["sleepEvidenceControl"] = ["recordsCount": records.count - previousRecords,
-                                                          "noticeCallbackCount": noticeCallbackCount - previousCallbacks]
-                    }
                 case "C365", "C369":
                     func aggregated() -> Bool {
                         InterruptedIndicatorPresentation.aggregate(store.conversations(inCommander: store.sessions.last!), archived: store.isArchived)
@@ -5432,38 +4176,6 @@ extension AppDelegate {
                             result["markedCount"] = decoded.interruptedAt == nil ? 0 : 1
                         }
                     }
-                case "C370":
-                    store.status[child.id] = .working
-                    deliver([child.id]); result["workingMarked"] = marked(child.id)
-                    store.status[child.id] = .idle
-                    SessionActivity.shared.injectFakeForTest(child.id, count: 1)
-                    if let work = main.lidKeeper?.interruptWork().first(where: { $0.id == child.id }) {
-                        var backgroundRecord = record(child.id)
-                        backgroundRecord.foreground = work.foreground
-                        main.sendLidInterruptNotices([backgroundRecord], late: false)
-                        result["backgroundForeground"] = work.foreground
-                    } else { result["backgroundFixtureMissing"] = true }
-                    result["backgroundOnlyMarked"] = marked(child.id)
-                    SessionActivity.shared.clear(child.id)
-                    deliver([child.id]); result["recipientUnavailableMarked"] = marked(child.id)
-                case "C372":
-                    var archived = Conversation(projectID: project.id, title: "fixture archived")
-                    archived.groupID = group.id
-                    store.conversations.append(archived)
-                    store.setArchived(archived.id, true)
-                    let missing = UUID()
-                    _ = workspace.pane(for: chief)
-                    var receivedRoutes: [LidInterruptionNoticeRoute] = []
-                    LidIndicatorNoticeProbe.observe = { receivedRoutes = $0 }
-                    deliver([child.id, archived.id, missing])
-                    LidIndicatorNoticeProbe.observe = nil
-                    result["summaryRecipients"] = receivedRoutes.map { $0.recipient.uuidString }
-                    result["summaryIsSummary"] = receivedRoutes.first?.isSummary ?? false
-                    result["summaryRecipientIsChief"] = receivedRoutes.first?.recipient == chief.id
-                    result["memberMarked"] = marked(child.id)
-                    result["commanderMarked"] = marked(chief.id)
-                    result["archivedMarked"] = marked(archived.id)
-                    result["missingConversationCreated"] = store.conversation(missing) != nil
                 case "C373":
                     let encoder = JSONEncoder()
                     let nilData = try? encoder.encode(child)
@@ -5479,7 +4191,7 @@ extension AppDelegate {
                     result["archivedMarked"] = marked(fixtureID)
                     result["persistedArchivedMarked"] = diskMarked(fixtureID)
                 default:
-                    result["unsupportedObservation"] = "尚未提供真實側欄量測或 LidKeeper 模擬情境，不能以預期常數代替"
+                    result["unsupportedObservation"] = "尚未提供真實側欄量測情境，不能以預期常數代替"
                 }
             }
             do {
@@ -5736,9 +4448,6 @@ extension AppDelegate {
             }
             exit(0)
         }
-        let lidInterruptProbeState = LidInterruptProbeState()
-        if startLidRescueRecoveryProbe(args) { return }
-        if startAwakeClosedProbe(args) { return }
         // --dump-font-list：只在隔離實例查已安裝字型，供設定選單考題確認清單與目前值顯示。
         if args.contains("--dump-font-list") {
             let interfaceChoices = FontChoiceCatalog.interfaceChoices()
@@ -6689,627 +5398,6 @@ extension AppDelegate {
                 self?.main.floatingTerminal.runViewProbe(to: outputPath)
             }
         }
-        // --lid-interrupt-sessions <state-dir內JSON>：在 SimLidEnv 上替換聊天室清單與程序回呼；不建立或終止真模型程序。
-        if args.contains("--state-dir"), let i = args.firstIndex(of: "--lid-interrupt-sessions"), i + 1 < args.count,
-           let stateIndex = args.firstIndex(of: "--state-dir"), stateIndex + 1 < args.count,
-           let k = main.lidKeeper, let sim = k.env as? SimLidEnv {
-            let root = URL(fileURLWithPath: args[stateIndex + 1], isDirectory: true)
-            let sessionURL = URL(fileURLWithPath: args[i + 1])
-            guard isTestProbeOutput(sessionURL, inside: root),
-                  let data = try? Data(contentsOf: sessionURL),
-                  let config = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { exit(2) }
-            let state = lidInterruptProbeState
-            let clockOrigin = appLaunchDate
-            let relativeTime: (Date) -> TimeInterval = { max(0, $0.timeIntervalSince(clockOrigin)) }
-            let relativeNow: () -> TimeInterval = { [weak k] in relativeTime(k?.now() ?? clockOrigin) }
-            let helper = config["helper"] as? String ?? "ok"
-            guard ["ok", "unsupported", "fail"].contains(helper) else { exit(2) }
-            sim.helper = helper
-            sim.external = config["external"] as? Bool ?? false
-            sim.percent = config["batteryPercent"] as? Int ?? 80
-            sim.onAC = config["onAC"] as? Bool ?? false
-            sim.traceNow = { [weak k] in
-                Date(timeIntervalSince1970: relativeTime(k?.now() ?? clockOrigin))
-            }
-
-            // 沿用 state-dir 專屬 suite；設定探針只在開始時清空，避免讀到同一 state-dir 的舊偏好。
-            guard let settingsSuiteName = AppDefaults.testSuiteName,
-                  let defaults = UserDefaults(suiteName: settingsSuiteName) else { exit(2) }
-            defaults.removePersistentDomain(forName: settingsSuiteName)
-            let fresh = Prefs.initialLidModeValues(defaults: defaults)
-            state.freshDefaults = ["lidInterruptOnClose": fresh.interrupt, "lidKeepWorking": fresh.keepWorking]
-            defaults.removePersistentDomain(forName: settingsSuiteName)
-            seedLidModeArguments(args, defaults: defaults)
-            let migrated = Prefs.initialLidModeValues(defaults: defaults)
-            state.migration = ["lidKeepWorking": migrated.keepWorking,
-                               "lidInterruptOnClose": migrated.interrupt,
-                               "legacyPathEntered": migrated.keepWorking]
-            state.settingsOptions = observedLidSettingsOptions()
-            var interrupt = fresh.interrupt
-            var keepWorking = fresh.keepWorking
-            for (index, arg) in args.enumerated() where arg == "--lid-settings-op" && index + 1 < args.count {
-                let parts = args[index + 1].split(separator: "=", maxSplits: 1).map(String.init)
-                guard parts.count == 2, ["on", "off"].contains(parts[1].lowercased()) else { exit(2) }
-                let enabled = parts[1].lowercased() == "on"
-                let selection: Prefs.LidModeSelection
-                switch parts[0] {
-                case "interrupt": selection = .interrupt
-                case "keep", "keepWorking": selection = .keepWorking
-                default: exit(2)
-                }
-                let values = Prefs.applyLidModeSelection(selection, isOn: enabled,
-                    currentInterrupt: interrupt, currentKeepWorking: keepWorking, defaults: defaults)
-                interrupt = values.interrupt
-                keepWorking = values.keepWorking
-                state.settingsOperations.append(["operation": args[index + 1],
-                    "lidInterruptOnClose": interrupt, "lidKeepWorking": keepWorking])
-            }
-
-            func launchFakeProcessGroup(kind: String, ignoreTerm: Bool = false) -> LidInterruptProbeProcessGroup? {
-                let process = Process()
-                // Perl creates a private process group before replacing itself with harmless sleep.
-                // ChatDrain can then signal only this fake group's pgid, never the App's group.
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-                let ignoreTermSetup = ignoreTerm ? "$SIG{TERM}='IGNORE'; " : ""
-                process.arguments = ["-e", "use POSIX qw(setpgid); setpgid(0, 0) == 0 or die \"setpgid: $!\"; \(ignoreTermSetup)exec \"/bin/sleep\", \"30\";"]
-                process.standardInput = FileHandle.nullDevice
-                process.standardOutput = FileHandle.nullDevice
-                process.standardError = FileHandle.nullDevice
-                guard (try? process.run()) != nil else { return nil }
-                let pid = process.processIdentifier
-                let groupDeadline = Date().addingTimeInterval(0.5)
-                while getpgid(pid) != pid && process.isRunning && Date() < groupDeadline {
-                    Thread.sleep(forTimeInterval: 0.005)
-                }
-                guard pid > 1, getpgid(pid) == pid, pid != getpgrp() else {
-                    if process.isRunning { process.terminate(); process.waitUntilExit() }
-                    return nil
-                }
-                let group = LidInterruptProbeProcessGroup(process: process, group: pid, kind: kind)
-                process.terminationHandler = { [weak group] _ in group?.recordEnded(at: relativeNow()) }
-                return group
-            }
-
-            var sessionAliasByConversationID: [UUID: String] = [:]
-            for raw in config["sessions"] as? [[String: Any]] ?? [] {
-                guard let rawID = raw["id"] as? String, let id = UUID(uuidString: rawID),
-                      !state.sessions.keys.contains(id) else { exit(2) }
-                if let alias = (raw["alias"] as? String) ?? (raw["sessionKey"] as? String) {
-                    sessionAliasByConversationID[id] = alias
-                }
-                let engine = (raw["engine"] as? String ?? "claude").lowercased()
-                guard ["claude", "codex", "copilot", "agy", "local", "apple"].contains(engine) else { exit(2) }
-                let supports = ["claude", "codex", "copilot", "agy"].contains(engine)
-                var details = raw["details"] as? [String] ?? []
-                let status = raw["status"] as? String ?? "idle"
-                guard ["working", "waiting", "idle"].contains(status) else { exit(2) }
-                let hasBangPID = raw["bangPid"] as? Bool == true
-                let hasBackgroundPID = raw["backgroundPid"] as? Bool == true
-                let hasBangCommand = (raw["bangRunning"] as? Bool ?? details.contains(where: { $0.hasPrefix("! ") })) || hasBangPID
-                if hasBangCommand && !details.contains(where: { $0.hasPrefix("! ") }) { details.append("! 假指令") }
-                if hasBackgroundPID { details.append("背景指令 PID（隔離假程序）") }
-                let active = ["working", "waiting"].contains(status) || !details.isEmpty || hasBangCommand
-                let hasForegroundRunning = raw["foregroundRunning"] as? Bool ?? (!details.isEmpty && !hasBackgroundPID)
-                let foreground = status != "idle" || hasBangCommand || hasForegroundRunning
-                let work = LidInterruptWork(id: id, title: raw["title"] as? String ?? "假聊天室 \(id.uuidString.prefix(6))",
-                                            engine: engine, supportsTermination: supports, hasBangCommand: hasBangCommand,
-                                            details: details, foreground: foreground)
-                let pendingRows = raw["pending"] as? [[String: Any]] ?? []
-                var messages: [(LidQueuedMessage, String)] = []
-                var deliveryCallbackIDs = Set<String>()
-                for item in pendingRows {
-                    guard let rawUUID = item["uuid"] as? String, let uuid = UUID(uuidString: rawUUID) else { exit(2) }
-                    let normalized = uuid.uuidString.lowercased()
-                    messages.append((LidQueuedMessage(id: normalized, text: item["text"] as? String ?? ""), "pending"))
-                    if item["deliveryCallback"] as? Bool == true { deliveryCallbackIDs.insert(normalized) }
-                }
-                let turnPending = engine == "codex" && (raw["turnPending"] as? Bool ?? false)
-                let starting: LidQueuedMessage?
-                if let rawStarting = raw["starting"] as? [String: Any] {
-                    guard let rawUUID = rawStarting["uuid"] as? String, let uuid = UUID(uuidString: rawUUID) else { exit(2) }
-                    starting = LidQueuedMessage(id: uuid.uuidString.lowercased(), text: rawStarting["text"] as? String ?? "")
-                    messages.append((starting!, "starting"))
-                    if rawStarting["deliveryCallback"] as? Bool == true { deliveryCallbackIDs.insert(uuid.uuidString.lowercased()) }
-                } else if let rawStarting = raw["starting"] as? String, let uuid = UUID(uuidString: rawStarting) {
-                    starting = LidQueuedMessage(id: uuid.uuidString.lowercased(), text: "")
-                    messages.append((starting!, "starting"))
-                } else {
-                    starting = nil
-                }
-                var steering: [LidQueuedMessage] = []
-                for item in raw["steering"] as? [[String: Any]] ?? [] {
-                    guard let rawUUID = item["uuid"] as? String, let uuid = UUID(uuidString: rawUUID) else { exit(2) }
-                    let message = LidQueuedMessage(id: uuid.uuidString.lowercased(), text: item["text"] as? String ?? "")
-                    steering.append(message)
-                    messages.append((message, "steering"))
-                    if item["deliveryCallback"] as? Bool == true { deliveryCallbackIDs.insert(uuid.uuidString.lowercased()) }
-                }
-                let bridgeNext = ["codex", "copilot"].contains(engine)
-                    ? LidInterruptProbeNext(engine: engine, id: id, root: root, turnPending: turnPending,
-                                            starting: starting, queued: messages.filter { $0.1 == "pending" }.map(\.0),
-                                            steering: steering)
-                    : nil
-                if let bridged = bridgeNext?.pendingForLidInterrupt() {
-                    messages += bridged.map { ($0, engine == "codex" ? "CodexBridge" : "CopilotBridge") }
-                }
-                var byID: [String: LidQueuedMessage] = [:]
-                var sourceSets: [String: Set<String>] = [:]
-                for (message, source) in messages {
-                    let key = message.id.lowercased()
-                    guard !key.isEmpty else { continue }
-                    if var existing = byID[key] {
-                        if existing.text.isEmpty { existing.text = message.text; byID[key] = existing }
-                    } else {
-                        byID[key] = LidQueuedMessage(id: key, text: message.text)
-                    }
-                    sourceSets[key, default: []].insert(source)
-                }
-                let sortedIDs = byID.keys.sorted()
-                let pending = sortedIDs.compactMap { byID[$0] }
-                let pendingSources = Dictionary(uniqueKeysWithValues: sortedIDs.map { ($0, (sourceSets[$0] ?? []).sorted()) })
-                let pendingSnapshot: [[String: Any]] = pending.map { message in
-                    ["uuid": message.id, "text": message.text, "sources": pendingSources[message.id] ?? []]
-                }
-                let fakeProcessKind: String?
-                if raw["bangPid"] as? Bool == true { fakeProcessKind = "bangPid" }
-                else if raw["backgroundPid"] as? Bool == true { fakeProcessKind = "backgroundPid" }
-                else { fakeProcessKind = nil }
-                if let rawCommander = raw["commander"] as? String, UUID(uuidString: rawCommander) == nil { exit(2) }
-                let chief = (raw["commander"] as? String).flatMap(UUID.init(uuidString:))
-                state.sessions[id] = LidInterruptProbeSession(work: work, pending: pending, pendingSources: pendingSources,
-                    pendingSnapshot: pendingSnapshot, turnPending: turnPending, codexStarting: starting,
-                    codexSteering: steering, nextProbe: bridgeNext, commander: chief,
-                    archived: raw["archived"] as? Bool ?? false, available: raw["available"] as? Bool ?? true,
-                    killable: raw["killable"] as? Bool ?? true,
-                    ignoreTerm: raw["ignoreTerm"] as? Bool ?? false,
-                    outboxReadFailed: raw["outboxReadFails"] as? Bool ?? false,
-                    drainSeconds: max(0, raw["drainSeconds"] as? Double ?? 0),
-                    isActive: active, deliveryCallbackIDs: deliveryCallbackIDs, fakeProcessGroup: nil,
-                    fakeProcessKind: fakeProcessKind)
-            }
-
-            // 舊題要走正式 sendLidInterruptResume → ChatPane.sendAutomatedText；實際傳輸固定用隔離的假 Codex。
-            // 原始合成 engine 仍留在 LidInterruption，續送文案與題目資料因此不變。
-            var conversationIDByClaudeSession: [UUID: UUID] = [:]
-            if args.contains("--lid-resume-send-fixtures") {
-                let codeLabGroup: ConvGroup
-                var createdCodeLabGroupID: UUID?
-                if let existing = store.groups.first(where: {
-                    $0.name == Store.codeLabGroupName && $0.parentID == nil
-                }) {
-                    codeLabGroup = existing
-                } else {
-                    var created = ConvGroup(name: Store.codeLabGroupName)
-                    created.parentID = nil
-                    store.groups.append(created)
-                    codeLabGroup = created
-                    createdCodeLabGroupID = created.id
-                }
-                var fixtureGroupIDs: Set<UUID> = []
-                if let createdCodeLabGroupID { fixtureGroupIDs.insert(createdCodeLabGroupID) }
-
-                let chiefIDs = Set(state.sessions.values.compactMap(\.commander))
-                var teamGroupByChief: [UUID: UUID] = [:]
-                var fixtureLayoutIDs: Set<UUID> = []
-                for chiefID in chiefIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
-                    let group = ConvGroup(name: "闔蓋續送 fixture team")
-                    store.groups.append(group)
-                    fixtureGroupIDs.insert(group.id)
-                    teamGroupByChief[chiefID] = group.id
-                    var layout = SessionLayout(name: "闔蓋續送 fixture team", windows: [], groups: [group.id], chief: chiefID)
-                    layout.area = nil
-                    store.sessions.append(layout)
-                    fixtureLayoutIDs.insert(layout.id)
-                }
-
-                var project = Project(name: "闔蓋續送 fixture", path: root.path)
-                project.groupID = codeLabGroup.id
-                store.projects.append(project)
-                let projectID = project.id
-                var fixtureConversationIDs: Set<UUID> = []
-                let sortedFixtures = state.sessions.values.sorted { $0.work.id.uuidString < $1.work.id.uuidString }
-                for fixture in sortedFixtures {
-                    var conversation = Conversation(projectID: projectID, title: fixture.work.title)
-                    conversation.id = fixture.work.id
-                    conversation.model = "codex:gpt-6-luna"
-                    let explicitTeamGroup = fixture.commander.flatMap { teamGroupByChief[$0] }
-                    let commanderOwnGroup = teamGroupByChief[fixture.work.id]
-                    conversation.groupID = explicitTeamGroup ?? commanderOwnGroup ?? codeLabGroup.id
-                    if fixture.archived { conversation.manualArchive = true }
-                    store.conversations.append(conversation)
-                    fixtureConversationIDs.insert(conversation.id)
-                    store.status[conversation.id] = fixture.isActive ? .working : .idle
-                    if fixture.available && !fixture.archived {
-                        if let pane = workspace.pane(for: conversation) as? ChatPane {
-                            conversationIDByClaudeSession[pane.session.claudeSession] = conversation.id
-                        }
-                    }
-                }
-                state.cleanupProbeFixtures = { [weak self] in
-                    guard let self else { return }
-                    for id in fixtureConversationIDs { self.workspace.close(id) }
-                    self.store.conversations.removeAll { fixtureConversationIDs.contains($0.id) }
-                    self.store.projects.removeAll { $0.id == projectID }
-                    self.store.sessions.removeAll { fixtureLayoutIDs.contains($0.id) }
-                    self.store.groups.removeAll { fixtureGroupIDs.contains($0.id) }
-                }
-            }
-
-            // 先驗完全部輸入，再啟動暫存假程序；格式錯誤退出時不會留下孤兒 sleep。
-            for session in state.sessions.values {
-                if let kind = session.fakeProcessKind {
-                    session.fakeProcessGroup = launchFakeProcessGroup(kind: kind, ignoreTerm: session.ignoreTerm)
-                }
-            }
-            if config["untargetedBackgroundPid"] as? Bool == true {
-                state.untargetedProcessGroup = launchFakeProcessGroup(kind: "untargeted")
-            }
-
-            let previousNoticeObserver = LidIndicatorNoticeProbe.observe
-            let previousSendObserver = ChatPane.lidInterruptSendObserver
-            if args.contains("--lid-resume-send-fixtures") {
-                // LidWiring.sendLidInterruptResume 在觀察器存在時會短路；續送 fixture 必須暫時關閉觀察器。
-                LidIndicatorNoticeProbe.observe = nil
-            }
-            ChatPane.lidInterruptSendObserver = { id, text, source, now in
-                let sendTime = relativeNow()
-                if source == "闔蓋繼續" {
-                    let rawRecipient = id.uuidString.lowercased()
-                    let mappedRecipientID = conversationIDByClaudeSession[id]
-                    let mappedRecipient = mappedRecipientID?.uuidString.lowercased() ?? rawRecipient
-                    let recipientConversation = mappedRecipientID.flatMap { self.store.conversation($0) }
-                    let recipientTitle: Any = recipientConversation?.title as Any? ?? NSNull()
-                    let recipientAlias: Any = mappedRecipientID.flatMap { sessionAliasByConversationID[$0] } as Any? ?? NSNull()
-                    var resumeSend: [String: Any] = ["time": sendTime, "recipient": mappedRecipient,
-                        "recipientTitle": recipientTitle, "recipientAlias": recipientAlias,
-                        "content": text, "source": source as Any? ?? NSNull(),
-                        "sendAPI": "sendAutomatedText", "deliveryKind": "automated",
-                        "now": now, "succeeded": NSNull()]
-                    if mappedRecipientID == nil { resumeSend["recipientRaw"] = rawRecipient }
-                    state.resumeSends.append(resumeSend)
-                }
-                guard sim.closed else { return }
-                state.closeWindowSends.append(["time": sendTime, "recipient": id.uuidString.lowercased(),
-                    "content": text, "deliveryKind": source == nil ? "user" : "automated",
-                    "source": source as Any? ?? NSNull(), "now": now])
-            }
-            state.restoreProbeObservers = {
-                LidIndicatorNoticeProbe.observe = previousNoticeObserver
-                ChatPane.lidInterruptSendObserver = previousSendObserver
-            }
-            // sendAutomatedText 的 Bool 不會經 observer 傳出；沿用正式續送回呼，並以該次呼叫新增的 fallback 通知推論結果。
-            let originalSendInterruptResume = k.sendInterruptResume
-            k.sendInterruptResume = { records in
-                let resumeStart = state.resumeSends.count
-                let notificationStart = state.notifications.count
-                originalSendInterruptResume(records)
-                let fallbackRecipients: Set<String> = Set(state.notifications.dropFirst(notificationStart).compactMap {
-                    guard $0["source"] as? String == "闔蓋中斷" else { return nil }
-                    return $0["recipient"] as? String
-                })
-                guard resumeStart < state.resumeSends.count else { return }
-                for index in resumeStart..<state.resumeSends.count {
-                    var row = state.resumeSends[index]
-                    let recipient = row["recipient"] as? String ?? ""
-                    let failed = fallbackRecipients.contains(recipient)
-                    row["succeeded"] = !failed
-                    row["succeededInference"] = failed
-                        ? "observer-call-with-fallback-notice-for-recipient"
-                        : "observer-call-without-fallback-notice"
-                    state.resumeSends[index] = row
-                }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-                state.cleanupProcesses()
-            }
-
-            let activeIDs = Set(state.sessions.values.filter(\.isActive).map { $0.work.id })
-            k.interruptWork = {
-                state.sessions.values.filter { $0.isActive && !$0.terminated }
-                    .sorted { $0.work.id.uuidString < $1.work.id.uuidString }.map(\.work)
-            }
-            k.workingIDs = { Array(activeIDs) }
-            k.workingCount = { activeIDs.count }
-            k.workDescriptions = {
-                state.sessions.values.filter { $0.isActive && !$0.terminated }
-                    .sorted { $0.work.id.uuidString < $1.work.id.uuidString }
-                    .flatMap { ["\($0.work.title)（\($0.work.engine)）工作中"] + $0.work.details }
-            }
-            k.pendingMessagesForInterrupt = { id in
-                guard let session = state.sessions[id] else { return LidInterruptPendingMessages() }
-                if session.outboxReadFailed {
-                    EventLog.log("闔蓋中斷", "讀取寄件匣失敗；通知將標示可能有未列出的未送訊息。")
-                }
-                return LidInterruptPendingMessages(messages: session.pending,
-                                                   outboxReadFailed: session.outboxReadFailed)
-            }
-            k.terminateForInterrupt = { [weak k] id, ids in
-                guard let k, let session = state.sessions[id], session.available else { return false }
-                session.terminated = true
-                session.terminationTime = relativeNow()
-                session.drainUntil = k.now().addingTimeInterval(session.drainSeconds)
-                session.queuesCleared = session.work.supportsTermination
-                if args.contains("--lid-resume-send-fixtures") { self.store.status[id] = .idle }
-                state.terminations.append(["id": id.uuidString.lowercased(), "engine": session.work.engine,
-                                           "time": relativeNow(), "pendingIDs": ids.sorted()])
-                session.nextProbe?.clearAndDeliverInterruptedCompletion()
-                if session.killable, let group = session.fakeProcessGroup {
-                    group.terminationRequestedAt = relativeNow()
-                    group.drain.sendTerm()
-                }
-                for pendingID in ids.sorted() where session.deliveryCallbackIDs.contains(pendingID) {
-                    let failedAt = relativeNow()
-                    state.deliveryCallbacks.append(["uuid": pendingID, "delivered": false, "failedAt": failedAt,
-                        "elapsed": max(0, failedAt - (state.closeAt ?? failedAt))])
-                }
-                return true
-            }
-            k.isDraining = { [weak k] id in
-                guard let k, let session = state.sessions[id], session.terminated else { return false }
-                if session.forced { return session.fakeProcessGroup?.isAlive ?? false }
-                return !session.killable || k.now() < session.drainUntil || (session.fakeProcessGroup?.isAlive ?? false)
-            }
-            k.forceKillDraining = { [weak k] id in
-                guard let k, let session = state.sessions[id], session.terminated else { return false }
-                let sent = session.killable
-                if sent, let group = session.fakeProcessGroup, group.isAlive {
-                    group.forceKillAt = relativeNow()
-                    group.drain.sendKill()
-                }
-                state.forceKills.append(["id": id.uuidString.lowercased(), "time": relativeNow(), "sent": sent])
-                if sent { session.forced = true }
-                return sent
-            }
-            k.didForceKillForInterrupt = { state.sessions[$0]?.forced ?? false }
-            k.sendInterruptNotices = { records, late in
-                let liveRecords = records.filter { state.sessions[$0.id].map { !$0.archived } ?? false }
-                let routes = LidInterruptionNoticeRouter.routes(liveRecords,
-                    commanderFor: { state.sessions[$0]?.commander },
-                    recipientAvailable: { state.sessions[$0].map { $0.available && !$0.archived } ?? false })
-                state.notifications += routes.map { route in
-                    ["source": "闔蓋中斷", "recipient": route.recipient.uuidString.lowercased(), "summary": route.isSummary,
-                     "content": LidInterruption.noticeText(route.rows, late: late), "deliveryKind": "automated",
-                     "sendAPI": "sendAutomatedText", "uiType": "automatic-notice-row", "late": late]
-                }
-            }
-            k.sendStop = { id in
-                guard let session = state.sessions[id], session.available, !session.archived else { return false }
-                state.legacyStops.append(id.uuidString.lowercased())
-                return true
-            }
-            k.sendResume = { id in state.legacyResumes.append(id.uuidString.lowercased()) }
-            k.sessionIsAvailable = { state.sessions[$0]?.available ?? false }
-            k.sessionIsArchived = { state.sessions[$0]?.archived ?? true }
-        }
-        // --lid-interrupt-output "秒:state-dir內JSON"：輸出各聊天室終止、SIGKILL、helper、sleep、通知、送達回呼與舊模式結果。
-        for (i, arg) in args.enumerated() where arg == "--lid-interrupt-output" && i + 1 < args.count {
-            let parts = args[i + 1].split(separator: ":", maxSplits: 1).map(String.init)
-            guard parts.count == 2, let seconds = Double(parts[0]), seconds.isFinite, seconds >= 0,
-                  let stateIndex = args.firstIndex(of: "--state-dir"), stateIndex + 1 < args.count else { continue }
-            let root = URL(fileURLWithPath: args[stateIndex + 1], isDirectory: true)
-            let output = URL(fileURLWithPath: parts[1])
-            guard isTestProbeOutput(output, inside: root) else { continue }
-            let elapsedSinceLaunch = ProcessInfo.processInfo.systemUptime - appLaunchUptime
-            let delay = max(0, seconds - elapsedSinceLaunch)
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                let state = lidInterruptProbeState
-                guard let self, let keeper = self.main.lidKeeper, let sim = keeper.env as? SimLidEnv else { return }
-                // 編譯修正：relativeNow 原本只在載入輸入的區塊內定義，輸出區塊另做同一基準（App 啟動後相對秒數）的本地版本
-                let launchDate = self.appLaunchDate
-                let relativeNow: () -> TimeInterval = { [weak keeper] in max(0, (keeper?.now() ?? launchDate).timeIntervalSince(launchDate)) }
-                guard let actualPaths = self.actualLidProbePaths(args) else { return }
-                let probeSessions = Array(state.sessions.values)
-                let sessions: [[String: Any]] = probeSessions.map { item in
-                    var row: [String: Any] = ["id": item.work.id.uuidString.lowercased(), "title": item.work.title, "engine": item.work.engine,
-                        "modelTerminationSupported": item.work.supportsTermination,
-                        "bangCommandRunning": item.work.hasBangCommand,
-                        "terminateCalled": item.terminated, "forceKilled": item.forced,
-                        "draining": keeper.isDraining(item.work.id), "stillRunning": keeper.isDraining(item.work.id),
-                        "outboxReadFailed": item.outboxReadFailed, "queuesCleared": item.queuesCleared,
-                        "pendingSnapshot": item.pendingSnapshot, "pendingUUIDs": item.pending.map(\.id),
-                        "turnPending": item.turnPending, "starting": item.codexStarting.map { ["uuid": $0.id, "text": $0.text] as [String: String] } as Any? ?? NSNull(),
-                        "steering": item.codexSteering.map { ["uuid": $0.id, "text": $0.text] },
-                        "nextMessageStarted": item.nextProbe?.nextMessageStarted ?? false,
-                        "nextMessageProbeApplicable": item.nextProbe != nil]
-                    if let group = item.fakeProcessGroup {
-                        group.observeEnd(at: relativeNow())
-                        let alive = group.isAlive
-                        let endedAt = group.endedAt
-                        row["fakeProcessGroup"] = ["kind": group.kind, "pid": Int(group.process.processIdentifier),
-                            "pgid": Int(group.group), "groupIsolated": group.process.processIdentifier == group.group && group.group != getpgrp(),
-                            "terminationRequestedAt": group.terminationRequestedAt as Any? ?? NSNull(),
-                            "forceKillAt": group.forceKillAt as Any? ?? NSNull(), "aliveAtOutput": alive,
-                            "endedAt": endedAt as Any? ?? NSNull(),
-                            "endedWithin10Seconds": group.terminationRequestedAt.flatMap { start in endedAt.map { $0 - start <= 10 } } ?? false] as [String: Any]
-                    } else {
-                        row["fakeProcessGroup"] = NSNull()
-                    }
-                    return row
-                }
-                let trace = sim.trace
-                let setNoSleepTrue = trace.filter { $0["event"] as? String == "setNoSleep" && $0["enabled"] as? Bool == true }
-                let settingsFinal = state.settingsOperations.last.map {
-                    ["lidInterruptOnClose": $0["lidInterruptOnClose"] as? Bool ?? false,
-                     "lidKeepWorking": $0["lidKeepWorking"] as? Bool ?? false]
-                } ?? state.freshDefaults
-                let untargeted: [String: Any]
-                if let group = state.untargetedProcessGroup {
-                    group.observeEnd(at: relativeNow())
-                    untargeted = ["kind": group.kind, "pid": Int(group.process.processIdentifier), "pgid": Int(group.group),
-                        "groupIsolated": group.process.processIdentifier == group.group && group.group != getpgrp(),
-                        "aliveAtOutput": group.isAlive, "terminationRequested": group.terminationRequestedAt != nil,
-                        "notKilledByOtherGroup": group.isAlive && group.terminationRequestedAt == nil]
-                } else {
-                    untargeted = ["requested": false]
-                }
-                var result: [String: Any] = [
-                    "mode": keeper.interruptOnCloseEnabled() ? "interrupt" : (keeper.enabled() ? "legacy" : "disabled"),
-                    "clockBasis": "app-launch-relative-seconds",
-                    "actualStateDir": actualPaths.state, "actualCompactDir": actualPaths.compact,
-                    "closeAt": state.closeAt as Any? ?? NSNull(), "openAt": state.openAt as Any? ?? NSNull(),
-                    "simState": ["closed": sim.closed, "screenOff": sim.screenOff, "external": sim.external],
-                    "lidSimEvents": state.lidSimEvents, "nonLidSleepEvents": state.nonLidSleepEvents,
-                    "resumeSends": state.resumeSends,
-                    "closeWindowSends": state.closeWindowSends,
-                    "preholdSucceeded": setNoSleepTrue.contains { $0["result"] as? String == "ok" },
-                    "setNoSleepTrue": setNoSleepTrue,
-                    "setNoSleepFalse": trace.filter { $0["event"] as? String == "setNoSleep" && $0["enabled"] as? Bool == false },
-                    "sleepNow": trace.filter { $0["event"] as? String == "sleepNow" },
-                    "terminations": state.terminations, "forceKills": state.forceKills,
-                    "sessions": sessions, "notifications": state.notifications,
-                    "untargetedProcessGroup": untargeted,
-                    "queueRestoredToInput": state.restoredToInput,
-                    "deliveryCallbacks": state.deliveryCallbacks,
-                    "legacyStops": state.legacyStops, "legacyResumes": state.legacyResumes,
-                    "freshDefaults": state.freshDefaults, "settingsOperations": state.settingsOperations,
-                    "settingsFinal": settingsFinal,
-                    "log": (try? String(contentsOf: MainWindowController.lidPaths().log, encoding: .utf8)) ?? ""
-                ]
-                if let migration = state.migration { result["migration"] = migration }
-                result["settingsOptions"] = state.settingsOptions
-                if let data = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .prettyPrinted]) {
-                    try? data.write(to: output, options: .atomic)
-                }
-                state.cleanupProcesses()
-            }
-        }
-        // --lid-sim "秒:動作"（要同時有 --lid-sim 旗標本身當開關，不碰真的闔蓋與 pmset）：
-        //   動作 close／close-unobserved／open／screenoff／idlesleep／display=0|1／idle=秒／temp=N／batt=N／ac=0|1／remote=0|1／helper=ok|unsupported|fail／prehold／work=N／work=again（重啟合成工作狀態）／work=claude+codex|codex|background|0／work=auto／jump=秒／jumpnosleep=秒／clockback=秒／clockfwd=秒。
-        // --lid-limits "撐多久秒,幾度,連續幾秒,幾秒記一行"：縮短時限方便測。
-        for (i, a) in args.enumerated() where a == "--lid-limits" && i + 1 < args.count {
-            let v = args[i + 1].split(separator: ",").compactMap { Double($0) }
-            DispatchQueue.main.async { [weak self] in
-                guard let k = self?.main.lidKeeper, v.count >= 4 else { return }
-                k.limits.maxHold = v[0]; k.limits.hotCelsius = v[1]; k.limits.hotSeconds = v[2]; k.limits.logEvery = v[3]
-                if v.count > 4 { k.limits.preholdOffDelay = v[4] }
-                if v.count > 5 { k.limits.statusEvery = v[5] }
-                if v.count > 6 { k.limits.preholdRetry = v[6] }
-                if v.count > 7 { k.limits.externalIdleSleepSeconds = v[7] }
-            }
-        }
-        var scheduledLidEvents: [(order: Int, seconds: Double, command: String)] = []
-        for (i, argument) in args.enumerated() where argument == "--lid-sim" && i + 1 < args.count {
-            let parts = args[i + 1].split(separator: ":", maxSplits: 1).map(String.init)
-            guard parts.count == 2, let seconds = Double(parts[0]), seconds.isFinite else { continue }
-            scheduledLidEvents.append((order: i, seconds: seconds, command: parts[1]))
-        }
-        // 同一時間戳只排一個 main-queue closure，再依命令列順序逐項套用，避免 asyncAfter 同 deadline 亂序。
-        let eventsByTime = Dictionary(grouping: scheduledLidEvents, by: { $0.seconds })
-        for seconds in eventsByTime.keys.sorted() {
-            guard let events = eventsByTime[seconds]?.sorted(by: { $0.order < $1.order }) else { continue }
-            let elapsedSinceLaunch = ProcessInfo.processInfo.systemUptime - appLaunchUptime
-            let delay = max(0, seconds - elapsedSinceLaunch)
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let k = self?.main.lidKeeper, let sim = k.env as? SimLidEnv else { return }
-                for (eventIndex, scheduled) in events.enumerated() {
-                    let cmd = scheduled.command
-                    let kv = cmd.split(separator: "=", maxSplits: 1).map(String.init)
-                    let eventTime = sim.traceNow().timeIntervalSince1970
-                    lidInterruptProbeState.lidSimEvents.append(["event": cmd, "time": eventTime, "scheduledAt": seconds])
-                    var skipExplicitTick = false
-                    switch kv[0] {
-                    case "close":
-                        sim.suppressLidObservation = false
-                        sim.closed = true
-                        if lidInterruptProbeState.closeAt == nil { lidInterruptProbeState.closeAt = eventTime }
-                    case "close-unobserved":
-                        sim.closed = true
-                        sim.suppressLidObservation = true
-                        skipExplicitTick = true
-                        if lidInterruptProbeState.closeAt == nil { lidInterruptProbeState.closeAt = eventTime }
-                    case "open":
-                        let completesUnobservedClose = sim.suppressLidObservation
-                        sim.closed = false; sim.screenOff = false
-                        sim.suppressLidObservation = false
-                        skipExplicitTick = completesUnobservedClose
-                        lidInterruptProbeState.openAt = eventTime
-                    case "display": sim.external = kv.last == "1"
-                    case "screenoff":
-                        sim.closed = false; sim.screenOff = true; sim.suppressLidObservation = false
-                        lidInterruptProbeState.nonLidSleepEvents.append(["event": "screenoff", "time": eventTime])
-                    case "idlesleep":
-                        sim.closed = false; sim.screenOff = false; sim.suppressLidObservation = false
-                        lidInterruptProbeState.nonLidSleepEvents.append(["event": "idlesleep", "time": eventTime])
-                    case "idle": sim.idleSeconds = Double(kv.last ?? "") ?? sim.idleSeconds
-                    case "temp": sim.temp = Double(kv.last ?? "") ?? sim.temp
-                    case "batt": sim.percent = Int(kv.last ?? "") ?? sim.percent
-                    case "ac": sim.onAC = kv.last == "1"
-                    case "remote": sim.remote = kv.last == "1"
-                    case "helper": sim.helper = kv.last ?? "ok"
-                    case "prehold": k.acquireSimulatedPreholdForProbe()
-                    case "work":
-                        switch kv.last ?? "" {
-                        case "claude+codex":
-                            k.workingCount = { 2 }
-                            k.workDescriptions = { ["施工-Claude（Claude）工作中", "施工-codex（Codex）工作中"] }
-                        case "codex":
-                            k.workingCount = { 1 }
-                            k.workDescriptions = { ["施工-codex（Codex）工作中"] }
-                        case "background":
-                            k.workingCount = { 1 }
-                            k.workDescriptions = { ["codenv 等背景任務 1"] }
-                        case "0":
-                            k.workingCount = { 0 }
-                            k.workDescriptions = { [] }
-                        case "auto":
-                            k.workingCount = { [weak k] in k?.workingIDs().count ?? 0 }
-                            k.workDescriptions = { [] }
-                        case "again":
-                            for session in lidInterruptProbeState.sessions.values where session.isActive {
-                                session.terminated = false
-                                session.forced = false
-                                session.drainUntil = k.now()
-                            }
-                        default:
-                            if let n = Int(kv.last ?? "") {
-                                k.workingCount = { n }
-                                k.workDescriptions = { [] }
-                            }
-                        }
-                    case "jump":   // jump=秒：把牆鐘與含睡眠單調時鐘往前撥，同時推進假睡眠證據，不含睡眠單調時鐘不動（模擬 Mac 睡過一覺，醒來兩次檢查間隔很長）
-                        let add = Double(kv.last ?? "") ?? 0
-                        let prev = k.now
-                        k.now = { prev().addingTimeInterval(add) }
-                        sim.continuousOffset += add
-                        if var evidence = sim.sleepEvidenceValue {
-                            evidence.sleepTime += 1
-                            evidence.wakeTime += max(1, add)
-                            sim.sleepEvidenceValue = evidence
-                        } else {
-                            sim.sleepEvidenceValue = LidSleepEvidence(wakeTime: max(1, add), sleepTime: 1)
-                        }
-                    case "jumpnosleep":   // jumpnosleep=秒：把牆鐘與兩個單調時鐘同步往前撥，睡眠證據不變（模擬主執行緒卡頓但 Mac 沒睡）
-                        let add = Double(kv.last ?? "") ?? 0
-                        let prev = k.now
-                        k.now = { prev().addingTimeInterval(add) }
-                        sim.continuousOffset += add
-                        sim.uptimeOffset += add
-                    case "clockback":   // clockback=秒：只把牆鐘 k.now 往回撥，兩個單調時鐘與睡眠證據不動（模擬 NTP／使用者校時往回調）
-                        let back = Double(kv.last ?? "") ?? 0
-                        let prev = k.now
-                        k.now = { prev().addingTimeInterval(-back) }
-                    case "clockfwd":   // clockfwd=秒：只把牆鐘 k.now 往前撥，兩個單調時鐘與睡眠證據不動（模擬 NTP／使用者校時往前跳）
-                        let fwd = Double(kv.last ?? "") ?? 0
-                        let prev = k.now
-                        k.now = { prev().addingTimeInterval(fwd) }
-                    case "recover": k.recoverIfNeeded()
-                    case "extdead": sim.connDead = true; sim.actualOn = false
-                    case "extoff": sim.actualOn = false
-                    default: break
-                    }
-                    k.log("（測試）\(cmd)")
-                    // close-unobserved 與配對的 open 都不取樣；同一時間戳若後面還有時鐘調整或 open，留給最後一個動作再取樣。
-                    let clockCommands: Set<String> = ["jump", "jumpnosleep", "clockback", "clockfwd"]
-                    let deferredToLaterInBatch = clockCommands.contains(kv[0])
-                        && events[(eventIndex + 1)...].contains { later in
-                            let cmdName = later.command.split(separator: "=", maxSplits: 1).first.map(String.init) ?? ""
-                            return cmdName == "open" || clockCommands.contains(cmdName)
-                        }
-                    if args.contains("--lid-interrupt-sessions"), !skipExplicitTick,
-                       !deferredToLaterInBatch { k.tick() }
-                }
-            }
-        }
         // --pet-key "秒:鍵碼[,shift]"／--pet-say "秒:倒數秒數:文字"／--pet-dump "秒:檔案"：嵌入桌寵的測試（模擬按鍵、泡泡、輸出狀態）
         for (i, a) in args.enumerated() where ["--pet-key", "--pet-say", "--pet-dump", "--pet-trace", "--pet-drag"].contains(a) && i + 1 < args.count {
             let parts = args[i + 1].split(separator: ":", maxSplits: 2).map(String.init)
@@ -7515,6 +5603,57 @@ extension AppDelegate {
             guard let sec = Double(args[i + 1]) else { continue }
             DispatchQueue.main.asyncAfter(deadline: .now() + sec) { [weak self] in self?.main.newCodeLabConversation() }
         }
+        // --graph-new-chat "秒:名字|引擎|區名或root|說明"（僅 --state-dir 實例）：直接走關聯圖共用建立函式（略過對話框），結果寫到 state-dir/graph-new-chat-result.json
+        for (i, a) in args.enumerated() where a == "--graph-new-chat" && i + 1 < args.count {
+            guard let stateIdx = args.firstIndex(of: "--state-dir"), stateIdx + 1 < args.count else { continue }
+            let parts = args[i + 1].split(separator: ":", maxSplits: 1).map(String.init)
+            guard parts.count == 2, let sec = Double(parts[0]), sec.isFinite, sec >= 0 else { continue }
+            let fields = parts[1].split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+            let name = fields.count > 0 ? fields[0] : ""
+            let engine = (fields.count > 1 && !fields[1].isEmpty) ? fields[1] : "claude"
+            let area = fields.count > 2 ? fields[2] : "root"
+            let topic = fields.count > 3 ? fields[3] : ""
+            let stateDir = URL(fileURLWithPath: args[stateIdx + 1], isDirectory: true).standardizedFileURL
+            let outputURL = stateDir.appendingPathComponent("graph-new-chat-result.json")
+            guard isTestProbeOutput(outputURL, inside: stateDir) else { continue }
+            DispatchQueue.main.asyncAfter(deadline: .now() + sec) { [weak self] in
+                guard let self else { return }
+                let result = GraphNewChat.create(
+                    in: self.store,
+                    name: name,
+                    engine: engine,
+                    areaGroupID: nil,
+                    areaName: area,
+                    topic: topic
+                )
+                let c = result.conversation
+                let commander = c.flatMap { self.store.commander(of: $0.id) }
+                let areaLabel: String
+                if let c, let commander {
+                    let allAreas = self.store.allAreaNodes(commander)
+                    areaLabel = self.store.areaID(of: c, in: allAreas).map { self.store.areaPath($0, in: commander) } ?? "root"
+                } else {
+                    areaLabel = ""
+                }
+                let payload: [String: Any] = [
+                    "ok": result.ok,
+                    "error": result.error as Any? ?? NSNull(),
+                    "title": c?.title ?? "",
+                    "id": c?.id.uuidString.lowercased() ?? "",
+                    "engine": c?.modelCategory ?? engine.lowercased(),
+                    "model": c?.model as Any? ?? NSNull(),
+                    "topic": c?.topic ?? "",
+                    "commanderSession": commander?.name ?? "",
+                    "commanderSessionID": commander?.id.uuidString.lowercased() ?? "",
+                    "area": areaLabel,
+                    "selectedChat": RightPanelModel.shared.selectedChat?.uuidString.lowercased() ?? ""
+                ]
+                guard isTestProbeOutput(outputURL, inside: stateDir),
+                      let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else { return }
+                try? FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: outputURL, options: .atomic)
+            }
+        }
         // --tab-rects "秒數:檔案"：每個分頁在螢幕上的位置（x y w h，螢幕座標、左下原點）
         for (i, a) in args.enumerated() where a == "--tab-rects" && i + 1 < args.count {
             let parts = args[i + 1].split(separator: ":", maxSplits: 1)
@@ -7533,7 +5672,7 @@ extension AppDelegate {
                 guard let self else { return }
                 let key = NSApp.keyWindow.map { $0 === self.main.window ? "主視窗" : $0 === self.settings?.window ? "設定" : $0.title } ?? "（無）"
                 let fr = self.main.window?.firstResponder.map { String(describing: type(of: $0)) } ?? "nil"
-                let s = "settings=\(self.settings?.window?.isVisible == true) key=\(key) active=\(NSApp.isActive) mainKey=\(self.main.window?.isKeyWindow == true) focus=\(fr) pane=\(self.store.currentWindow?.focused.map { String($0.uuidString.suffix(4)) } ?? "nil") windows=\(self.store.sessions.map { $0.windows.map(\.name) })\n"
+                let s = "session=\(self.store.currentSessionLayout?.name ?? "nil") settings=\(self.settings?.window?.isVisible == true) key=\(key) active=\(NSApp.isActive) mainKey=\(self.main.window?.isKeyWindow == true) focus=\(fr) pane=\(self.store.currentWindow?.focused.map { String($0.uuidString.suffix(4)) } ?? "nil") windows=\(self.store.sessions.map { $0.windows.map(\.name) })\n"
                 try? s.write(toFile: String(parts[1]), atomically: true, encoding: .utf8)
             }
         }
@@ -9643,6 +7782,11 @@ extension AppDelegate {
                 }
             }
         }
+        // --qwenlocal-bin <路徑>（僅 --state-dir）：外部伺服器自動啟動改執行這個假腳本（參數固定 up），測試實例沒給就絕不執行真的 qwenlocal
+        if args.contains("--state-dir"), let i = args.firstIndex(of: "--qwenlocal-bin"), i + 1 < args.count,
+           FileManager.default.isExecutableFile(atPath: args[i + 1]) {
+            ExternalServerLauncher.testExecutableOverride = args[i + 1]
+        }
         // --pulse-animate-test（僅 --state-dir）：背景測試時略過 NSApp.isActive 檢查，讓 PulseHalo／PulseDot 時鐘照常推進
         if args.contains("--state-dir"), args.contains("--pulse-animate-test") {
             PulseClock.forceAnimateForTest = true
@@ -11319,20 +9463,6 @@ extension AppDelegate {
                 try? "differ=\(a != b)\nmarker=\(a)\nlegacy=\(ScheduleStore.legacyMarker(a))\n".write(toFile: out, atomically: true, encoding: .utf8)
             }
         }
-        // --lid-display-filter-probe 輸出檔：哪些螢幕算「實體外接」（內建、虛擬／未知廠商、睡眠中的都不算）
-        if let i = args.firstIndex(of: "--lid-display-filter-probe"), i + 1 < args.count, args.contains("--state-dir") {
-            let out = args[i + 1]
-            guard let actualPaths = actualLidProbePaths(args) else { exit(2) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                let ok = CGSize(width: 600, height: 340)
-                func f(_ b: Bool, _ v: UInt32, _ m: UInt32, _ a: Bool, _ sz: CGSize = ok) -> Bool { RealLidEnv.isRealExternal(builtin: b, vendor: v, model: m, asleep: a, size: sz) }
-                let lines = ["real_external=\(f(false, 0x0610, 1, false))", "builtin=\(f(true, 0x0610, 1, false))",
-                             "virtual_unknown_vendor=\(f(false, 0xFFFF_FFFF, 1, false))", "virtual_zero_vendor=\(f(false, 0, 0, false))", "asleep=\(f(false, 0x0610, 1, true))",
-                             "virtual_no_size=\(f(false, 505, 1, false, .zero))",
-                             "actualStateDir=\(actualPaths.state)", "actualCompactDir=\(actualPaths.compact)"]
-                try? lines.joined(separator: "\n").write(toFile: out, atomically: true, encoding: .utf8)
-            }
-        }
         // --drop-clean-probe 輸出檔：用暫存資料夾測拖放暫存清理（不碰真的共用資料夾）：舊的沒人引用→刪、舊的被草稿引用→留、新的→留
         if let i = args.firstIndex(of: "--drop-clean-probe"), i + 1 < args.count, args.contains("--state-dir") {
             let out = args[i + 1]
@@ -12164,7 +10294,7 @@ extension AppDelegate {
                     b4.outgoing(["type": "user", "uuid": "q-preserve-1", "message": ["role": "user", "content": "queued msg"]])
                     let queueOnlyNotIncomplete = !b4.hasIncompleteTurn && b4.processExitFailure(code: 1, stderr: "err") == nil
                     let stopRet4 = b4.interrupt()
-                    let queuePreservedAfterStop = !stopRet4 && b4.pendingForLidInterrupt().map(\.id) == ["q-preserve-1"]
+                    let queuePreservedAfterStop = !stopRet4 && b4.queuedMessageIDsForTest == ["q-preserve-1"]
 
                     // R2：撞額度後 next() 仍送出排隊中的下一則，且同輪遲到 turn/completed 不重複呼叫 next() 或重複發 result
                     let b5 = CodexBridge(session: UUID(), directory: projectPath.path, model: "gpt-6-luna",
@@ -13539,6 +11669,11 @@ extension AppDelegate {
             var flags: NSEvent.ModifierFlags = code >= 123 && code <= 126 ? [.function, .numericPad] : (code == 96 || code == 97 ? [.function] : [])
             if arrowMod { flags.insert(token.hasPrefix("C-") ? .control : .command) }
             let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)
+            if let e { NSApp.postEvent(e, atStart: false) }
+            return
+        }
+        if token == "C-Tab" || token == "C-S-Tab" {   // ⌃ Tab（上一個總指揮）／⌃ ⇧ Tab（下一個總指揮）
+            let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: token == "C-Tab" ? .control : [.control, .shift], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)
             if let e { NSApp.postEvent(e, atStart: false) }
             return
         }

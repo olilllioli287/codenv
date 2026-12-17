@@ -49,7 +49,7 @@ struct PetProgressModel {
     init(historyURL: URL? = nil) {
         if let historyURL { self.historyURL = historyURL }
         else {
-            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            let support = ClaudeTestRoots.unitRoot ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             self.historyURL = support.appendingPathComponent("com.local.desktoppet", isDirectory: true).appendingPathComponent("progress-history.json")
         }
         if let data = try? Data(contentsOf: self.historyURL), let rows = try? JSONDecoder.progressHistory.decode([String: ProgressHistoryEntry].self, from: data) { history = rows }

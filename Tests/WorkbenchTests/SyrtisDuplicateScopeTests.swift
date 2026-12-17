@@ -89,13 +89,17 @@ final class SyrtisDuplicateScopeTests: XCTestCase {
 
     /// 組出歷史檔 JSON。每個 scope 的兩個週視窗各放一筆 50% 的錨點（時間早於所有成對樣本），
     /// 讓 resetAt 指紋一定存在；各 scope 錨點互差 60 秒，不會彼此成對。
-    private func historyData(_ fixtures: [Fixture]) throws -> Data {
+    private func historyData(_ fixtures: [Fixture], includeAnchors: Bool = true) throws -> Data {
         var series: [[String: Any]] = []
+        let earliestRowAt = fixtures.flatMap(\.rows).map(\.at).min() ?? now
+        let anchorBase = min(now.addingTimeInterval(-3600), earliestRowAt)
         for (index, fx) in fixtures.enumerated() {
-            let anchorAt = now.addingTimeInterval(-3600 - 7200 - Double(index) * 60)
             var rows = fx.rows
-            rows.append((key: cGW, used: 50, at: anchorAt))
-            rows.append((key: c3p, used: 50, at: anchorAt))
+            if includeAnchors {
+                let anchorAt = anchorBase.addingTimeInterval(-7200 - Double(index) * 60)
+                rows.append((key: cGW, used: 50, at: anchorAt))
+                rows.append((key: c3p, used: 50, at: anchorAt))
+            }
             for key in [c5h, cGW, c3p] {
                 let matching = rows.filter { $0.key == key }
                 guard !matching.isEmpty else { continue }
@@ -219,6 +223,118 @@ final class SyrtisDuplicateScopeTests: XCTestCase {
         assertMerged(res, into: "scope-c")
     }
 
+    /// 停更超過 8 小時：其中一個 scope 在 9 小時前停止更新，另一邊持續更新到現在（> 30 分鐘、> 12 筆）。
+    /// 放寬成 7 天 / 2100 筆後，停更前的 ≥3 對吻合樣本仍保留 → 合併成功且帳號配上；
+    /// 若停更前其中一對差 > 1.0 → 仍拒絕合併並維持衝突。
+    func testDuplicateScopeStoppedOverEightHoursMergesWhenConsistentAndRejectsMismatch() throws {
+        let stoppedAt = now.addingTimeInterval(-9 * 3600)
+        let stoppedRows: [(key: String, used: Double, at: Date)] = [
+            (key: c3p, used: 12.0, at: stoppedAt),
+            (key: c3p, used: 14.5, at: stoppedAt.addingTimeInterval(60)),
+            (key: c3p, used: 16.0, at: stoppedAt.addingTimeInterval(120)),
+            (key: c3p, used: 18.2, at: stoppedAt.addingTimeInterval(180)),
+        ]
+        let stopped = fixture("scope-stopped", stoppedRows)
+
+        let activeTailRows: [(key: String, used: Double, at: Date)] = (0...32).map { step in
+            let at = now.addingTimeInterval(-8 * 3600 + Double(step) * 900)
+            return (key: c3p, used: 20.0 + Double(step) * 0.5, at: at)
+        }
+
+        let activeMatchingRows: [(key: String, used: Double, at: Date)] = [
+            (key: c3p, used: 12.3, at: stoppedAt.addingTimeInterval(2)),
+            (key: c3p, used: 14.5, at: stoppedAt.addingTimeInterval(62)),
+            (key: c3p, used: 16.8, at: stoppedAt.addingTimeInterval(122)),
+            (key: c3p, used: 18.0, at: stoppedAt.addingTimeInterval(182)),
+        ] + activeTailRows
+        let activeMatching = fixture("scope-active", activeMatchingRows)
+        let resMerge = try runMatch([stopped, activeMatching])
+        assertMerged(resMerge, into: "scope-active")
+
+        let activeMismatchRows: [(key: String, used: Double, at: Date)] = [
+            (key: c3p, used: 12.3, at: stoppedAt.addingTimeInterval(2)),
+            (key: c3p, used: 14.5, at: stoppedAt.addingTimeInterval(62)),
+            (key: c3p, used: 16.8, at: stoppedAt.addingTimeInterval(122)),
+            (key: c3p, used: 19.8, at: stoppedAt.addingTimeInterval(182)),
+        ] + activeTailRows
+        let activeMismatch = fixture("scope-active", activeMismatchRows)
+        let resReject = try runMatch([stopped, activeMismatch])
+        assertStillConflict(resReject, scopes: ["scope-stopped", "scope-active"])
+    }
+
+    /// 滑動視窗 pairedSamples 與原本 O(n×m) 參考實作在亂序、同時間戳、同差 tie-break 與邊界上完全等價。
+    func testPairedSamplesMatchesReferenceOrderAndTieBreaking() {
+        func referencePairedSamples(
+            _ lhs: [SyrtisWindowSample],
+            _ rhs: [SyrtisWindowSample],
+            maxGap: TimeInterval
+        ) -> [(lhs: SyrtisWindowSample, rhs: SyrtisWindowSample)] {
+            var candidates: [(gap: TimeInterval, i: Int, j: Int)] = []
+            for i in lhs.indices {
+                for j in rhs.indices {
+                    let gap = abs(lhs[i].sampledAt.timeIntervalSince(rhs[j].sampledAt))
+                    if gap <= maxGap {
+                        candidates.append((gap: gap, i: i, j: j))
+                    }
+                }
+            }
+            candidates.sort { a, b in
+                if a.gap != b.gap { return a.gap < b.gap }
+                if a.i != b.i { return a.i < b.i }
+                return a.j < b.j
+            }
+            var usedLeft: Set<Int> = []
+            var usedRight: Set<Int> = []
+            var pairs: [(lhs: SyrtisWindowSample, rhs: SyrtisWindowSample)] = []
+            for candidate in candidates where !usedLeft.contains(candidate.i) && !usedRight.contains(candidate.j) {
+                usedLeft.insert(candidate.i)
+                usedRight.insert(candidate.j)
+                pairs.append((lhs: lhs[candidate.i], rhs: rhs[candidate.j]))
+            }
+            return pairs
+        }
+
+        func makeSampleItem(_ used: Double, offset: TimeInterval) -> SyrtisWindowSample {
+            SyrtisWindowSample(
+                windowKey: c3p,
+                usedPercent: used,
+                resetAt: resetClaude,
+                sampledAt: now.addingTimeInterval(offset)
+            )
+        }
+
+        // 故意亂序、包含同時間戳重複、同差 tie-break、搶配最小時間差、精確 10.0 秒與 10.01 秒邊界
+        let lhs: [SyrtisWindowSample] = [
+            makeSampleItem(10, offset: 50.0),
+            makeSampleItem(20, offset: 10.0),
+            makeSampleItem(30, offset: 10.0),
+            makeSampleItem(40, offset: 12.0),
+            makeSampleItem(50, offset: 30.0),
+            makeSampleItem(60, offset: 100.0),
+            makeSampleItem(70, offset: 200.0),
+        ]
+        let rhs: [SyrtisWindowSample] = [
+            makeSampleItem(11, offset: 110.01), // 與 100.0 差 10.01 > 10.0，不得配
+            makeSampleItem(21, offset: 13.0),   // 與 12.0 差 1.0，與 10.0 差 3.0
+            makeSampleItem(31, offset: 10.0),   // 與兩個 10.0 同為 gap=0，應配 i=1（原索引較小）
+            makeSampleItem(41, offset: 11.0),   // 與 10.0(i=2) 與 12.0(i=3) 差皆 1.0
+            makeSampleItem(51, offset: 40.0),   // 與 30.0 / 50.0 差皆 10.0（精確邊界）
+            makeSampleItem(61, offset: 200.0 - 10.0), // 與 200.0 差恰好 10.0
+        ]
+
+        let actual = SyrtisQuotaReader.pairedSamples(lhs, rhs, maxGap: 10.0)
+        let expected = referencePairedSamples(lhs, rhs, maxGap: 10.0)
+        XCTAssertEqual(actual.count, expected.count)
+        for (a, e) in zip(actual, expected) {
+            XCTAssertEqual(a.lhs, e.lhs)
+            XCTAssertEqual(a.rhs, e.rhs)
+        }
+
+        XCTAssertTrue(SyrtisQuotaReader.pairedSamples([], rhs, maxGap: 10.0).isEmpty)
+        XCTAssertTrue(SyrtisQuotaReader.pairedSamples(lhs, [], maxGap: 10.0).isEmpty)
+        XCTAssertTrue(SyrtisQuotaReader.pairedSamples(lhs, rhs, maxGap: -1.0).isEmpty)
+    }
+
     // MARK: - 反例（都必須維持衝突）
 
     /// N1：resetAt 完全相同，但同時段 usedPercent 差 3.0（> 1.0）→ 拒絕。
@@ -288,44 +404,141 @@ final class SyrtisDuplicateScopeTests: XCTestCase {
         assertStillConflict(res, scopes: ["scope-a", "scope-b", "scope-c"])
     }
 
+    /// N8（重點）：同一衝突 scope 被「只吻合 1 個衝突 scope 的其他衝突帳號」認領時，也必須計入 claimCount，不得合併。
+    /// scope-a（-50s）與 scope-b（+50s）彼此都在 120s 容差內，且都吻合 acct-n（0s）；
+    /// acct-q（+140s）與 scope-a 差 190s（> 120s）不吻合，但與 scope-b 差 90s（≤ 120s）吻合。
+    /// 第一輪一對一將 acct-n、acct-q 與 scope-a、scope-b 全數標為衝突。
+    /// 若只從 members.count >= 2 的帳號累計 claimCount，acct-q 會被漏掉，導致 scope-b 被誤併掉（較新者留下、較舊者消失）。
+    func testN8SingleMatchConflictAccountBlocksDuplicateScopeCollapse() throws {
+        let caches: [String: AgySwapUsageCacheEntry] = [
+            accountName: makeCacheEntry(
+                account: accountName,
+                readAt: now,
+                geminiWeeklyReset: resetGemini,
+                claudeWeeklyReset: resetClaude
+            ),
+            otherAccountName: makeCacheEntry(
+                account: otherAccountName,
+                readAt: now,
+                geminiWeeklyReset: resetGemini.addingTimeInterval(140),
+                claudeWeeklyReset: resetClaude
+            ),
+        ]
+        let accounts = [makeAccount(accountName), makeAccount(otherAccountName)]
+
+        // 子情境 A：scope-a 較新。修之前 scope-b 會被誤刪，重跑後錯配成 acct-n -> scope-a、零衝突。
+        let aNewer = fixture(
+            "scope-a",
+            rows3p([10, 10, 10], offset: 2),
+            gemini: resetGemini.addingTimeInterval(-50)
+        )
+        let bOlder = fixture(
+            "scope-b",
+            rows3p([10, 10, 10], offset: 0),
+            gemini: resetGemini.addingTimeInterval(50)
+        )
+        let scopesA = try XCTUnwrap(SyrtisQuotaReader.parseHistoryData(try historyData([aNewer, bOlder])))
+        let resA = SyrtisQuotaReader.matchScopes(
+            scopes: scopesA,
+            accounts: accounts,
+            activeAccountName: nil,
+            activeLiveBuckets: nil,
+            cachedEntries: caches,
+            savedMatches: [:],
+            now: now
+        )
+        XCTAssertTrue(resA.matchedByAccount.isEmpty)
+        XCTAssertEqual(resA.conflictAccounts, [accountName, otherAccountName])
+        XCTAssertEqual(resA.conflictScopes, ["scope-a", "scope-b"])
+
+        // 子情境 B：scope-b 較新。修之前 scope-a 會被誤刪，conflictScopes 會縮水成只剩 ["scope-b"]。
+        let aOlder = fixture(
+            "scope-a",
+            rows3p([10, 10, 10], offset: 0),
+            gemini: resetGemini.addingTimeInterval(-50)
+        )
+        let bNewer = fixture(
+            "scope-b",
+            rows3p([10, 10, 10], offset: 2),
+            gemini: resetGemini.addingTimeInterval(50)
+        )
+        let scopesB = try XCTUnwrap(SyrtisQuotaReader.parseHistoryData(try historyData([aOlder, bNewer])))
+        let resB = SyrtisQuotaReader.matchScopes(
+            scopes: scopesB,
+            accounts: accounts,
+            activeAccountName: nil,
+            activeLiveBuckets: nil,
+            cachedEntries: caches,
+            savedMatches: [:],
+            now: now
+        )
+        XCTAssertTrue(resB.matchedByAccount.isEmpty)
+        XCTAssertEqual(resB.conflictAccounts, [accountName, otherAccountName])
+        XCTAssertEqual(resB.conflictScopes, ["scope-a", "scope-b"])
+    }
+
     // MARK: - 限量
 
-    /// L1：近期樣本每視窗 ≤ 12 筆、只留最新樣本往回 30 分鐘內。
-    /// 灌 100 筆（每分鐘一筆）加上 2 小時前的過舊樣本，驗被截：應剩最新的 12 筆，最舊的那筆是 11 分鐘前。
-    func testL1RecentSamplesCappedAtTwelveAndWithinThirtyMinutes() throws {
-        var rows: [(key: String, used: Double, at: Date)] = []
-        for minute in 0..<100 {
-            rows.append((key: c3p, used: 10, at: now.addingTimeInterval(-Double(minute) * 60)))
+    /// L1：近期樣本每視窗 ≤ 2100 筆、只留最新樣本往回 7 天內。
+    /// 驗證兩項上限：
+    /// 1) 灌 2300 筆（每 2 分鐘一筆，最舊約 3.19 天 < 7 天）加上 3 筆 8 天前的過舊樣本 → 應剩最新的 2100 筆；
+    /// 2) 灌 10 筆每天一筆（0～9 天前）→ 應截去超過 7 天的，剩 8 筆（0～7 天前）。
+    func testL1RecentSamplesCappedAtLimitAndWithinSevenDays() throws {
+        var cappedRows: [(key: String, used: Double, at: Date)] = []
+        for step in 0..<2300 {
+            cappedRows.append((key: c3p, used: 10, at: now.addingTimeInterval(-Double(step) * 120)))
         }
         for k in 0..<3 {
-            rows.append((key: c3p, used: 10, at: now.addingTimeInterval(-7200 - Double(k) * 60)))
+            cappedRows.append((key: c3p, used: 10, at: now.addingTimeInterval(-8 * 86400 - Double(k) * 60)))
         }
-        let scopes = try XCTUnwrap(SyrtisQuotaReader.parseHistoryData(try historyData([fixture("scope-l1", rows)])))
-        let snapshot = try XCTUnwrap(scopes.first)
-        let kept = try XCTUnwrap(snapshot.recentSamples[c3p])
-        XCTAssertEqual(kept.count, 12)
-        XCTAssertEqual(kept.last?.sampledAt, now)
-        XCTAssertEqual(kept.first?.sampledAt, now.addingTimeInterval(-11 * 60))
-        XCTAssertTrue(kept.allSatisfy { $0.sampledAt >= now.addingTimeInterval(-SyrtisQuotaConfig.recentSampleWindowSeconds) })
-        XCTAssertEqual(kept.map(\.sampledAt), kept.map(\.sampledAt).sorted())
+        let capData = try historyData([fixture("scope-l1-cap", cappedRows)], includeAnchors: false)
+        let capScopes = try XCTUnwrap(SyrtisQuotaReader.parseHistoryData(capData))
+        let capSnapshot = try XCTUnwrap(capScopes.first)
+        let keptCapped = try XCTUnwrap(capSnapshot.recentSamples[c3p])
+        XCTAssertEqual(keptCapped.count, 2100)
+        XCTAssertEqual(keptCapped.last?.sampledAt, now)
+        XCTAssertEqual(keptCapped.first?.sampledAt, now.addingTimeInterval(-2099 * 120))
+        XCTAssertTrue(keptCapped.allSatisfy { $0.sampledAt >= now.addingTimeInterval(-SyrtisQuotaConfig.recentSampleWindowSeconds) })
+        XCTAssertEqual(keptCapped.map(\.sampledAt), keptCapped.map(\.sampledAt).sorted())
+
+        let dailyRows: [(key: String, used: Double, at: Date)] = (0..<10).map { day in
+            (key: c3p, used: 10, at: now.addingTimeInterval(-Double(day) * 86400))
+        }
+        let windowData = try historyData([fixture("scope-l1-window", dailyRows)], includeAnchors: false)
+        let windowScopes = try XCTUnwrap(SyrtisQuotaReader.parseHistoryData(windowData))
+        let windowSnapshot = try XCTUnwrap(windowScopes.first)
+        let keptWindow = try XCTUnwrap(windowSnapshot.recentSamples[c3p])
+        XCTAssertEqual(keptWindow.count, 8)
+        XCTAssertEqual(keptWindow.last?.sampledAt, now)
+        XCTAssertEqual(keptWindow.first?.sampledAt, now.addingTimeInterval(-7 * 86400))
+        XCTAssertEqual(keptWindow.map(\.sampledAt), keptWindow.map(\.sampledAt).sorted())
     }
 
     /// L1 補充：限量常數集中定義，修剪函式直接遵守它們（數字本身另外釘住）。
     func testL1ConstantsPinnedAndRetainRulesApplyDirectly() {
-        XCTAssertEqual(SyrtisQuotaConfig.recentSampleLimitPerWindow, 12)
-        XCTAssertEqual(SyrtisQuotaConfig.recentSampleWindowSeconds, 30 * 60)
+        XCTAssertEqual(SyrtisQuotaConfig.recentSampleLimitPerWindow, 2100)
+        XCTAssertEqual(SyrtisQuotaConfig.recentSampleWindowSeconds, 7 * 86400)
 
-        // 每分鐘一筆、共 10 筆：都在 30 分鐘內且未超過上限 → 全留
-        let tenMinutely = (0..<10).map {
+        // 每小時一筆、共 24 筆：都在 7 天內且未超過上限 → 全留
+        let hourly24 = (0..<24).map {
+            SyrtisWindowSample(windowKey: c3p, usedPercent: 10, resetAt: resetClaude, sampledAt: now.addingTimeInterval(-Double($0) * 3600))
+        }
+        XCTAssertEqual(SyrtisQuotaReader.retainRecentSamples(hourly24).count, 24)
+
+        // 每 12 小時一筆、共 20 筆（最舊 228 小時 = 9.5 天前）：7 天（168 小時）內只有 0、12、…、168 小時前共 15 筆
+        let twelveHourly = (0..<20).map {
+            SyrtisWindowSample(windowKey: c3p, usedPercent: 10, resetAt: resetClaude, sampledAt: now.addingTimeInterval(-Double($0) * 12 * 3600))
+        }
+        XCTAssertEqual(SyrtisQuotaReader.retainRecentSamples(twelveHourly).count, 15)
+
+        // 每分鐘一筆、共 2200 筆（最舊約 1.53 天 < 7 天）：超過 2100 筆上限 → 截為最新 2100 筆
+        let minutely2200 = (0..<2200).map {
             SyrtisWindowSample(windowKey: c3p, usedPercent: 10, resetAt: resetClaude, sampledAt: now.addingTimeInterval(-Double($0) * 60))
         }
-        XCTAssertEqual(SyrtisQuotaReader.retainRecentSamples(tenMinutely).count, 10)
-
-        // 每 5 分鐘一筆、共 20 筆（最舊 95 分鐘前）：30 分鐘內只有 0、5、…、30 分鐘前共 7 筆
-        let fiveMinutely = (0..<20).map {
-            SyrtisWindowSample(windowKey: c3p, usedPercent: 10, resetAt: resetClaude, sampledAt: now.addingTimeInterval(-Double($0) * 300))
-        }
-        XCTAssertEqual(SyrtisQuotaReader.retainRecentSamples(fiveMinutely).count, 7)
+        let retainedMinutely = SyrtisQuotaReader.retainRecentSamples(minutely2200)
+        XCTAssertEqual(retainedMinutely.count, 2100)
+        XCTAssertEqual(retainedMinutely.first?.sampledAt, now.addingTimeInterval(-2099 * 60))
+        XCTAssertEqual(retainedMinutely.last?.sampledAt, now)
 
         XCTAssertTrue(SyrtisQuotaReader.retainRecentSamples([]).isEmpty)
     }

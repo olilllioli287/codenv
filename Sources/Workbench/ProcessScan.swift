@@ -3,11 +3,14 @@ import Darwin
 
 // 定期掃 claude 底下有沒有 agy、codex、copilot 在跑（Activity.swift 的「正在跑」用）。
 // 為什麼要掃：Bash 裡用 shell 的 `&` 丟到背景的，指令馬上回傳，Claude Code 不把它當背景工作，事件裡看不到。
-// 做法：一次 sysctl(KERN_PROC_ALL) 拿全部程序（pid、父程序、名字、啟動時間），只對名字像的再讀 KERN_PROCARGS2（argv、環境變數）。不開 ps、不用 pgrep。
+// 做法：一次 sysctl(KERN_PROC_ALL) 拿全部程序（pid、父程序、名字、啟動時間），只對名字像的再讀 KERN_PROCARGS2（argv、環境變數）。不開 ps、不用 pgrep；僅在走 CLAUDE_PID 退路時才以 proc_pidpath 查祖先執行檔路徑。
 // 怎麼算「在這個 claude 底下」：
 //  1. 往上爬父程序，碰到那個 claude 的 pid 就算；
-//  2. 父程序已經死掉、被 launchd（1）收養的（`cmd &` 之後 shell 就結束了，最常見），看環境變數 CLAUDE_PID：
-//     Claude Code 給它的 Bash 設了 CLAUDE_PID=<claude 的 pid>，程序被收養之後環境變數還在。
+//  2. 父程序已經死掉、被 launchd（1）收養的（`cmd &` 之後 shell 就結束了，最常見），才看環境變數 CLAUDE_PID：
+//     Claude Code 給它的 Bash 設了 CLAUDE_PID=<claude 的 pid>，程序被收養之後環境變數還在；
+//     但往上到 launchd 的祖先鏈不得經過「獨立工作階段的入口」（login／sshd／tmux／screen 開頭的程序名，
+//     或位於 /Applications、/System/Applications、~/Applications 底下 App 的主執行檔，即第一個 .app/ 後緊接 Contents/MacOS/），
+//     避免從 Claude 打開的 Terminal.app／iTerm／VS Code／tmux 等終端機繼承 CLAUDE_PID 後誤掛。
 // 兩種都對不上（例如自己 setsid／清掉環境變數）就抓不到。
 
 struct ScannedProcess: Equatable {
@@ -21,7 +24,9 @@ enum ProcessScan {
     /// 這些是直譯器：名字是 node 之類時，改看 argv[1]（腳本名）
     private static let interpreters: Set<String> = ["node", "bun", "deno", "python", "python3"]
 
-    private struct Entry { let pid: Int32; let ppid: Int32; let comm: String; let started: Date }
+    struct Entry { let pid: Int32; let ppid: Int32; let comm: String; let started: Date }
+    struct Hit { let entry: Entry; let command: String; let env: [String] }
+    private static let sessionEntryPrefixes = ["login", "sshd", "tmux", "screen"]
 
     private static func allProcesses() -> [Entry] {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
@@ -97,12 +102,83 @@ enum ProcessScan {
         return true
     }
 
+    private static func executablePath(of pid: Int32) -> String? {
+        var buf = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard len > 0 else { return nil }
+        return String(decoding: buf.prefix(Int(len)), as: UTF8.self)
+    }
+
+    static func isSessionEntryName(_ comm: String) -> Bool {
+        let lower = comm.lowercased()
+        return sessionEntryPrefixes.contains { lower.hasPrefix($0) }
+    }
+
+    static func isInstalledAppMainExecutable(_ path: String, homeDirectory: String = NSHomeDirectory()) -> Bool {
+        let trimmedHome = homeDirectory.hasSuffix("/") ? String(homeDirectory.dropLast()) : homeDirectory
+        let roots = ["/Applications/", "/System/Applications/", "\(trimmedHome)/Applications/"]
+        guard let root = roots.first(where: { path.hasPrefix($0) }) else { return false }
+        let rest = path.dropFirst(root.count)
+        guard let appRange = rest.range(of: ".app/"),
+              appRange.lowerBound > rest.startIndex,
+              rest[rest.index(before: appRange.lowerBound)] != "/" else { return false }
+        let afterApp = rest[appRange.upperBound...]
+        return afterApp.hasPrefix("Contents/MacOS/") && afterApp.count > "Contents/MacOS/".count
+    }
+
+    /// 純函式版的歸屬判斷（不讀系統，供 scan() 與測試共用）
+    static func resolveOwnership(
+        processes: [Entry],
+        hits: [Hit],
+        claudePIDs: Set<Int32>,
+        homeDirectory: String = NSHomeDirectory(),
+        executablePath: (Int32) -> String?
+    ) -> [Int32: [ScannedProcess]] {
+        guard !claudePIDs.isEmpty, !hits.isEmpty else { return [:] }
+        let byPid = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
+        // 外層的先算：agy 自己再開的同名子程序不重複列
+        let hitPIDs = Set(hits.map(\.entry.pid))
+        var pathCache: [Int32: String?] = [:]
+        func cachedPath(of pid: Int32) -> String? {
+            if let cached = pathCache[pid] { return cached }
+            let p = executablePath(pid)
+            pathCache.updateValue(p, forKey: pid)
+            return p
+        }
+        var out: [Int32: [ScannedProcess]] = [:]
+        for hit in hits {
+            let p = hit.entry
+            var owner: Int32?
+            var cur = p.ppid, hops = 0, nestedInHit = false
+            var chain: [Entry] = [p]
+            while cur > 1, hops < 64, let e = byPid[cur] {
+                if claudePIDs.contains(cur) { owner = cur; break }
+                if hitPIDs.contains(cur) { nestedInHit = true }
+                chain.append(e)
+                cur = e.ppid; hops += 1
+            }
+            if nestedInHit { continue }
+            if owner == nil,
+               let v = hit.env.first(where: { $0.hasPrefix("CLAUDE_PID=") }),
+               let pid = Int32(v.dropFirst("CLAUDE_PID=".count)),
+               claudePIDs.contains(pid) {
+                let blocked = chain.contains { ancestor in
+                    isSessionEntryName(ancestor.comm)
+                        || cachedPath(of: ancestor.pid).map { isInstalledAppMainExecutable($0, homeDirectory: homeDirectory) } == true
+                }
+                if !blocked { owner = pid }
+            }
+            guard let owner else { continue }
+            out[owner, default: []].append(ScannedProcess(pid: p.pid, command: hit.command, started: p.started))
+        }
+        return out.mapValues { $0.sorted { $0.started < $1.started } }
+    }
+
     /// 每個 claude pid 底下的 agy／codex／copilot（同一個程序只算給一個 claude）
     static func scan(claudePIDs: Set<Int32>) -> [Int32: [ScannedProcess]] {
         guard !claudePIDs.isEmpty else { return [:] }
         let procs = allProcesses()
-        let byPid = Dictionary(procs.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
-        var hits: [(Entry, String, [String], [String])] = []   // (程序, 認出的名字, 名字後面的參數, 環境變數) = []
+        var hits: [Hit] = []
         for p in procs where p.pid > 1 {
             // 先用名字篩，名字不像的不讀 argv（幾百個程序每幾秒都讀太浪費）
             let mayBe = names.contains(p.comm) || interpreters.contains(p.comm)
@@ -114,23 +190,8 @@ enum ProcessScan {
                 rest = Array(rest.dropFirst(i + 1))        // 直譯器本人和它的旗標不算，指令從腳本名開始
             }
             guard names.contains(head) else { continue }
-            hits.append((p, head, rest, a.env))
+            hits.append(Hit(entry: p, command: ([head] + rest).joined(separator: " "), env: a.env))
         }
-        // 外層的先算：agy 自己再開的同名子程序不重複列
-        let hitPIDs = Set(hits.map(\.0.pid))
-        var out: [Int32: [ScannedProcess]] = [:]
-        for (p, head, rest, env) in hits {
-            var owner: Int32?
-            var cur = p.ppid, hops = 0, nestedInHit = false
-            while cur > 1, hops < 64, let e = byPid[cur] {
-                if claudePIDs.contains(cur) { owner = cur; break }
-                if hitPIDs.contains(cur) { nestedInHit = true }
-                cur = e.ppid; hops += 1
-            }
-            if owner == nil, let v = env.first(where: { $0.hasPrefix("CLAUDE_PID=") }), let pid = Int32(v.dropFirst("CLAUDE_PID=".count)), claudePIDs.contains(pid) { owner = pid }
-            guard let owner, !nestedInHit else { continue }
-            out[owner, default: []].append(ScannedProcess(pid: p.pid, command: ([head] + rest).joined(separator: " "), started: p.started))
-        }
-        return out.mapValues { $0.sorted { $0.started < $1.started } }
+        return resolveOwnership(processes: procs, hits: hits, claudePIDs: claudePIDs, executablePath: Self.executablePath(of:))
     }
 }

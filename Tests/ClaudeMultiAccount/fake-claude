@@ -1,0 +1,70 @@
+#!/bin/sh
+set -eu
+cd "$CLAUDE_CONFIG_DIR"
+test -n "$HOME"
+test -z "${ANTHROPIC_API_KEY+x}"
+if test "$1" = -p && test "${2:-}" = --input-format; then
+    while test "$#" -gt 1; do
+        case "$1" in --session-id|--resume) mode=$1; sid=$2; break ;; esac
+        shift
+    done
+    slug=$(printf %s "$AI_WORKBENCH_TEST_CWD" | LC_ALL=C tr -c 'a-zA-Z0-9' '-')
+    log="projects/$slug/$sid.jsonl"
+    mkdir -p "projects/$slug"
+    printf '%s %s\n' "$mode" "$sid" >> launches
+    while IFS= read -r line; do
+        case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
+        printf '%s\n' "$line" >> "$log"
+        printf '%s\n' "$line" >> sent
+        printf '%s\n' "$line" | sed 's/^{/{"isReplay":true,/'
+        case "$line" in *hold-for-keyboard*) continue ;; esac
+        if test "$mode" = --session-id && ! test -f "$AI_WORKBENCH_TEST_CWD/manual"; then
+            printf '%s\n' '{"type":"assistant","parent_tool_use_id":null,"isApiErrorMessage":true,"apiErrorStatus":429,"error":"rate_limit","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Weekly limit reached"}]}}' '{"type":"result","is_error":true}'
+        else
+            printf '%s\n' '{"type":"result","is_error":false}'
+        fi
+    done
+    exit
+fi
+if test "$1" = -p; then
+    test "$*" = "-p /usage --no-session-persistence"
+    echo start >> usage-calls
+    if test -e usage-slow; then exec /bin/sleep 20; fi
+    if test -e usage-output; then
+        echo + >> ../events
+        /bin/sleep 0.1
+        echo - >> ../events
+        if test -f usage-warning; then cat usage-warning >&2; fi
+        cat usage-output
+    else
+        echo 'Estimated cost: 0.00 Usage: 0 input'
+    fi
+    exit
+fi
+printf '%s %s\n' "$$" "$1" >> calls
+case "$1" in
+--version)
+    if test -e old; then echo '2.1.345'; else echo '2.1.346 (Claude Code)'; fi ;;
+auth)
+    test "$2" = status
+    if test -e slow; then exec /bin/sleep 12; fi
+    if test -e missing; then echo '{"loggedIn":true}'; exit; fi
+    ready=; if test -e ready; then ready=1; fi
+    # 先記下登入狀態再卡住，模擬較晚回來的舊探測。
+    if mv hold holding 2>/dev/null; then while ! test -e release; do /bin/sleep 0.05; done; fi
+    root=$PWD
+    if test -e wrong; then root=/invalid; fi
+    method=claude.ai
+    if test -e alternate; then method=other; fi
+    if test -n "$ready"; then
+        printf '{"loggedIn":true,"configDirectory":"%s","authMethod":"%s","email":"probe@example.test"}\n' "$root" "$method"
+    else
+        printf '{"loggedIn":false,"configDirectory":"%s"}\n' "$root"
+        exit 1
+    fi ;;
+--session-id)
+    mkdir -p "projects/$3"
+    printf '%s\n' "$2" > "projects/$3/$2.jsonl"
+    /bin/sleep 1 ;;
+*) exit 2 ;;
+esac

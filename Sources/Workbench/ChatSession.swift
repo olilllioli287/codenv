@@ -11,7 +11,61 @@ enum ChatStatus: Equatable {
     case waiting     // 在等你（權限、選擇題）
 }
 
+/// 聊天程序主動結束原因（寫入 EventLog，絕不含聊天室標題）。
+enum ChatTerminationReason: String, Equatable, CaseIterable {
+    case appQuit = "App結束"
+    case idleRelease = "閒置回收"
+    case tabClosed = "關閉分頁"
+    case deleteConversation = "刪除對話"
+    case removeProject = "移除專案"
+    case switchMode = "切換模式"
+    case switchModel = "切換模型"
+    case switchWorktree = "切換worktree"
+    case toggleSandbox = "切換沙盒"
+    case userStop = "使用者停止"
+    case settingRestart = "變更設定重開"
+    case agyErrorRestart = "agy錯誤重開"
+    case agyProtocolError = "agy協定錯誤"
+    case agyRetryWriteFailed = "agy重試寫入失敗"
+    case stdinBrokenPipe = "標準輸入管線中斷"
+    case other = "其他"
+}
+
 final class ChatSession {
+    weak var accountStore: Store?
+    var accountConversationID: UUID?
+    var claudeAccountID: UUID?
+    private var accountEnvironment: ClaudeEnvironment?
+    private var accountResume = false
+
+    private func prepareAccount(_ id: UUID) throws {
+        guard !sandboxed, let store = accountStore, let cid = accountConversationID,
+              let c = store.conversation(cid), c.sandbox != true, c.claudeAccountID == id,
+              c.claudeSession == claudeSession, store.workingDirectory(for: c) == directory else {
+            throw ClaudeBlock("帳號綁定失效或啟用了 nono 沙盒")
+        }
+        guard isClaudeEngine, localEndpoint == nil, Self.extraArgs.isEmpty,
+              (permissionMode ?? Prefs.shared.permissionMode) != "bypassPermissions" else {
+            throw ClaudeBlock("新帳號僅支援 Claude 訂閱，禁止略過權限或額外啟動參數")
+        }
+        let env = try store.claudeAccountManager.checked(id, cwd: directory, probe: true, requireLogin: true)
+        if isRunning && env != accountEnvironment {
+            guard status == .idle else { throw ClaudeBlock("設定已變更，請先停止目前工作", keepRunning: true) }
+            terminate()
+        }
+        if !isRunning {
+            guard forkFrom == nil || forkFrom == claudeSession else { throw ClaudeBlock("分叉來源與目前對話不符") }
+            accountResume = try env.hasHistory(forkFrom ?? claudeSession)
+            if accountResume && forkFrom == nil && !store.markClaudeHistory(cid, account: id, session: claudeSession) {
+                throw ClaudeBlock("未能保存歷史狀態")
+            }
+            guard accountResume || (forkFrom == nil && c.claudeHistoryExpected != true) else {
+                throw ClaudeBlock("找不到這個帳號的原始歷史")
+            }
+        }
+        accountEnvironment = env
+    }
+
     private(set) var claudeSession: UUID
     /// 接手別處的對話：下次開程序時從這段複製一份新的（--fork-session），原本那段不受影響
     var forkFrom: UUID?
@@ -23,6 +77,8 @@ final class ChatSession {
     var roleProvider: (() -> String?)?
     /// 這段是否為總指揮本人；其餘 Claude 聊天室依偏好套用共用記憶寫入限制
     var isCommanderChatProvider: (() -> Bool)?
+    /// 這段是否為總指揮且所屬總指揮隊伍開啟單聊天室實驗模式
+    var isSoloCommanderProvider: (() -> Bool)?
     /// 這個聊天室載入哪些 MCP（McpMode）；啟動 claude 時才讀，所以右鍵改了下次啟動生效
     var mcpProvider: (() -> McpMode)?
     /// codenv 裡這段聊天室的 id：放進環境變數 CODENV_CONVERSATION，codenv-todo team 用它認出自己是誰
@@ -57,18 +113,69 @@ final class ChatSession {
     var onStatus: ((ChatStatus) -> Void)?
     /// 最近一次 cross-session 往來（收到 <cross-session-message> 或自己呼叫 SendMessage）的時間；閒置回收用它判斷要不要留著程序。
     private(set) var lastCrossSessionAt: Date?
+    /// Claude 收到 429 synthetic 限額事件時通知（額度重置自動接續用）
+    var onRateLimitEvent: (([String: Any]) -> Void)?
+    /// 收到來自其他聊天室的 cross-session 訊息時通知（取消排程時間但保留已用次數）
+    var onIncomingCrossSessionMessage: (() -> Void)?
+    /// 該格完成一輪正常成功回合（無限額、無錯誤、未中斷）時通知
+    var onNormalTurnCompleted: (() -> Void)?
+    /// 送出新訊息、停止或改選備援時，讓排隊中的登入檢查失效。
+    var fallbackGeneration = UUID()
+    var onQuotaResult: (() -> Void)?
+    var onFiveHourResult: ((Date?) -> Void)?
+    private var fiveReset: Date?
+    private var confirmedFive = false
+    private var confirmedQuota = false {
+        didSet { if !confirmedQuota { confirmedFive = false; fiveReset = nil } }
+    }
+    func stopForFallback() -> Bool {
+        terminate()
+        awaitOldProcesses()
+        return draining.isEmpty
+    }
+    /// 該格在回合進行中或收尾時異常結束（限額、錯誤、意外退出、非閒置回收終止）時通知
+    var onAbnormalTurnEnded: (() -> Void)?
+    /// 最後一輪是否以撞限額（429 synthetic rate_limit）結束
+    private(set) var lastTurnEndedWithRateLimit = false
+    /// 最後一輪是否以錯誤或中斷結束
+    private(set) var lastTurnEndedWithError = false
+    /// 本輪是否收到過限額事件或 API 錯誤（避免後續 result 將標記誤洗為正常）
+    private var currentTurnSawRateLimit = false
+    private var currentTurnSawApiError = false
+    /// 最後一輪是否異常結束（撞限額或以錯誤／中斷結束）
+    var lastTurnEndedAbnormally: Bool { lastTurnEndedWithRateLimit || lastTurnEndedWithError }
     /// 程序結束（正常或出錯）；stderr 最後幾行
     var onExit: ((Int32, String) -> Void)?
     /// 主動 terminate()（換模型、關格、停 agy）：舊程序的 terminationHandler 會略過、onExit 不會來，靠這個清它留下的活動紀錄
     var onTerminated: (() -> Void)?
+    var onAgySteerFailed: (() -> Void)?
     /// 程序結束時仍未收到 UUID 回送：送達狀態不確定，寄件匣繼續保留。
     var onLost: (([(uuid: String, text: String, images: [(data: Data, mediaType: String)], quotes: [MessageQuote])]) -> Void)?
     private var unacked: [(uuid: String, text: String, images: [(data: Data, mediaType: String)], quotes: [MessageQuote])] = []
     var outboxPersistence: OutboxPersistence?
     var onOutboxError: ((String) -> Void)?
+    /// 跨聊天室保留訊息「永遠允許」參數（只能由使用者在畫面點擊並依事件欄位帶入）。
+    struct HeldPeerMessageAlways: Equatable {
+        let scope: String   // "mine" | "anyone"
+        let madeIn: String  // "prompting" | "bypass"
+    }
+
+    /// decide_held_peer_message 控制請求的回覆結果（回傳給畫面更新卡片）。
+    enum HeldPeerMessageFeedback: Equatable {
+        case resolved(holdID: String, outcome: String, note: String)
+        case waiting(holdID: String)
+        case failed(holdID: String, message: String)
+    }
+
     /// result 後仍可能有未回送的排隊訊息，不能只靠 status 判斷畫面能否卸載。
-    var hasUnacknowledgedInput: Bool { !unacked.isEmpty }
+    var hasUnacknowledgedInput: Bool { !unacked.isEmpty || shutdownState == .queued }
     var hasPendingPermission: Bool { !pending.isEmpty }
+    var hasPendingHeldPeerMessage: Bool { !heldPeerMessages.isEmpty }
+    /// 供單元測試檢查尚未處理的跨聊天室保留訊息編號。
+    var pendingHeldPeerMessageIDs: Set<String> { heldPeerMessages }
+    var onHeldPeerMessageFeedback: ((HeldPeerMessageFeedback) -> Void)?
+    /// 僅供單元測試攔截寫入 Claude stdin 的控制請求，不作為任何對外入口。
+    var outgoingWriteForTest: (([String: Any]) -> Bool)?
     /// 只觀察指定訊息的 UUID 回送，不把 token、result 或寫入 stdin 當成送達。
     private var deliveryCallbacks: [String: (Bool) -> Void] = [:]
 
@@ -78,7 +185,76 @@ final class ChatSession {
         DispatchQueue.main.async { done(acknowledged) }
     }
 
+    #if DEBUG
+    func attachShutdownCodexForTest(_ bridge: CodexBridge) { codex = bridge }
+    func beginShutdownDrainForTest() { steeringDrain = ChatDrain(process: Process(), group: nil) }
+    var shutdownBuffersForTest: [[[String: Any]]] { [steeringWrites, agyDeferredUserWrites] }
+    #endif
+
+    // 獨立追蹤，避免把收工通知放入使用者寄件匣或斷線補送流程。
+    private var shutdownIDs = Set<String>()
+    private var shutdownID: String?
+    private(set) var shutdownState: ShutdownStatus?
+    var shutdownBackground: Int { max(backgroundTaskIDs.count, isAwaitingBackgroundFollowUp ? 1 : 0) }
+
+    var shutdownEligibility: ShutdownStatus {
+        if hasPendingHeldPeerMessage { return .held }
+        if !pending.isEmpty || status == .waiting { return .awaitingApproval }
+        guard isRunning else { return .offline }
+        return status == .working ? .working : .idleBeforeSend
+    }
+
+    @MainActor func sendShutdownNotice(_ text: String) -> ShutdownStatus {
+        let eligibility = shutdownEligibility
+        guard eligibility == .working else { return eligibility }
+        let id = UUID().uuidString.lowercased()
+        shutdownIDs.insert(id)
+        shutdownID = id
+        shutdownState = .queued
+        let message: [String: Any] = ["role": "user", "content": [["type": "text", "text": text]]]
+        guard write(["type": "user", "uuid": id, "message": message]) else {
+            shutdownIDs.remove(id)
+            shutdownState = .notStopped
+            return .notStopped
+        }
+        return .queued
+    }
+
+    #if DEBUG
+    // 測試可接上接收 outgoingWriteForTest 的同一個 Bridge，不啟動程序或模型。
+    @MainActor func retractShutdownNotice(copilot: CopilotBridge? = nil, mlx: LocalBridge? = nil, apple: AppleBridge? = nil) {
+        let original = (self.copilot, self.mlx, self.apple)
+        (self.copilot, self.mlx, self.apple) = (copilot, mlx, apple)
+        defer { (self.copilot, self.mlx, self.apple) = original }
+        retractShutdownNotice()
+    }
+    #endif
+
+    @MainActor func retractShutdownNotice() {
+        guard shutdownState == .queued, let id = shutdownID else { return }
+        // 已交給引擎的 UUID 保留到 replay，避免誤認成一般輸入。
+        if codex?.removeQueuedMessage(id: id) == true
+            || copilot?.removeQueuedMessage(id: id) == true
+            || mlx?.removeQueuedMessage(id: id) == true
+            || apple?.removeQueuedMessage(id: id) == true
+            || steeringWrites.contains(where: { $0["uuid"] as? String == id })
+            || agyDeferredUserWrites.contains(where: { $0["uuid"] as? String == id }) {
+            shutdownIDs.remove(id)
+        }
+        steeringWrites.removeAll { $0["uuid"] as? String == id }
+        agyDeferredUserWrites.removeAll { $0["uuid"] as? String == id }
+        shutdownID = nil
+        shutdownState = nil
+    }
+
+    private func shutdownDisconnected() {
+        if shutdownState != nil { shutdownState = .notStopped }
+        shutdownIDs.removeAll()
+        shutdownID = nil
+    }
+
     private func failUnacknowledgedInputs() {
+        shutdownDisconnected()
         let lost = unacked
         unacked.removeAll()
         if !lost.isEmpty { onLost?(lost) }
@@ -86,68 +262,138 @@ final class ChatSession {
     }
     /// 這次程序裡已送出、還在等回送的訊息編號（寄件匣對照時要排除：它們還在路上，不是「上次沒送到」）
     var inFlightIDs: Set<String> { Set(unacked.map(\.uuid)) }
-    /// 收集闔蓋時仍未送達的訊息；以 UUID 合併 unacked、引擎佇列與磁碟寄件匣。
-    func pendingMessagesForLidInterrupt() -> LidInterruptPendingMessages {
-        var byID: [String: LidQueuedMessage] = [:]
-        var outboxReadFailed = false
-        func append(_ message: LidQueuedMessage) {
-            let id = message.id.lowercased()
-            guard !id.isEmpty else { return }
-            if var old = byID[id] {
-                if old.text.isEmpty { old.text = message.text; byID[id] = old }
-            } else {
-                byID[id] = LidQueuedMessage(id: id, text: message.text)
-            }
-        }
-        unacked.forEach { append(LidQueuedMessage(id: $0.uuid, text: LidQueuedMessage.formattedText($0.text, hasImages: !$0.images.isEmpty))) }
-        agy?.pendingForLidInterrupt().forEach(append)
-        agyDeferredUserWrites.forEach { message in
-            guard let id = message["uuid"] as? String else { return }
-            append(LidQueuedMessage(id: id, text: LidQueuedMessage.text(in: message)))
-        }
-        codex?.pendingForLidInterrupt().forEach(append)
-        copilot?.pendingForLidInterrupt().forEach(append)
-        if let outboxPersistence {
-            do {
-                let records = try outboxPersistence.read()
-                records.forEach { append(LidQueuedMessage(id: $0.id, text: LidQueuedMessage.formattedText($0.text, hasImages: !$0.images.isEmpty))) }
-            } catch {
-                outboxReadFailed = true
-                EventLog.log("闔蓋中斷", "讀取寄件匣失敗；通知將標示可能有未列出的未送訊息。")
-            }
-        }
-        return LidInterruptPendingMessages(messages: byID.values.sorted { $0.id < $1.id },
-                                           outboxReadFailed: outboxReadFailed)
-    }
     /// Claude 回報可以選的模型（啟動時），和目前用的模型
     var onModels: (([ModelChoice]) -> Void)?
     var onCommands: (([SlashCommand]) -> Void)?
     var onModel: ((String) -> Void)?
     var onEffortNotice: ((String) -> Void)?
+    // 建格已明確寫入模式時，不讓測試附加參數在啟動時覆蓋建立者上限。
+    static func claudeExtraArguments(_ args: [String], permissionMode: String?) -> [String] {
+        guard permissionMode != nil else { return args }
+        var result: [String] = []
+        var skipMode = false
+        for arg in args {
+            if skipMode && !arg.hasPrefix("-") { skipMode = false; continue }
+            skipMode = arg == "--permission-mode"
+            if skipMode || arg.hasPrefix("--permission-mode=")
+                || arg == "--dangerously-skip-permissions" || arg.hasPrefix("--dangerously-skip-permissions=") {
+                continue
+            }
+            result.append(arg)
+        }
+        return result
+    }
+
     static func claudePermissionArguments(permissionMode: String?, generalDefault: String?, extraArgs: [String] = []) -> [String] {
-        guard let mode = permissionMode ?? generalDefault, !extraArgs.contains("--permission-mode") else { return [] }
+        guard let mode = permissionMode ?? generalDefault else { return [] }
+        if permissionMode == nil && extraArgs.contains(where: { $0 == "--permission-mode" || $0.hasPrefix("--permission-mode=") }) { return [] }
         return ["--permission-mode", mode]
     }
 
-    /// 權限模式（default、acceptEdits、plan、auto）；nil＝照設定頁。Claude 回報換了（例如計畫通過後離開 plan）也會通知
+    /// 權限模式（default、acceptEdits、plan、auto）；nil＝照設定頁。只存放已確認（或尚未啟動的設定）模式；Claude 回報換了也會通知。
     var permissionMode: String?
+    /// 正在等引擎確認的權限模式切換目標（例如運行中 Claude 的 set_permission_mode 尚未收到 success，或忙碌中 agy 等閒置重開）。
+    private(set) var pendingPermissionMode: String?
+    private(set) var launchPermissionMode: String?
+    var confirmedMode: String {
+        permissionMode ?? launchPermissionMode ?? PermissionMode.effectiveGeneralDefault(Prefs.shared.permissionMode)
+    }
+    private var confirmedClaudeRank: Int? { PermissionMode.rank(engine: .claude, mode: confirmedMode) }
+
+    func recordLaunchMode(_ mode: String?) {
+        launchPermissionMode = mode
+        onLaunchPermissionMode?(permissionMode == nil ? mode : nil)
+    }
+
+    /// 連按 ⇧ Tab 從待套用的模式繼續。Claude 畫面仍只顯示已確認模式。
+    var cyclePermissionMode: String { pendingPermissionMode ?? confirmedMode }
+    /// 測試用：模擬 Claude 程序正在執行（搭配 outgoingWriteForTest），避免單測起真程序。
+    var isRunningForTest: Bool?
+    // 隔離測試只接受注入的腳本、紀錄與對話編號，不查正式設定或啟動登入 shell。
+    var fakeAgyForTest: (script: URL, transcript: URL, conversation: String?)?
+    private var agyConversation: String? {
+        if let fakeAgyForTest { return fakeAgyForTest.conversation }
+        return AgyBridge.conversation(for: claudeSession)
+    }
     /// Claude 包在 nono 沙盒裡跑（NonoSandbox.swift）；下次開程序才生效
-    var sandboxed = false { didSet { if sandboxed, !oldValue { NonoSandbox.prewarm() } } }
+    var sandboxed = false { didSet { if sandboxed, !oldValue, claudeAccountID == nil { NonoSandbox.prewarm() } } }
     var onPermissionMode: ((String) -> Void)?
+    /// 待確認權限模式變更通知（非 nil＝送出切換尚未確認；nil＝已確認、拒絕或清除）。
+    var onPendingPermissionMode: ((String?) -> Void)?
+    /// 舊格沒有存模式時，記住啟動當下的預設，避免設定頁後來放寬而誤認程序已跟著切換。
+    var onLaunchPermissionMode: ((String?) -> Void)?
     /// 換模式被 Claude 拒絕（例如這版不支援某個模式）：原因
     var onPermissionModeError: ((String) -> Void)?
-    private var modeRequests: [String: (old: String?, mode: String)] = [:]   // request_id → 換之前的模式、要換成的
-    private var defaultRequests: [String: (Bool) -> Void] = [:]              // 「設為預設強度」的 request_id → 做完通知
+    // 此程序拒絕過 bypass 時，循環可繼續到 default。右鍵仍可明確重試。
+    private var bypassRejected = false
+
+    func nextPermissionMode(after current: String) -> String {
+        let next = PermissionMode.next(after: current)
+        if bypassRejected && next == "bypassPermissions" && !(bypassDeferred && canRestartForBypass) { return "default" }
+        return next
+    }
+
+    private var modeRequest: (id: String, mode: String, userConfirmed: Bool, rankBefore: Int?, modeBefore: String, modeChanged: Bool)?
+    /// 上次只是當下不能重開（忙碌等），之後能重開時 ⇧ Tab 要再給「全部不問」。
+    private var bypassDeferred = false
+    private var canRestartForBypass: Bool {
+        claudeAccountID == nil && status == .idle && !inActiveTurn && unacked.isEmpty
+            && pending.isEmpty && heldPeerMessages.isEmpty && !isAwaitingBackgroundFollowUp
+            && hasBackgroundWork?() == false
+    }
+    /// 這段有沒有背景工作（ChatPane 提供）。沒人提供時當作不確定，不自動重開。
+    var hasBackgroundWork: (() -> Bool)?
+    /// 為了套用「全部不問」把程序關掉了（下一則訊息才用新模式開）。
+    var onPermissionModeRestart: (() -> Void)?
+    /// 背景清單變動或收到背景工作通知後，claude 可能馬上自己開一輪，但模型首字之前沒有任何「工作中」事件。
+    /// 這段寬限期內不收程序、不重開；時間到就照一般規則。
+    var backgroundFollowUpGrace: TimeInterval = 60
+    var uptimeProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// 寬限到期時叫一次（Workspace 重新檢查能不能收）。
+    var onBackgroundFollowUpExpired: (() -> Void)?
+    private var backgroundFollowUpUntil: TimeInterval?
+    private var backgroundFollowUpExpiry: DispatchWorkItem?
+    private var notifiedDuringTurn = false        // 回合中途收到的：下一輪可能在這輪結束後才開始
+    private var backgroundTaskIDs: Set<String> = []   // 上次清單裡的非 ambient 工作
+    var isAwaitingBackgroundFollowUp: Bool { backgroundFollowUpUntil.map { uptimeProvider() < $0 } ?? false }
+    private func expectBackgroundFollowUp() {
+        if inActiveTurn { notifiedDuringTurn = true }
+        backgroundFollowUpUntil = uptimeProvider() + backgroundFollowUpGrace
+        backgroundFollowUpExpiry?.cancel()
+        let expiry = DispatchWorkItem { [weak self] in self?.onBackgroundFollowUpExpired?() }
+        backgroundFollowUpExpiry = expiry
+        DispatchQueue.main.asyncAfter(deadline: .now() + backgroundFollowUpGrace, execute: expiry)
+    }
+    private func endBackgroundFollowUp() {
+        backgroundFollowUpUntil = nil
+        backgroundFollowUpExpiry?.cancel()
+        backgroundFollowUpExpiry = nil
+    }
+    private func resetBackgroundFollowUp() {
+        endBackgroundFollowUp()
+        notifiedDuringTurn = false
+        backgroundTaskIDs = []
+    }
+    private var settingRequests: [String: (Bool) -> Void] = [:]              // 模型與預設強度的 request_id → 做完通知
+    private var mcpRequests: [String: ([String: Any]?) -> Void] = [:]        // MCP 控制請求的 request_id → 回覆
+    private var peerDeliveryRequests: Set<String> = []                       // set_peer_delivery 的 request_id
+    private var heldDecisionRequests: [String: (holdID: String, decision: String)] = [:]   // decide_held_peer_message 的 request_id → hold_id、決定
+    /// 是否為 Claude CLI 引擎（agy／codex／copilot／mlx／apple 都不是）
+    var isClaudeEngine: Bool {
+        agyModel == nil && codexModel == nil && copilotModel == nil && mlxModel == nil && appleModel == nil
+    }
     /// 開程序時用的模型（nil＝預設）；本機模型另外給連線位址
     var model: String?
     var effort: String?
-    var localEndpoint: LocalModel? { didSet { if let l = localEndpoint, l.token.isEmpty { KeyVault.prefetch(l.secretService) } } }      // 選了就先在背景讀金鑰（授權框不卡主執行緒）
+    var localEndpoint: LocalModel? { didSet { if claudeAccountID == nil, let l = localEndpoint, l.token.isEmpty { KeyVault.prefetch(l.secretService) } } }      // 選了就先在背景讀金鑰（授權框不卡主執行緒）
     /// 不是 nil：這段改跑 agy（Gemini，AgyBridge.swift），值是 agy 的模型名稱
     var agyModel: String?
     private var agy: AgyBridge?
     private var agyCancelled: [String] = []   // ⌃ C／停止 關掉 agy 時正在做的那則：下一個 agy 送第一則時請它忽略
     private var agyRetryWorkItems: [String: DispatchWorkItem] = [:]
     private var agyRetryGenerations: [String: UUID] = [:]
+    private var steeringDrain: ChatDrain?
+    private var steeringWrites: [[String: Any]] = []
     private var agyDeferredUserWrites: [[String: Any]] = []
     private(set) var agyProcessStarts = 0
     /// 不是 nil：這段改跑 codex app-server（ChatGPT，CodexBridge.swift），值是模型名稱
@@ -165,19 +411,16 @@ final class ChatSession {
 
     private var process: Process?
     private var processGroupID: pid_t?
+    /// 針對無法直接走 terminate(reason:) 的管線異常（如 rawWrite 寫入失敗後呼叫 process.terminate()），暫存供 terminationHandler 寫入原因。
+    private var pendingExitReason: ChatTerminationReason?
+    /// 每個 Process 實體只記一筆「程序結束」EventLog，避免舊程序晚到影響新程序紀錄。
+    private var loggedExitProcesses = Set<ObjectIdentifier>()
+    private var loggedExitProcessOrder: [ObjectIdentifier] = []
+    private var loggedExitPIDs = Set<Int32>()
+    private var loggedExitPIDOrder: [Int32] = []
+    private var exitLoggedForInProcessRun = false
     /// terminate() 送出 SIGTERM、還沒確認結束的舊程序樹（只在主執行緒動）
     private var draining: [ChatDrain] = []
-    private var lidInterruptForceKillOccurredStored = false
-    var lidInterruptForceKillOccurred: Bool {
-        lidInterruptForceKillOccurredStored || draining.contains(where: { $0.didForceKillForLidInterrupt })
-    }
-    var isDrainingForLidInterrupt: Bool { draining.contains(where: { $0.isAlive }) }
-    @discardableResult
-    func forceKillDrainingForLidInterrupt() -> Bool {
-        let alive = draining.filter { $0.isAlive }
-        alive.forEach { $0.sendKill() }
-        return !alive.isEmpty
-    }
     /// 開新程序前確認舊的真的結束（同一個 session 的 --resume 不能兩個同時寫 jsonl）。
     /// 正常情況 SIGTERM 後幾十毫秒就沒了；最壞（舊程序不理 SIGTERM）最多卡 1 秒，之後直接 SIGKILL 再等最多 1 秒
     private func awaitOldProcesses() {
@@ -204,12 +447,30 @@ final class ChatSession {
     private var buffer = Data()
     private var stderrTail = ""
     private var pending: Set<String> = []          // 還沒回答的權限詢問
+    private var heldPeerMessages: Set<String> = [] // 還沒核准／拒絕的跨聊天室保留訊息（peer_message_hold）
+    var hasActiveClaudeTurn: Bool { inActiveTurn }
+    // 新回合可能直接進入權限等待，不能只看狀態列的 working。
+    private var inActiveTurn = false {
+        didSet {
+            if inActiveTurn, shutdownState == .stopped { shutdownState = .working }
+        }
+    }
     private var restartForEffortWhenIdle = false
+    /// 角色說明等啟動參數變更時，若總指揮正在忙則記下「待重啟」，等下一次閒置或下一則訊息送出前重開一次。
+    private(set) var pendingSettingRestart = false
+    /// 外部忙碌檢查（如 `!` 指令或背景任務仍在跑）；回傳 false 時延後設定重啟。
+    var canRestartForSettingChangeProvider: (() -> Bool)?
     private(set) var status: ChatStatus = .idle {
         didSet {
             guard status != oldValue else { return }
             if status == .idle, restartForEffortWhenIdle {
                 restartForEffortWhenIdle = false
+                if agy != nil, let pendingMode = pendingPermissionMode {
+                    permissionMode = pendingMode
+                    pendingPermissionMode = nil
+                    onPendingPermissionMode?(nil)
+                    onPermissionMode?(pendingMode)
+                }
                 restartAgyIfIdle()
             }
             onStatus?(status)
@@ -234,10 +495,10 @@ final class ChatSession {
         self.directory = directory
     }
 
-    var isRunning: Bool { process?.isRunning == true || mlx != nil || apple != nil }
+    var isRunning: Bool { isRunningForTest ?? (steeringDrain != nil || process?.isRunning == true || mlx != nil || apple != nil) }
 
     /// ~/Library/Logs/codenv/<時間>-<聊天室>.log；順便刪掉 3 天前的
-    static let debugLogDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/codenv")
+    static let debugLogDir = ClaudeTestRoots.state?.appendingPathComponent("logs") ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/codenv")
     static func debugLogPath(name: String) -> String? {
         let fm = FileManager.default
         try? fm.createDirectory(at: debugLogDir, withIntermediateDirectories: true)
@@ -261,25 +522,57 @@ final class ChatSession {
         return "請勿直接修改 ~/.claude/projects/*/memory/**（包括透過 Bash）；要記的事寫到 ~/Library/Application Support/codenv/memory-drafts/\(safeName).md，由總指揮或每晚做夢合併。"
     }
 
+    /// 跨聊天室回信失敗時改用對方名字重送的提示（加進啟動系統提示，方便在休眠回收後靠名字 prewake 叫醒）
+    static let replyFallbackPromptNote = "用回信地址傳訊失敗時，改用對方名字（訊息的 from-name）重送。"
+
     /// Claude `--settings` JSON：每段聊天室使用自己的檔案，避免總指揮與子聊天室啟動時互相覆蓋設定。
-    /// compact-guard hooks 與 permissions.deny 都是附加設定；Claude Code 會跟其他設定來源合併陣列。
-    static func claudeSettingsPath(conversationID: String, compactGuard: Bool, protectSharedMemory: Bool) -> String? {
+    /// compact-guard hooks、sendmessage-prewake hooks 與 permissions.deny 都是附加設定；Claude Code 會跟其他設定來源合併陣列。
+    static func claudeSettingsPath(
+        conversationID: String,
+        compactGuard: Bool,
+        protectSharedMemory: Bool,
+        sendMessagePrewake: Bool = true,
+        toolPath: (String) -> String? = { CLITools.path($0) },
+        directory: URL? = nil,
+        inline: Bool = false,
+        soloOverlay: [String: Any]? = nil
+    ) -> String? {
         var settings: [String: Any] = [:]
-        if compactGuard, let script = CLITools.path("compact-guard.py") {
-            let q = "'" + script.replacingOccurrences(of: "'", with: "'\\''") + "'"
-            settings["hooks"] = [
-                "PreCompact": [["hooks": [["type": "command", "command": "/usr/bin/python3 \(q) pre-compact"]]]],
-                "SessionStart": [["matcher": "compact", "hooks": [["type": "command", "command": "/usr/bin/python3 \(q) session-start"]]]]
-            ]
+        var hooks: [String: Any] = [:]
+        let shellQuote = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        if compactGuard, let script = toolPath("compact-guard.py") {
+            let q = shellQuote(script)
+            hooks["PreCompact"] = [["hooks": [["type": "command", "command": "/usr/bin/python3 \(q) pre-compact"]]]]
+            hooks["SessionStart"] = [["matcher": "compact", "hooks": [["type": "command", "command": "/usr/bin/python3 \(q) session-start"]]]]
+        }
+        if sendMessagePrewake, let script = toolPath("sendmessage-prewake.py") {
+            let q = shellQuote(script)
+            let prewakeHooks: [[String: Any]] = [[
+                "matcher": "SendMessage",
+                "hooks": [[
+                    "type": "command",
+                    "command": "/usr/bin/python3 \(q)",
+                    "timeout": 30
+                ] as [String: Any]]
+            ]]
+            hooks["PreToolUse"] = prewakeHooks
+        }
+        if !hooks.isEmpty {
+            settings["hooks"] = hooks
         }
         if protectSharedMemory {
             settings["permissions"] = ["deny": sharedMemoryWriteDenyRules]
         }
+        if let soloOverlay, !soloOverlay.isEmpty {
+            settings = ClaudeEnvironment.mergeSettings(settings, overlay: soloOverlay)
+        }
         guard !settings.isEmpty,
+              JSONSerialization.isValidJSONObject(settings),
               let data = try? JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys]) else { return nil }
 
+        if inline { return String(decoding: data, as: UTF8.self) }
         let safeID = String(conversationID.map { $0.isLetter || $0.isNumber || $0 == "-" ? $0 : "_" }.prefix(80))
-        let dir = Transcripts.dir.deletingLastPathComponent().appendingPathComponent("claude-settings", isDirectory: true)
+        let dir = directory ?? Transcripts.dir.deletingLastPathComponent().appendingPathComponent("claude-settings", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let file = dir.appendingPathComponent("\(safeID.isEmpty ? UUID().uuidString : safeID).json")
@@ -306,8 +599,276 @@ final class ChatSession {
         "對話 \(String(claudeSession.uuidString.prefix(8).uppercased()))（\(modelCategory)）"
     }
 
+    /// 事件紀錄專用的聊天室 id 來源：優先使用 codenv 聊天室 id（conversationTag），未設定時退回 claudeSession。
+    private var chatIDSource: String {
+        if let tag = conversationTag, !tag.isEmpty { return tag }
+        return claudeSession.uuidString
+    }
+
+    /// 聊天室 id 前 8 碼（大寫）；絕不含聊天室標題。
+    var chatIDShort: String {
+        String(chatIDSource.prefix(8).uppercased())
+    }
+
+    /// 格式化單筆聊天程序結束事件紀錄（含聊天室 id 前 8 碼、引擎、pid、原因；絕不含標題）。
+    static func formatProcessExitLog(chatID: String, engine: String, pid: Int32?, reason: String) -> String {
+        let shortID = String(chatID.prefix(8).uppercased())
+        let pidText = pid.map { "\($0)" } ?? "-"
+        return "對話 \(shortID)（\(engine)）：程序結束（pid \(pidText)，原因：\(reason)）"
+    }
+
+    /// 由程序自行退出或訊號終止組出結束原因字串（含結束碼／訊號碼）。
+    static func naturalExitReason(
+        pendingReason: ChatTerminationReason?,
+        terminationReason: Process.TerminationReason,
+        terminationStatus: Int32
+    ) -> String {
+        if let pendingReason {
+            return "\(pendingReason.rawValue)（代碼 \(terminationStatus)）"
+        }
+        switch terminationReason {
+        case .uncaughtSignal:
+            return "外部訊號終止（訊號 \(terminationStatus)）"
+        case .exit:
+            return terminationStatus == 0
+                ? "程序自行結束（代碼 0）"
+                : "程序異常結束（代碼 \(terminationStatus)）"
+        @unknown default:
+            return "程序結束（代碼 \(terminationStatus)）"
+        }
+    }
+
+    private func recordLoggedExitProcess(_ id: ObjectIdentifier) {
+        if loggedExitProcesses.insert(id).inserted {
+            loggedExitProcessOrder.append(id)
+            while loggedExitProcessOrder.count > 64 {
+                let evicted = loggedExitProcessOrder.removeFirst()
+                loggedExitProcesses.remove(evicted)
+            }
+        }
+    }
+
+    private func recordLoggedExitPID(_ pid: Int32) {
+        if loggedExitPIDs.insert(pid).inserted {
+            loggedExitPIDOrder.append(pid)
+            while loggedExitPIDOrder.count > 64 {
+                let evicted = loggedExitPIDOrder.removeFirst()
+                loggedExitPIDs.remove(evicted)
+            }
+        }
+    }
+
+    /// 同一次程序生命週期僅寫入一筆結束紀錄（綁定 Process 物件或 pid，避免舊程序 handler 抑制新程序）。
+    func logProcessExitOnce(process proc: Process? = nil, pid: Int32?, reason: String) {
+        if let proc {
+            let key = ObjectIdentifier(proc)
+            guard !loggedExitProcesses.contains(key) else { return }
+            recordLoggedExitProcess(key)
+            if let pid, pid > 0 { recordLoggedExitPID(pid) }
+        } else if let pid {
+            guard !loggedExitPIDs.contains(pid) else { return }
+            recordLoggedExitPID(pid)
+        } else {
+            guard !exitLoggedForInProcessRun else { return }
+            exitLoggedForInProcessRun = true
+        }
+        EventLog.log("聊天程序", Self.formatProcessExitLog(chatID: chatIDSource, engine: modelCategory, pid: pid, reason: reason))
+    }
+
+    /// 只在 `self.process === proc` 時清除 pendingExitReason 並寫入單筆結束紀錄（供 terminationHandler 與測試使用）。
+    @discardableResult
+    func handleProcessTerminationLogIfCurrent(process proc: Process, pid: Int32, reason: String) -> Bool {
+        guard self.process === proc else { return false }
+        pendingExitReason = nil
+        logProcessExitOnce(process: proc, pid: pid, reason: reason)
+        return true
+    }
+
+    /// 開始新一次程序／內建引擎執行前重置單筆結束紀錄防護。
+    func resetExitLogGuardForNewRun(for proc: Process? = nil) {
+        pendingExitReason = nil
+        if let proc {
+            loggedExitProcesses.remove(ObjectIdentifier(proc))
+            if proc.processIdentifier > 0 {
+                loggedExitPIDs.remove(proc.processIdentifier)
+            }
+        } else {
+            exitLoggedForInProcessRun = false
+        }
+    }
+
+    func attachBusyAgyForTest(_ bridge: AgyBridge) {
+        agy = bridge
+        status = .working
+    }
+
+    /// 僅供單元測試不啟動外部程序時綁定當前 `Process` 物件。
+    func attachProcessForTest(_ proc: Process?) {
+        process = proc
+    }
+
     /// 這段對話在 ~/.claude/projects 底下的紀錄檔
+    static func accountSettings(
+        soloOverlay: [String: Any]? = nil,
+        toolPath: (String) -> String? = { CLITools.path($0) }
+    ) -> String? {
+        claudeSettingsPath(conversationID: "", compactGuard: Prefs.shared.compactGuard,
+                           protectSharedMemory: Prefs.shared.childMemoryWriteGuard,
+                           sendMessagePrewake: false, toolPath: toolPath, inline: true,
+                           soloOverlay: soloOverlay)
+    }
+
+    static func claudeMcpArguments(mcp: McpMode, extra: [String], soloPlan: SoloExperiment.ClaudePlan) -> [String] {
+        var out: [String] = []
+        if !extra.contains("--mcp-config"), !extra.contains("--strict-mcp-config") { out += mcp.arguments }
+        out += soloPlan.mcpConfigArgs
+        return out
+    }
+
+    static func claudeModelArguments(
+        localEndpoint: LocalModel?,
+        storedModel: String?,
+        soloPlan: SoloExperiment.ClaudePlan
+    ) -> [String] {
+        if soloPlan.isActive { return soloPlan.modelArgs }
+        if let local = localEndpoint { return ["--model", local.model] }
+        if let storedModel { return ["--model", storedModel] }
+        return []
+    }
+
+    struct ClaudeSoloLaunch {
+        let soloPlan: SoloExperiment.ClaudePlan
+        let settingsArg: String?
+        let mcpArgs: [String]
+        let modelArgs: [String]
+        let extraArgs: [String]
+        let shouldAddDefaultAppendSystemPrompt: Bool
+        let cbmPromptEnabled: Bool
+    }
+
+    static func extraHasSettings(_ extra: [String], matchEqualsForm: Bool) -> Bool {
+        if matchEqualsForm {
+            return extra.contains { $0 == "--settings" || $0.hasPrefix("--settings=") }
+        }
+        return extra.contains("--settings")
+    }
+
+    static func extraHasAppendSystemPrompt(_ extra: [String], matchEqualsForm: Bool) -> Bool {
+        if matchEqualsForm {
+            return extra.contains { $0 == "--append-system-prompt" || $0.hasPrefix("--append-system-prompt=") }
+        }
+        return extra.contains("--append-system-prompt")
+    }
+
+    /// extra 自帶 `--append-system-prompt` 時，cbm 有載入就把 cbm 提示併進既有那一個值，不新增第二個互相覆蓋的旗標。
+    static func claudeExtraWithSoloCbmPrompt(_ extra: [String], soloCbmEnabled: Bool) -> [String] {
+        guard soloCbmEnabled else { return extra }
+        var out = extra
+        let note = SoloExperiment.cbmPromptNote
+        guard let idx = out.lastIndex(where: { $0 == "--append-system-prompt" || $0.hasPrefix("--append-system-prompt=") }) else {
+            return out
+        }
+        if out[idx] == "--append-system-prompt" {
+            if idx + 1 < out.count {
+                let current = out[idx + 1]
+                if !current.contains(note) {
+                    out[idx + 1] = current.isEmpty ? note : "\(current)\n\n\(note)"
+                }
+            } else {
+                out.append(note)
+            }
+        } else {
+            let prefix = "--append-system-prompt="
+            let current = String(out[idx].dropFirst(prefix.count))
+            if !current.contains(note) {
+                out[idx] = prefix + (current.isEmpty ? note : "\(current)\n\n\(note)")
+            }
+        }
+        return out
+    }
+
+    static func prepareClaudeSoloLaunch(
+        accountEnvironment: ClaudeEnvironment?,
+        mcp: McpMode,
+        localEndpoint: LocalModel?,
+        storedModel: String?,
+        extra: [String],
+        soloPlan: SoloExperiment.ClaudePlan,
+        makeAccountSettings: ([String: Any]?) -> String?,
+        makeDefaultSettingsPath: ([String: Any]?) -> String?
+    ) -> ClaudeSoloLaunch? {
+        let needsSoloSettings = soloPlan.isActive && (soloPlan.settingsOverlay != nil || soloPlan.rtkEnabled || soloPlan.cbmEnabled)
+        let extraHasSettings = Self.extraHasSettings(extra, matchEqualsForm: soloPlan.isActive)
+        var effectivePlan = soloPlan
+        let settingsArg: String?
+
+        if let env = accountEnvironment {
+            if needsSoloSettings {
+                if let overlay = soloPlan.settingsOverlay,
+                   let baseWithOverlay = makeAccountSettings(overlay),
+                   let json = try? env.protectedSettings(baseWithOverlay) {
+                    settingsArg = json
+                } else {
+                    effectivePlan = soloPlan.withoutTools
+                    guard let fallbackJSON = try? env.protectedSettings(makeAccountSettings(nil)) else { return nil }
+                    settingsArg = fallbackJSON
+                }
+            } else {
+                guard let json = try? env.protectedSettings(makeAccountSettings(nil)) else { return nil }
+                settingsArg = json
+            }
+        } else if !extraHasSettings {
+            if needsSoloSettings {
+                if let overlay = soloPlan.settingsOverlay,
+                   let path = makeDefaultSettingsPath(overlay) {
+                    settingsArg = path
+                } else {
+                    effectivePlan = soloPlan.withoutTools
+                    settingsArg = makeDefaultSettingsPath(nil)
+                }
+            } else {
+                settingsArg = makeDefaultSettingsPath(nil)
+            }
+        } else {
+            if needsSoloSettings {
+                effectivePlan = soloPlan.withoutTools
+            }
+            settingsArg = nil
+        }
+
+        let hasExtraPrompt = extraHasAppendSystemPrompt(extra, matchEqualsForm: effectivePlan.isActive)
+        let cbmPromptEnabled = effectivePlan.isActive && effectivePlan.cbmEnabled
+        let effectiveExtra = claudeExtraWithSoloCbmPrompt(extra, soloCbmEnabled: cbmPromptEnabled)
+        return ClaudeSoloLaunch(
+            soloPlan: effectivePlan,
+            settingsArg: settingsArg,
+            mcpArgs: claudeMcpArguments(mcp: mcp, extra: extra, soloPlan: effectivePlan),
+            modelArgs: claudeModelArguments(localEndpoint: localEndpoint, storedModel: storedModel, soloPlan: effectivePlan),
+            extraArgs: effectiveExtra,
+            shouldAddDefaultAppendSystemPrompt: !hasExtraPrompt,
+            cbmPromptEnabled: cbmPromptEnabled
+        )
+    }
+
+    static func applySoloEnvironment(to env: inout [String: String], soloPlan: SoloExperiment.ClaudePlan) {
+        for (k, v) in soloPlan.extraEnv { env[k] = v }
+    }
+
+    static func claudeSpawnCommand(exe: String, args: [String], prependPath: String?) -> String {
+        let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let execPart = "exec \(exe) \(args.map(q).joined(separator: " "))"
+        if let prependPath, !prependPath.isEmpty {
+            return "export PATH=\(q(prependPath)):\"$PATH\"; \(execPart)"
+        }
+        return execPart
+    }
+
     var transcriptURL: URL? {
+        if claudeAccountID != nil {
+            guard let id = accountConversationID, let store = accountStore, let c = store.conversation(id),
+                  c.claudeAccountID == claudeAccountID else { return nil }
+            return try? store.accountTranscript(c)
+        }
         if codexModel != nil { return CodexBridge.transcript(for: claudeSession) }
         if copilotModel != nil { return CopilotBridge.transcript(for: claudeSession) }
         if mlxModel != nil { return LocalBridge.transcript(for: claudeSession) }
@@ -317,6 +878,10 @@ final class ChatSession {
 
     /// 這段對話用過的每一家的紀錄檔（換過模型就有好幾份），目前這家排第一、其他照最後修改時間新到舊；名字給分隔線用
     var allTranscripts: [(url: URL, name: String)] {
+        if claudeAccountID != nil {
+            guard let url = transcriptURL else { return [] }
+            return [(url, Self.claudeModelName(url) ?? "Claude")]
+        }
         let claude = Store.claudeTranscript(claudeSession, path: directory)
         let all: [(URL, String)] = [(claude, Self.claudeModelName(claude) ?? "Claude"), (AgyBridge.transcript(for: claudeSession), "Gemini（agy）"),
                                     (CodexBridge.transcript(for: claudeSession), "ChatGPT"), (CopilotBridge.transcript(for: claudeSession), "Copilot"),
@@ -350,9 +915,52 @@ final class ChatSession {
 
     @discardableResult
     func start() -> Bool {
-        if isRunning, agy?.requiresRestart == true { terminate() }
-        guard !isRunning else { return input != nil || mlx != nil || apple != nil }
+        // wake、touch 與預熱入口只允許預設帳號。新帳號由實際送出啟動。
+        guard claudeAccountID == nil else { return false }
+        return startForDelivery()
+    }
+
+    private func startForDelivery() -> Bool {
+        if let cid = accountConversationID, let c = accountStore?.conversation(cid),
+           c.claudeAccountID != claudeAccountID { return false }
+        if let id = claudeAccountID {
+            do { try prepareAccount(id) }
+            catch {
+                if let block = error as? ClaudeBlock, block.pendingProbe || block.keepRunning {
+                    onOutboxError?(block.errorDescription ?? "正在確認登入狀態")
+                    return false
+                }
+                if isRunning { terminate() }
+                emit(["type": "result", "is_error": true, "result": (error as? ClaudeBlock)?.errorDescription ?? "帳號檢查失敗"])
+                return false
+            }
+        } else {
+            accountEnvironment = nil
+        }
+        if steeringDrain != nil { return true } // 新訊息先收進 steeringWrites
+        if isRunning, agy?.requiresRestart == true { terminate(reason: .agyErrorRestart) }
+        if pendingSettingRestart { _ = restartForSettingChangeIfIdle(deferIfBusy: false) }
+        guard !isRunning else { return input != nil || mlx != nil || apple != nil || (isRunningForTest == true && outgoingWriteForTest != nil) }
         awaitOldProcesses()
+        let started = startNewProcess()
+        if !started { recordLaunchMode(nil) }
+        return started
+    }
+
+    private func startNewProcess() -> Bool {
+        if let fake = fakeAgyForTest, let model = agyModel {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = [fake.script.path] + AgyBridge.arguments(model: model, mode: nil, conversation: agyConversation)
+            p.currentDirectoryURL = fake.script.deletingLastPathComponent()
+            p.environment = ["PATH": "/usr/bin:/bin", "CODENV_COMPACT_DIR": directory]
+            let bridge = AgyBridge(session: claudeSession, model: model, transcriptURL: fake.transcript)
+            bridge.cancelled = agyCancelled
+            agyCancelled = []
+            return launch(p, bridge: bridge)
+        }
+        let generalDefault = Prefs.shared.permissionMode
+        recordLaunchMode(permissionMode ?? PermissionMode.effectiveGeneralDefault(generalDefault))
         // 沙盒只包得住 Claude：換成 Gemini、ChatGPT、Copilot、本機、Apple 時不要假裝有包（agy Sonnet 11/6）
         if sandboxed, agyModel != nil || codexModel != nil || copilotModel != nil || mlxModel != nil || appleModel != nil {
             emit(["type": "result", "subtype": "error_during_execution", "is_error": true, "result": L("沙盒目前只支援 Claude 模型。換回 Claude，或右鍵關掉「在沙盒裡跑」")])
@@ -361,6 +969,9 @@ final class ChatSession {
         let id = claudeSession.uuidString.lowercased()
         announcedName = nil      // 新的程序還沒聽過名字（Claude 下面用系統提示帶；其他家等第一則訊息附）
         announcedUnattended = false
+        pendingSettingRestart = false
+        currentTurnSawRateLimit = false
+        currentTurnSawApiError = false
         // Gemini（agy）：另一套參數，沒有 --name、--debug-file、Artifact 這些 claude 才認得的
         if let m = agyModel {
             let effectiveModel = AgyBridge.carbonModel(forLegacyArgon: m) ?? m
@@ -369,7 +980,7 @@ final class ChatSession {
             if effectiveEffort != effort { effort = effectiveEffort }
             let run = AgyBridge.resolve(effectiveModel, effort: effectiveEffort)
             let args = AgyBridge.arguments(model: run, mode: permissionMode ?? Prefs.shared.permissionMode,
-                                           conversation: AgyBridge.conversation(for: claudeSession))
+                                           conversation: agyConversation)
             // 系統說沒網路就先不開 agy（不然它會開瀏覽器登入頁）；只看已知狀態，不卡主執行緒。ChatPane 送出前已經擋過一次
             guard AgyBridge.enabled else { onExit?(-1, L("agy 功能是關著的（設定 ⌘ , → 對話 → agy）。打開前會先請你看一段 Google 的條款說明。")); return false }
             guard AgyBridge.canLaunchInCurrentInstance else {
@@ -405,6 +1016,7 @@ final class ChatSession {
             b.effort = effort
             b.send = { [weak self] in self?.rawWrite($0) }
             b.emit = { [weak self] in self?.emit($0) }
+            b.onStartupFailure = { [weak self] in self?.terminate(reason: .other) }
             if spawn(CodexBridge.executable, ["app-server"], env: [:], bridge: nil) {
                 codex = b
                 b.start()
@@ -416,23 +1028,31 @@ final class ChatSession {
                 return false
             }
         }
-        // 本機模型（MLX）：沒有程序，LocalBridge 自己發 HTTP、自己做工具
+        // 本機模型（MLX 或外部 OpenAI 相容伺服器）：沒有程序，LocalBridge 自己發 HTTP、自己做工具（外部模型不帶工具）
         if let m = mlxModel {
-            guard let selected = LocalBridge.resolveAvailableModel(m) else {
-                emit(["type": "result", "subtype": "error_during_execution", "is_error": true,
-                      "result": L("本機沒有可啟動的快取模型")])
-                return false
+            let effectiveID: String
+            if ExternalModelServer.isExternalModelID(m) {
+                // 外部伺服器模型不查 mlx 快取，不在清單時亦保留原 id 不自動換
+                effectiveID = m
+            } else {
+                guard let selected = LocalBridge.resolveAvailableModel(m) else {
+                    emit(["type": "result", "subtype": "error_during_execution", "is_error": true,
+                          "result": L("本機沒有可啟動的快取模型")])
+                    return false
+                }
+                if selected.id != m {
+                    mlxModel = selected.id
+                    EventLog.log("本機模型", "\(convTag)：\(LocalBridge.name(m)) 不在可用快取，改用 \(selected.name)")
+                }
+                effectiveID = selected.id
             }
-            if selected.id != m {
-                mlxModel = selected.id
-                EventLog.log("本機模型", "\(convTag)：\(LocalBridge.name(m)) 不在可用快取，改用 \(selected.name)")
-            }
-            let b = LocalBridge(session: claudeSession, directory: directory, model: selected.id)
+            let b = LocalBridge(session: claudeSession, directory: directory, model: effectiveID)
             b.mode = permissionMode ?? Prefs.shared.permissionMode
             b.effort = effort
             b.chatName = { [weak self] in self?.nameProvider?() }
             b.emit = { [weak self] in self?.emit($0) }
             mlx = b
+            resetExitLogGuardForNewRun()
             b.start()
             EventLog.log("聊天程序", "\(convTag)：已啟動")
             return true
@@ -443,6 +1063,7 @@ final class ChatSession {
             b.chatName = { [weak self] in self?.nameProvider?() }
             b.emit = { [weak self] in self?.emit($0) }
             apple = b
+            resetExitLogGuardForNewRun()
             b.start()
             EventLog.log("聊天程序", "\(convTag)：已啟動")
             return true
@@ -458,6 +1079,7 @@ final class ChatSession {
             b.mode = permissionMode ?? Prefs.shared.permissionMode
             b.send = { [weak self] in self?.rawWrite($0) }
             b.emit = { [weak self] in self?.emit($0) }
+            b.onStartupFailure = { [weak self] in self?.terminate(reason: .other) }
             if spawn(CopilotBridge.executable, CopilotBridge.arguments(model: m, effort: effort), env: [:], bridge: nil) {
                 copilot = b
                 b.start()
@@ -469,15 +1091,44 @@ final class ChatSession {
                 return false
             }
         }
+        let extra = Self.claudeExtraArguments(Self.extraArgs, permissionMode: permissionMode)
+        let rawSoloPlan = SoloExperiment.buildClaudePlan(
+            isCommander: isCommanderChatProvider?() ?? false,
+            isSoloMode: isSoloCommanderProvider?() ?? false,
+            hasLocalEndpoint: localEndpoint != nil,
+            extraArgs: extra,
+            conversationID: conversationTag ?? id,
+            workingDirectory: directory
+        )
+        let protectsSharedMemory = Prefs.shared.childMemoryWriteGuard && !(isCommanderChatProvider?() ?? false)
+        let mcp = mcpProvider?() ?? .full
+        guard let launch = Self.prepareClaudeSoloLaunch(
+            accountEnvironment: accountEnvironment,
+            mcp: mcp,
+            localEndpoint: localEndpoint,
+            storedModel: model,
+            extra: extra,
+            soloPlan: rawSoloPlan,
+            makeAccountSettings: { Self.accountSettings(soloOverlay: $0) },
+            makeDefaultSettingsPath: { overlay in
+                Self.claudeSettingsPath(
+                    conversationID: conversationTag ?? id,
+                    compactGuard: Prefs.shared.compactGuard && localEndpoint == nil,
+                    protectSharedMemory: protectsSharedMemory,
+                    sendMessagePrewake: localEndpoint == nil,
+                    soloOverlay: overlay
+                )
+            }
+        ) else { return false }
+        let soloPlan = launch.soloPlan
         var args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json",
                     "--include-partial-messages", "--verbose", "--permission-prompt-tool", "stdio",
                     "--replay-user-messages"]   // Claude 真的讀進訊息時會回送一份：排隊中的訊息靠這個知道什麼時候被讀到
         let suggest = Prefs.shared.promptSuggestions && localEndpoint == nil
         if suggest { args += ["--prompt-suggestions"] }
-        let mcp = mcpProvider?() ?? .full
-        if Prefs.shared.claudeInChrome, localEndpoint == nil, mcp.allowsChrome, !Self.extraArgs.contains("--no-chrome") { args += ["--chrome"] }
-        // 精簡／不載入 MCP：測試用 --chat-args 自己給了 MCP 參數就不再加
-        if !Self.extraArgs.contains("--mcp-config"), !Self.extraArgs.contains("--strict-mcp-config") { args += mcp.arguments }
+        if Prefs.shared.claudeInChrome, localEndpoint == nil, mcp.allowsChrome, !extra.contains("--no-chrome") { args += ["--chrome"] }
+        // 精簡／不載入 MCP：測試用 --chat-args 自己給了 MCP 參數就不再加；單聊天室實驗另加 cbm --mcp-config
+        args += launch.mcpArgs
         // 接手：新的 id 等程序真的開起來才記下（開不起來就還是原本那段，下次再試）
         var forked: UUID?
         if let old = forkFrom {
@@ -485,40 +1136,55 @@ final class ChatSession {
             args += ["--session-id", new.uuidString.lowercased(), "--fork-session", "--resume", old.uuidString.lowercased()]
             forked = new
         } else {
-            let resume = Store.claudeHasSession(claudeSession, path: directory)
+            let resume = claudeAccountID != nil ? accountResume : Store.claudeHasSession(claudeSession, path: directory)
+            if !resume, claudeAccountID == nil, let cid = accountConversationID,
+               let c = accountStore?.conversation(cid), c.claudeSession == claudeSession,
+               c.claudeHistoryExpected == true {
+                onOutboxError?("切回預設帳號的歷史已遺失，已停止開新對話")
+                return false
+            }
             args += resume ? ["--resume", id] : ["--session-id", id]
         }
-        if let local = localEndpoint { args += ["--model", local.model] }
-        else if let model { args += ["--model", model] }
+        args += launch.modelArgs
         if let effort, Effort.order.contains(effort) { args += ["--effort", effort] }
         let shownName = nameProvider?()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !shownName.isEmpty, !Self.extraArgs.contains("--name") { args += ["--name", shownName] }
+        if !shownName.isEmpty, !extra.contains("--name") { args += ["--name", shownName] }
         // 名字也放進系統提示（不進紀錄檔、不會出現在泡泡）：--resume 也每次重帶；改名後改在下一則訊息附一行
         let role = roleProvider?()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let protectsSharedMemory = Prefs.shared.childMemoryWriteGuard && !(isCommanderChatProvider?() ?? false)
-        if !Self.extraArgs.contains("--append-system-prompt") {
-            var notes = [shownName.isEmpty ? "" : Self.nameNote(shownName, topic: currentTopic), role].filter { !$0.isEmpty }
-            if protectsSharedMemory { notes.append(Self.memoryDraftInstruction(for: shownName)) }
+        if launch.shouldAddDefaultAppendSystemPrompt {
             let unattendedCtrl = UnattendedModeController.shared
-            notes.append(UnattendedModeStore.startupSystemPromptNote(mode: unattendedCtrl.mode, stateFilePath: unattendedCtrl.stateFile.path))
-            let note = notes.joined(separator: "\n\n")
+            let note = Self.appendSystemPromptText(
+                shownName: shownName,
+                topic: currentTopic,
+                role: role,
+                protectsSharedMemory: protectsSharedMemory,
+                unattendedNote: UnattendedModeStore.startupSystemPromptNote(mode: unattendedCtrl.mode, stateFilePath: unattendedCtrl.stateFile.path),
+                soloCbmEnabled: launch.cbmPromptEnabled
+            )
             args += ["--append-system-prompt", note]
             announcedUnattended = true
             if !shownName.isEmpty { announcedName = Self.nameKey(shownName, currentTopic) }
         }
         // 除錯紀錄（設定裡打開）：一個 claude 一個檔，查 MCP 斷線等問題用
-        if Prefs.shared.claudeDebugLog, !Self.extraArgs.contains("--debug-file"), let f = Self.debugLogPath(name: shownName.isEmpty ? String(id.prefix(8)) : shownName) {
+        if claudeAccountID == nil, Prefs.shared.claudeDebugLog, !extra.contains("--debug-file"), let f = Self.debugLogPath(name: shownName.isEmpty ? String(id.prefix(8)) : shownName) {
             args += ["--debug-file", f]
         }
-        args += Self.claudePermissionArguments(permissionMode: permissionMode, generalDefault: Prefs.shared.permissionMode, extraArgs: Self.extraArgs)
-        // 每段對話獨立帶 --settings：compact-guard hooks、本聊天室的共用記憶限制，或兩者皆有。
-        if !Self.extraArgs.contains("--settings"),
-           let s = Self.claudeSettingsPath(conversationID: conversationTag ?? id,
-                                          compactGuard: Prefs.shared.compactGuard && localEndpoint == nil,
-                                          protectSharedMemory: protectsSharedMemory) {
-            args += ["--settings", s]
+        if permissionMode == nil {
+            let flags = extra.indices.filter { extra[$0] == "--permission-mode" || extra[$0].hasPrefix("--permission-mode=") }
+            if let i = flags.first {
+                // 重複或缺值時無法判定實際模式，保留無法排名的值，禁止自動補送。
+                let mode = extra[i] == "--permission-mode"
+                    ? (i + 1 < extra.count ? extra[i + 1] : "")
+                    : String(extra[i].dropFirst("--permission-mode=".count))
+                recordLaunchMode(flags.count == 1 ? mode : "")
+            }
         }
-        args += Self.extraArgs
+        args += Self.claudePermissionArguments(permissionMode: permissionMode, generalDefault: generalDefault, extraArgs: extra)
+        // 每段對話獨立帶 --settings：compact-guard hooks、sendmessage-prewake hooks、本聊天室的共用記憶限制、單聊天室實驗配件，或合併。
+        if let settingsArg = launch.settingsArg {
+            args += ["--settings", settingsArg]
+        }
+        args += launch.extraArgs
         var env: [String: String] = [:]
         if let local = localEndpoint {
             // 位址不合規定（http 連到非本機）：不啟動，金鑰和對話不會明文送出去（設定頁的紅字說明原因）
@@ -556,6 +1222,7 @@ final class ChatSession {
         if Prefs.shared.artifacts, localEndpoint == nil { env["CLAUDE_CODE_ARTIFACT"] = "1" }
         // 自動壓縮的門檻（⌘ , 對話頁「自動壓縮上下文」；要能自己調，預設 640K）
         env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = String(Prefs.shared.cloudCompactTokens)
+        Self.applySoloEnvironment(to: &env, soloPlan: soloPlan)
         // 沙盒：nono 擋掉鑰匙圈，登入權杖由這裡（沙盒外）取出、用環境變數帶進去
         var wrap: [String]? = nil
         // 本機模型（自己的伺服器）不包沙盒：不要假裝有包，直接說
@@ -585,7 +1252,7 @@ final class ChatSession {
             }
         }
         pendingName = nil
-        guard spawn("claude", args, env: env, bridge: nil, wrap: wrap) else {
+        guard spawn("claude", args, env: env, bridge: nil, wrap: wrap, prependPath: soloPlan.prependPath) else {
             EventLog.log("聊天程序", "\(convTag)：啟動失敗")
             return false
         }
@@ -596,6 +1263,7 @@ final class ChatSession {
         }
         // initialize 寫入成功代表 Claude 真的接受控制，才記已啟動；失敗就記啟動失敗加代碼
         if write(["type": "control_request", "request_id": UUID().uuidString, "request": ["subtype": "initialize"]]) {
+            setPeerDeliveryShowsHeldMessages()
             let pIdentifier = process?.processIdentifier ?? 0
             EventLog.log("聊天程序", "\(convTag)：已啟動（pid \(pIdentifier)）")
             return true
@@ -607,14 +1275,14 @@ final class ChatSession {
     }
 
     /// 開程序：用登入 shell 找（PATH 跟平常一樣），exec 之後就是 claude（或 agy）本人。env 是要另外加的
-    private func spawn(_ command: String, _ args: [String], env extra: [String: String], bridge: AgyBridge?, wrap: [String]? = nil) -> Bool {
+    private func spawn(_ command: String, _ args: [String], env extra: [String: String], bridge: AgyBridge?, wrap: [String]? = nil, prependPath: String? = nil) -> Bool {
         let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         // 測試（--state-dir 才有用）：--chat-claude <路徑> 把聊天室的 claude 換成假的，看它收到什麼
         var exe = command == "claude" ? (Self.testClaude.map(q) ?? command) : q(command)
         if let wrap { exe = wrap.map(q).joined(separator: " ") + " " + exe }
-        p.arguments = ["-l", "-c", "exec \(exe) \(args.map(q).joined(separator: " "))"]
+        p.arguments = ["-l", "-c", Self.claudeSpawnCommand(exe: exe, args: args, prependPath: prependPath)]
         p.currentDirectoryURL = URL(fileURLWithPath: directory)
         var env: [String: String] = [:]
         for kv in Workspace.environment() {
@@ -632,7 +1300,25 @@ final class ChatSession {
             }
         }
         env.merge(extra) { $1 }
+        if let prependPath, !prependPath.isEmpty {
+            let current = env["PATH"] ?? ""
+            env["PATH"] = current.isEmpty ? prependPath : "\(prependPath):\(current)"
+        }
+        if ClaudeEnvironment.testing && command == "claude" && accountEnvironment == nil {
+            guard let cli = ClaudeEnvironment.cli else { return false }
+            p.executableURL = URL(fileURLWithPath: cli)
+            p.arguments = args
+        }
+        if let accountEnvironment, claudeAccountID != nil {
+            p.executableURL = URL(fileURLWithPath: accountEnvironment.executable)
+            p.arguments = args
+            env = accountEnvironment.variables(adding: env, prependingPath: prependPath)
+        }
         p.environment = env
+        return launch(p, bridge: bridge)
+    }
+
+    private func launch(_ p: Process, bridge: AgyBridge?) -> Bool {
         // 新程序開始：前一個程序留下的半行輸出和 stderr 不能黏到新程序的第一行
         buffer = Data()
         stderrTail = ""
@@ -659,6 +1345,7 @@ final class ChatSession {
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self, self.process === proc else { return }
+                self.recordAccountHistory()
                 let unfinishedAgyTurn = proc.terminationStatus == 15 ? nil
                     : self.agy?.processExitFailure(code: proc.terminationStatus, stderr: self.stderrTail)
                 let unfinishedCodexTurn = proc.terminationStatus == 15 ? nil
@@ -666,7 +1353,16 @@ final class ChatSession {
                 if let t = self.conversationTag { BrowserServer.shared.revokeScopedTokens(conv: t) }
                 outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
-                EventLog.log("聊天程序", "\(self.convTag)：程序結束（pid \(proc.processIdentifier)，代碼 \(proc.terminationStatus)）")
+                let exitReason = Self.naturalExitReason(
+                    pendingReason: self.pendingExitReason,
+                    terminationReason: proc.terminationReason,
+                    terminationStatus: proc.terminationStatus
+                )
+                _ = self.handleProcessTerminationLogIfCurrent(
+                    process: proc,
+                    pid: proc.processIdentifier,
+                    reason: exitReason
+                )
                 AgyBridge.recordTestProbe(["event": "process_exit", "conversation": self.claudeSession.uuidString.lowercased(),
                                            "status": proc.terminationStatus, "starts": self.agyProcessStarts])
                 self.cancelAgyRetry()
@@ -676,11 +1372,35 @@ final class ChatSession {
                 self.codex = nil
                 self.copilot = nil
                 self.pending.removeAll()
-                let callbacks = self.defaultRequests.values
-                self.defaultRequests.removeAll()
+                self.heldPeerMessages.removeAll()
+                self.peerDeliveryRequests.removeAll()
+                self.heldDecisionRequests.removeAll()
+                self.bypassRejected = false
+                self.modeRequest = nil
+                self.resetBackgroundFollowUp()
+                self.recordLaunchMode(nil)
+                if self.pendingPermissionMode != nil {
+                    self.pendingPermissionMode = nil
+                    self.onPendingPermissionMode?(nil)
+                }
+                self.inActiveTurn = false
+                self.pendingSettingRestart = false
+                let callbacks = self.settingRequests.values
+                self.settingRequests.removeAll()
                 callbacks.forEach { $0(false) }
+                let mcpCallbacks = self.mcpRequests.values
+                self.mcpRequests.removeAll()
+                mcpCallbacks.forEach { $0(nil) }
+                let wasInTurn = self.status != .idle
                 let wasAlreadyIdle = self.status == .idle
+                self.shutdownDisconnected()
                 self.status = .idle
+                if wasInTurn {
+                    self.lastTurnEndedWithError = true
+                    self.currentTurnSawRateLimit = false
+                    self.currentTurnSawApiError = false
+                    self.onAbnormalTurnEnded?()
+                }
                 if wasAlreadyIdle { self.onStatus?(.idle) }
                 let lost = self.unacked
                 self.unacked.removeAll()
@@ -705,6 +1425,7 @@ final class ChatSession {
             EventLog.log("聊天程序", "\(convTag)：子程序不在獨立程序群組（pid \(pid)），只能結束主程序")
         }
         process = p
+        resetExitLogGuardForNewRun(for: p)
         input = inPipe.fileHandleForWriting
         writeQueue = DispatchQueue(label: "codenv.chat.stdin")
         writeGate = WriteGate()
@@ -733,7 +1454,9 @@ final class ChatSession {
         preassembledNameNoteKey: String? = nil,
         onBeforeWrite: (() -> Bool)? = nil
     ) -> Bool {
-        guard start() else { return false }
+        fallbackGeneration = UUID()
+        confirmedQuota = false
+        guard startForDelivery() else { return false }
         let uuid = uuid.lowercased()   // 寄件匣、unacked、回送比對、插話一律小寫（呼叫端現在都給小寫，這裡保險）
         let wasBusy = status != .idle
         // 聊天室名稱：模型還不知道這個名字（第一則、或剛改名）才在後面附一行，之後不重複。
@@ -785,6 +1508,14 @@ final class ChatSession {
         if let onBeforeWrite, !onBeforeWrite() {
             return false
         }
+        if claudeAccountID != nil {
+            guard let cid = accountConversationID, let store = accountStore,
+                  let current = store.conversation(cid), current.claudeAccountID == claudeAccountID,
+                  current.claudeSession == claudeSession, current.sandbox != true else {
+                onOutboxError?("未能保存或確認帳號綁定，訊息未送出")
+                return false
+            }
+        }
         // 本機／Apple 會在 write 裡同步回送，必須先登記，不能在回送後才加入 unacked。
         unacked.append((uuid: uuid.lowercased(), text: displayText ?? original, images: images, quotes: quotes))
         if let onDelivery {
@@ -798,11 +1529,18 @@ final class ChatSession {
         AgyBridge.recordTestProbe(["event": "send_accepted", "conversation": claudeSession.uuidString.lowercased(), "uuid": uuid,
                                    "text": displayText ?? original, "queuedAtSend": wasBusy])
         // 正在等權限回答（waiting）時排隊送一則：維持 waiting，不要蓋成 working（agy Argon 11/6）
-        if pending.isEmpty { status = .working }
-        guard write(["type": "user", "uuid": uuid, "message": ["role": "user", "content": content]]) else {
+        let wasInTurn = inActiveTurn
+        inActiveTurn = true
+        if pending.isEmpty && heldPeerMessages.isEmpty { status = .working }
+        let event: [String: Any] = ["type": "user", "uuid": uuid, "message": ["role": "user", "content": content]]
+        // 插話由新程序送，不能先寫進舊 agy。
+        let steering = now && wasBusy && steerAgy(uuid, newMessage: event)
+        if now && agyModel != nil && !steering { onAgySteerFailed?() }
+        guard steering || write(event) else {
             unacked.removeAll { $0.uuid == uuid.lowercased() }
             deliveryCallbacks[uuid] = nil   // 同步失敗由 send 的 false 回傳處理，不再呼叫通知。
-            if !wasBusy { status = .idle }
+            inActiveTurn = wasInTurn
+            if !wasBusy { status = (pending.isEmpty && heldPeerMessages.isEmpty) ? .idle : .waiting }
             // 管線可能只寫入一部分，保留磁碟快照，下次仍需對照紀錄。
             emit(["type": "result", "subtype": "error_during_execution", "is_error": true, "result": L("訊息沒有送到（Claude 剛好結束了），請再送一次。")])
             return false
@@ -815,7 +1553,7 @@ final class ChatSession {
         if attachedUnattendedNote { announcedUnattended = true }
         // ⌃ Enter：不看 status 決定送不送（它可能慢一拍，以為閒著就只會排隊）；真的閒著 claude 會回 nothing_waiting，沒影響。
         // 本來就閒著的不重試（訊息會直接被讀，只是要等幾秒才回送）
-        if now { sendNow(uuid, tries: wasBusy ? 0 : 5) }
+        if now && agyModel == nil { sendNow(uuid, tries: wasBusy ? 0 : 5) }
         return true
     }
 
@@ -871,13 +1609,17 @@ final class ChatSession {
         if let mlx { mlx.steer(uuid); return }
         if let apple { apple.steer(uuid); return }
         let uuid = uuid.lowercased()
-        guard isRunning, agy == nil, !taken.contains(uuid) else { return }   // agy 不能插話：照順序等這一輪做完
+        if agyModel != nil {
+            if !isRunning || taken.contains(uuid) || !steerAgy(uuid) { onAgySteerFailed?() }
+            return
+        }
+        guard isRunning, !taken.contains(uuid) else { return }
         let id = UUID().uuidString
         sendNowRequests[id] = (uuid, tries)
         write(["type": "control_request", "request_id": id, "request": ["subtype": "interrupt", "send_now": true, "message_uuid": uuid]])
     }
 
-    private func cancelAgyRetry(_ key: String? = nil, clearDeferred: Bool = true) {
+    private func cancelAgyRetry(_ key: String? = nil) {
         let keys = key.map { [$0] } ?? Array(Set(agyRetryWorkItems.keys).union(agyRetryGenerations.keys))
         for k in keys {
             agyRetryWorkItems.removeValue(forKey: k)?.cancel()
@@ -885,7 +1627,7 @@ final class ChatSession {
         }
         if key == nil {
             agy?.cancelRetryWait()
-            if clearDeferred { agyDeferredUserWrites.removeAll() }
+            agyDeferredUserWrites.removeAll()
         }
     }
 
@@ -900,7 +1642,7 @@ final class ChatSession {
             if !self.write(retry.event) {
                 self.emit(["type": "result", "subtype": "error_during_execution", "is_error": true,
                            "result": L("agy 重試訊息沒有送出，請再試一次")])
-                self.terminate()
+                self.terminate(reason: .agyRetryWriteFailed)
             }
             self.agyRetryGenerations.removeValue(forKey: retry.key)
         }
@@ -919,7 +1661,95 @@ final class ChatSession {
         }
         write(["type": "control_response", "response": ["subtype": "success", "request_id": requestID, "response": r]])
         pending.remove(requestID)
-        if pending.isEmpty, status == .waiting { status = .working }
+        if pending.isEmpty, heldPeerMessages.isEmpty, status == .waiting {
+            status = inActiveTurn ? .working : .idle
+        }
+        if pendingSettingRestart { _ = restartForSettingChangeIfIdle(deferIfBusy: false) }
+    }
+
+    /// 構造啟動時送給 Claude Code 的 set_peer_delivery 控制請求（只宣告 shows_held_messages:true，不啟用任何自動放行）。
+    static func setPeerDeliveryControlRequest(requestID: String = UUID().uuidString) -> [String: Any] {
+        [
+            "type": "control_request",
+            "request_id": requestID,
+            "request": [
+                "subtype": "set_peer_delivery",
+                "shows_held_messages": true,
+            ],
+        ]
+    }
+
+    /// 構造 decide_held_peer_message 控制請求（always 只允許搭配 deliver，且 scope／made_in 必須符合協定白名單）。
+    static func decideHeldPeerMessageControlRequest(
+        requestID: String = UUID().uuidString,
+        holdID: String,
+        decision: String,
+        always: HeldPeerMessageAlways? = nil
+    ) -> [String: Any]? {
+        guard !holdID.isEmpty, decision == "deliver" || decision == "drop" else { return nil }
+        var req: [String: Any] = [
+            "subtype": "decide_held_peer_message",
+            "hold_id": holdID,
+            "decision": decision,
+        ]
+        if let always {
+            guard decision == "deliver",
+                  always.scope == "mine" || always.scope == "anyone",
+                  always.madeIn == "prompting" || always.madeIn == "bypass" else {
+                return nil
+            }
+            req["always"] = [
+                "scope": always.scope,
+                "made_in": always.madeIn,
+            ]
+        }
+        return [
+            "type": "control_request",
+            "request_id": requestID,
+            "request": req,
+        ]
+    }
+
+    /// 宣告本主機支援顯示與手動核准跨聊天室保留訊息（不改動 account／session 永遠放行規則）。
+    @discardableResult
+    func setPeerDeliveryShowsHeldMessages() -> Bool {
+        guard isClaudeEngine else { return false }
+        let reqID = UUID().uuidString
+        let payload = Self.setPeerDeliveryControlRequest(requestID: reqID)
+        peerDeliveryRequests.insert(reqID)
+        if !write(payload) {
+            peerDeliveryRequests.remove(reqID)
+            return false
+        }
+        return true
+    }
+
+    /// 回覆跨聊天室保留訊息（只由畫面按鈕或內部單元測試呼叫，絕不提供任何外部指令或自動規則）。
+    @discardableResult
+    func decideHeldPeerMessage(holdID: String, decision: String, always: HeldPeerMessageAlways? = nil) -> Bool {
+        guard isClaudeEngine, heldPeerMessages.contains(holdID) else { return false }
+        let reqID = UUID().uuidString
+        guard let payload = Self.decideHeldPeerMessageControlRequest(
+            requestID: reqID,
+            holdID: holdID,
+            decision: decision,
+            always: always
+        ) else { return false }
+        heldDecisionRequests[reqID] = (holdID: holdID, decision: decision)
+        if !write(payload) {
+            heldDecisionRequests.removeValue(forKey: reqID)
+            return false
+        }
+        return true
+    }
+
+    private func resolveHeldPeerMessage(_ holdID: String, outcome: String, note: String) {
+        heldPeerMessages.remove(holdID)
+        if pending.isEmpty, heldPeerMessages.isEmpty, status == .waiting {
+            status = inActiveTurn ? .working : .idle
+        }
+        onHeldPeerMessageFeedback?(.resolved(holdID: holdID, outcome: outcome, note: note))
+        if pendingSettingRestart { _ = restartForSettingChangeIfIdle(deferIfBusy: false) }
     }
 
     /// 換模型：程序在跑就直接叫它換（下一則訊息開始用），沒在跑就等下次開的時候帶上
@@ -929,17 +1759,55 @@ final class ChatSession {
         codex?.model = m
     }
 
+    private var modelRequestID: String?
+
+    var scheduleSettingTimeoutForTest: ((TimeInterval, @escaping () -> Void) -> Void)?
+
+    private func expireSettingRequest(_ id: String) {
+        settingRequests.removeValue(forKey: id)?(false)
+    }
+
+    private func sendSetting(_ request: [String: Any], id: String, done: @escaping (Bool) -> Void) {
+        settingRequests[id] = done
+        guard write(["type": "control_request", "request_id": id, "request": request]) else {
+            expireSettingRequest(id)
+            return
+        }
+        let timeout: TimeInterval = 30
+        if let scheduleSettingTimeoutForTest {
+            scheduleSettingTimeoutForTest(timeout) { [weak self] in self?.expireSettingRequest(id) }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            self?.expireSettingRequest(id)
+        }
+    }
+
+    var onModelChangeFailed: (() -> Void)?
+
     func setModel(_ value: String?) {
+        guard modelRequestID == nil else { onModelChangeFailed?(); return }
+        let previous = model
         model = value
         if codex != nil || copilot != nil || mlx != nil || apple != nil { return }   // codex、copilot、本機換模型走 ChatPane.applyModel
         guard isRunning else { return }
         var req: [String: Any] = ["subtype": "set_model"]
         if let value { req["model"] = value }
-        write(["type": "control_request", "request_id": UUID().uuidString, "request": req])
+        let id = UUID().uuidString
+        modelRequestID = id
+        sendSetting(req, id: id) { [weak self] success in
+            guard let self else { return }
+            self.modelRequestID = nil
+            if !success {
+                self.model = previous
+                self.onModelChangeFailed?()
+            }
+        }
     }
 
     /// 換思考強度：Claude 送 /effort；其他支援強度的引擎更新設定並在聊天區說明何時生效。
     func setEffort(_ value: String?) {
+        let previous = effort
         effort = value
         let label = value.map(Effort.name) ?? L("預設")
         if codexModel != nil {
@@ -954,7 +1822,7 @@ final class ChatSession {
         }
         if appleModel != nil { return }   // Apple 模型沒有強度可調
         if agyModel != nil || copilotModel != nil {
-            if agy != nil || copilot != nil {
+            if agy != nil || steeringDrain != nil || copilot != nil {
                 if status == .idle {
                     restartAgyIfIdle()
                     onEffortNotice?(L("已重開，用\(label)"))
@@ -968,7 +1836,10 @@ final class ChatSession {
             return
         }
         guard isRunning, let value else { return }
-        write(["type": "user", "message": ["role": "user", "content": "/effort \(value)"]])
+        if !write(["type": "user", "message": ["role": "user", "content": "/effort \(value)"]]) {
+            effort = previous
+            onEffortNotice?(L("沒辦法送出思考強度設定"))
+        }
     }
 
     /// 把強度存成這個模型的預設：交給 Claude Code 自己寫 ~/.claude/settings.json（update_settings，跟 /effort 存檔同一條路，
@@ -976,25 +1847,142 @@ final class ChatSession {
     func saveDefaultEffort(_ value: String, done: @escaping (Bool) -> Void) {
         guard agyModel == nil, codexModel == nil, copilotModel == nil, mlxModel == nil, appleModel == nil, localEndpoint == nil,
               start() else { done(false); return }
-        let id = UUID().uuidString
-        defaultRequests[id] = done
-        write(["type": "control_request", "request_id": id,
-               "request": ["subtype": "update_settings", "source": "userSettings", "settings": ["effortLevel": value]]])
+        sendSetting(["subtype": "update_settings", "source": "userSettings", "settings": ["effortLevel": value]],
+                    id: UUID().uuidString, done: done)
     }
 
-    /// 換權限模式（像在終端機按 ⇧ Tab）：程序在跑就直接叫它換，沒在跑就等下次開的時候帶 --permission-mode
-    func setPermissionMode(_ mode: String) {
-        let old = permissionMode
-        permissionMode = mode
-        if let codex { codex.mode = mode; return }
-        if let copilot { copilot.mode = mode; return }
-        if let mlx { mlx.mode = mode; return }
-        if apple != nil { return }   // 沒有工具，權限模式用不到
-        if agy != nil { restartAgyIfIdle(); return }
-        guard isRunning else { return }
+    /// 送 MCP 控制請求（mcp_status／mcp_toggle 等）給 Claude CLI 並取回 control_response 的 response 物件；非 Claude 引擎、啟動／寫入失敗、程序結束或逾時（30 秒）回 nil。
+    func mcpControl(_ request: [String: Any], done: @escaping ([String: Any]?) -> Void) {
+        guard isClaudeEngine, start() else {
+            done(nil)
+            return
+        }
         let id = UUID().uuidString
-        modeRequests[id] = (old, mode)
-        write(["type": "control_request", "request_id": id, "request": ["subtype": "set_permission_mode", "mode": mode]])
+        mcpRequests[id] = done
+        guard write(["type": "control_request", "request_id": id, "request": request]) else {
+            if let cb = mcpRequests.removeValue(forKey: id) { cb(nil) }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let cb = self?.mcpRequests.removeValue(forKey: id) else { return }
+            cb(nil)
+        }
+    }
+
+    /// 從 Store 載入既有權限模式（不送控制請求，並清除任何殘留待確認狀態）。
+    func applyStoredPermissionMode(_ mode: String?) {
+        bypassRejected = false
+        modeRequest = nil
+        permissionMode = mode
+        if pendingPermissionMode != nil {
+            pendingPermissionMode = nil
+            onPendingPermissionMode?(nil)
+        }
+    }
+
+    /// 換權限模式（像在終端機按 ⇧ Tab）：
+    /// - 立即生效（Codex／Copilot／本機／尚未啟動的程序／閒置 agy）：直接寫入 `permissionMode` 並回傳 `true`。
+    /// - 運行中 Claude（或忙碌中 agy）：不提前覆寫 `permissionMode`，改記 `pendingPermissionMode` 並等確認後才由 `onPermissionMode` 寫回 Store，回傳 `false`。
+    /// - `userConfirmed`：使用者剛在確認視窗同意過「全部不問」。只有這種請求被 Claude 以「啟動時沒帶旗標」拒絕時，才可能關掉程序用該模式重開。
+    @discardableResult
+    func setPermissionMode(_ mode: String, userConfirmed: Bool = false) -> Bool {
+        if claudeAccountID != nil && mode == "bypassPermissions" { return false }
+        if let codex {
+            permissionMode = mode
+            if pendingPermissionMode != nil { pendingPermissionMode = nil; onPendingPermissionMode?(nil) }
+            codex.mode = mode
+            return true
+        }
+        if let copilot {
+            permissionMode = mode
+            if pendingPermissionMode != nil { pendingPermissionMode = nil; onPendingPermissionMode?(nil) }
+            copilot.mode = mode
+            return true
+        }
+        if let mlx {
+            permissionMode = mode
+            if pendingPermissionMode != nil { pendingPermissionMode = nil; onPendingPermissionMode?(nil) }
+            mlx.mode = mode
+            return true
+        }
+        if apple != nil {
+            permissionMode = mode
+            if pendingPermissionMode != nil { pendingPermissionMode = nil; onPendingPermissionMode?(nil) }
+            return true
+        }   // 沒有工具，權限模式用不到
+        if agy != nil || steeringDrain != nil {
+            if status == .idle {
+                permissionMode = mode
+                if pendingPermissionMode != nil { pendingPermissionMode = nil; onPendingPermissionMode?(nil) }
+                restartAgyIfIdle()
+                return true
+            }
+            // agy 正在這一輪執行中：實際程序仍以舊模式跑，等閒置重開時才正式切換並寫回 Store
+            pendingPermissionMode = mode
+            restartForEffortWhenIdle = true
+            onPendingPermissionMode?(mode)
+            return false
+        }
+        guard isRunning else {
+            bypassRejected = false
+            modeRequest = nil
+            permissionMode = mode
+            if pendingPermissionMode != nil { pendingPermissionMode = nil; onPendingPermissionMode?(nil) }
+            return true
+        }
+        // 同時只允許一筆切換，避免較舊的成功回覆蓋掉後來的收緊。
+        if let active = modeRequest {
+            // 只保留更嚴的下一步。Store 立即用較嚴的上限，前一筆回覆後才送。
+            if let rank = PermissionMode.rank(engine: .claude, mode: mode),
+               let pendingRank = PermissionMode.rank(engine: .claude, mode: pendingPermissionMode ?? active.mode),
+               rank < pendingRank {
+                pendingPermissionMode = mode
+                onPendingPermissionMode?(mode)
+            } else if confirmedClaudeRank == nil {
+                onPermissionModeError?(L("無法確認目前的權限模式，請稍後再試"))
+            }
+            return false
+        }
+        let id = UUID().uuidString
+        modeRequest = (id, mode, userConfirmed, confirmedClaudeRank, confirmedMode, false)
+        pendingPermissionMode = mode
+        onPendingPermissionMode?(mode)
+        if !write(["type": "control_request", "request_id": id, "request": ["subtype": "set_permission_mode", "mode": mode]]) {
+            if modeRequest?.id == id {
+                if mode == "bypassPermissions" { bypassRejected = true }
+                modeRequest = nil
+                pendingPermissionMode = nil
+                onPendingPermissionMode?(nil)
+            }
+            onPermissionModeError?(L("送出失敗，請確認聊天室仍在執行"))
+        }
+        return false
+    }
+
+    /// 運行中的 Claude 啟動時沒帶旗標，不能當場切到「全部不問」：完全閒著才關掉程序，下一則訊息用該模式開（--resume 接回）。
+    /// 有任何工作、訊息或詢問在路上就只提示，不排程之後自動切。
+    private func restartForBypass(rankBefore: Int?, modeChanged: Bool) {
+        // 看得懂才放寬：等回覆期間模式變過、或前後任一邊的等級無法判定，都不重開
+        guard !modeChanged, let before = rankBefore, let now = confirmedClaudeRank, now >= before else {
+            bypassDeferred = true
+            onPermissionModeError?(L("權限模式剛變過或無法判定，沒有切到「全部不問」"))
+            return
+        }
+        guard canRestartForBypass else {
+            bypassDeferred = true
+            onPermissionModeError?(L("要重開 Claude 才能切到「全部不問」，現在還有工作或訊息在進行，做完後再切一次"))
+            return
+        }
+        permissionMode = "bypassPermissions"
+        onPermissionMode?("bypassPermissions")
+        terminate(reason: .settingRestart)
+        buffer = Data()   // 舊程序同一批剩下的輸出不再處理，免得蓋回舊模式
+        onPermissionModeRestart?()
+    }
+
+    /// 這格自己剛送結束訊號、還沒退完的舊程序（登記檔可能還在）：不算「別處進行中」。開新程序前會先等它結束。
+    func isRetiringProcess(_ pid: Int32) -> Bool {
+        draining.contains { pid == $0.process.processIdentifier || ($0.group != nil && getpgid(pid) == $0.group) }
     }
 
     /// 停掉一個背景工作（Claude Code 的 control request：stop_task，task_id 就是 background_tasks_changed 事件裡的 task_id）
@@ -1004,6 +1992,9 @@ final class ChatSession {
 
     /// 停止目前這一輪（像在終端機按 Esc）
     func interrupt() {
+        fallbackGeneration = UUID()
+        confirmedQuota = false
+        if steeringDrain != nil { terminate(reason: .userStop); return }
         cancelAgyRetry()
         guard isRunning else {
             clearStuckWorkingStatus()
@@ -1024,10 +2015,11 @@ final class ChatSession {
         if let apple { apple.interrupt(); return }
         // agy 沒有「停下這一輪」的指令：直接關掉，下一則用 --conversation 接回去
         if let agy {
+            agy.recordStop()
             if let t = agy.interruptedText() { agyCancelled.append(t) }
             emit(["type": "user", "message": ["role": "user", "content": "[Request interrupted by user]"]])
             emit(["type": "result", "subtype": "stopped", "stopped": true, "is_error": false, "result": L("已停止")])
-            terminate()
+            terminate(reason: .userStop)
             return
         }
         write(["type": "control_request", "request_id": UUID().uuidString, "request": ["subtype": "interrupt"]])
@@ -1035,43 +2027,63 @@ final class ChatSession {
 
     /// 沒有存活程序或沒有進行中 turn 時按停止：只清殘留的工作中狀態與失敗快取並強制同步給畫面與 Store，不動待答權限或未確認排隊訊息。
     private func clearStuckWorkingStatus() {
+        if shutdownState == .working { shutdownState = .notStopped }
         terminalTurnTracker.clearFailure()
+        inActiveTurn = false
         let wasAlreadyIdle = status == .idle
-        status = .idle
-        if wasAlreadyIdle { onStatus?(.idle) }
+        status = (pending.isEmpty && heldPeerMessages.isEmpty) ? .idle : .waiting
+        if wasAlreadyIdle && status == .idle { onStatus?(.idle) }
     }
 
     /// agy 開了就不能換模式、強度（copilot 不能換強度）：閒著就先關掉，下一則訊息用新的參數開（做到一半的就等下一次）
     private func restartAgyIfIdle() {
-        if status == .idle { terminate() }
+        if status == .idle { terminate(reason: .settingRestart) }
     }
 
-    /// 關掉程序樹並確認舊程序結束後，呼叫端才可重新啟動同一個 session。
-    func terminate() {
-        terminate(suppressLostRestore: false)
+    /// 組合啟動 Claude 時透過 `--append-system-prompt` 帶入的完整提示文字。
+    static func appendSystemPromptText(
+        shownName: String,
+        topic: String?,
+        role: String,
+        protectsSharedMemory: Bool,
+        unattendedNote: String,
+        soloCbmEnabled: Bool = false
+    ) -> String {
+        var notes = [shownName.isEmpty ? "" : nameNote(shownName, topic: topic), role].filter { !$0.isEmpty }
+        if protectsSharedMemory { notes.append(memoryDraftInstruction(for: shownName)) }
+        notes.append(unattendedNote)
+        notes.append(replyFallbackPromptNote)
+        if soloCbmEnabled { notes.append(SoloExperiment.cbmPromptNote) }
+        return notes.joined(separator: "\n\n")
     }
 
-    /// 闔蓋專用：先由呼叫端保存待送內容，再終止、回報 delivery 失敗，最後清除各引擎佇列與寄件匣。
-    func terminateForLidInterrupt(pendingIDs: Set<String>) {
-        let oldAgy = agy, oldCodex = codex, oldCopilot = copilot
-        lidInterruptForceKillOccurredStored = false
-        terminate(suppressLostRestore: true)
-        oldAgy?.clearForLidInterrupt()
-        oldCodex?.clearForLidInterrupt()
-        oldCopilot?.clearForLidInterrupt()
-        agyDeferredUserWrites.removeAll()
-        do { try outboxPersistence?.remove(ids: pendingIDs) }
-        catch { EventLog.log("闔蓋中斷", "無法清除部分寄件匣項目；已保留原檔，請檢查 outbox 資料夾。") }
+    private var canRestartForSettingChangeNow: Bool {
+        isRunning &&
+        status == .idle &&
+        !hasUnacknowledgedInput &&
+        !hasPendingPermission &&
+        !hasPendingHeldPeerMessage &&
+        (canRestartForSettingChangeProvider?() ?? true)
     }
 
-    private func terminate(suppressLostRestore: Bool) {
-        cancelAgyRetry(clearDeferred: !suppressLostRestore)
-        if let t = conversationTag { BrowserServer.shared.revokeScopedTokens(conv: t) }
-        if let pid = process?.processIdentifier {
-            EventLog.log("聊天程序", "\(convTag)：要求結束（pid \(pid)）")
-        } else if mlx != nil || apple != nil {
-            EventLog.log("聊天程序", "\(convTag)：要求結束")
+    /// 角色說明等啟動參數變更：目前閒置且無待確認輸入時立即結束程序（下一則訊息前以 --resume 重開）；
+    /// 若仍在運行但忙碌中且 `deferIfBusy == true`，記下待重啟，於下一次閒置或下一則訊息送出前重開一次。
+    @discardableResult
+    func restartForSettingChangeIfIdle(deferIfBusy: Bool = true) -> Bool {
+        guard isRunning else {
+            pendingSettingRestart = false
+            return false
         }
+        guard canRestartForSettingChangeNow else {
+            if deferIfBusy { pendingSettingRestart = true }
+            return false
+        }
+        pendingSettingRestart = false
+        terminate(reason: .settingRestart)
+        return true
+    }
+
+    private func drainProcess(done: ((ChatDrain) -> Void)? = nil) {
         // 先結束程序再關 stdin：背景佇列可能正卡在寫入，程序一死讀端關掉，那次寫入就會失敗返回；
         // 關閉排在同一條佇列，等進行中的寫入結束才關，避免檔案描述子被關掉後重用、寫進別的檔
         let h = input, q = writeQueue
@@ -1082,12 +2094,13 @@ final class ChatSession {
         if let p = process {
             // 不阻塞主執行緒：這裡只送 SIGTERM 給整個程序群組；等它結束、5 秒後 SIGKILL 都在背景做。
             // 舊程序登記在 draining，start() 開新程序前會確認它們都結束了（新舊不重疊）
-            let drain = ChatDrain(process: p, group: processGroupID, lidInterrupt: suppressLostRestore)
+            let drain = ChatDrain(process: p, group: processGroupID)
+            if done != nil { steeringDrain = drain }
             drain.sendTerm()
             draining.append(drain)
             drain.watchInBackground { [weak self, weak drain] in
                 guard let self, let drain else { return }
-                if drain.didForceKillForLidInterrupt { self.lidInterruptForceKillOccurredStored = true }
+                defer { done?(drain) }
                 if drain.isAlive {
                     EventLog.log("聊天程序", "程序群組 \(p.processIdentifier) SIGKILL 後仍存活，保留 draining 追蹤")
                 } else {
@@ -1098,8 +2111,75 @@ final class ChatSession {
         processGroupID = nil
         process = nil
         if let h { q.async { try? h.close() } }
-        // 停掉了：還在等控制回覆的（設定頁的「設為預設」）不會再收到，直接回報失敗，免得一直等
-        let waiting = defaultRequests.values; defaultRequests.removeAll(); waiting.forEach { $0(false) }
+    }
+
+    private func steerAgy(_ uuid: String, newMessage: [String: Any]? = nil) -> Bool {
+        guard steeringDrain == nil, let agy, let p = process, p.isRunning,
+              agyConversation?.isEmpty == false,
+              let queue = agy.steeringQueue(first: uuid, additional: agyDeferredUserWrites + (newMessage.map { [$0] } ?? []))
+        else { return false }
+        steeringWrites = queue
+        cancelAgyRetry()
+        agy.recordStop()
+        if let t = conversationTag { BrowserServer.shared.revokeScopedTokens(conv: t) }
+        logProcessExitOnce(process: p, pid: p.processIdentifier, reason: "插話")
+        self.agy = nil
+        currentTurnSawRateLimit = false
+        currentTurnSawApiError = false
+        drainProcess { [weak self] drain in
+            guard let self, self.steeringDrain === drain else { return }
+            self.steeringDrain = nil
+            let messages = self.steeringWrites
+            self.steeringWrites = []
+            guard !drain.isAlive, self.agyModel != nil, self.start(), let bridge = self.agy else {
+                self.failUnacknowledgedInputs()
+                self.clearStuckWorkingStatus()
+                return
+            }
+            bridge.steered = true
+            for message in messages {
+                if !self.write(message) { self.terminate(reason: .agyErrorRestart); return }
+            }
+        }
+        return true
+    }
+
+    /// 關掉程序樹並確認舊程序結束後，呼叫端才可重新啟動同一個 session。
+    func terminate() {
+        terminate(reason: .other)
+    }
+
+    private func recordAccountHistory() {
+        if let key = claudeAccountID, let cid = accountConversationID {
+            accountStore?.markClaudeHistory(cid, account: key, session: claudeSession)
+        }
+    }
+
+    /// 以指定結束原因關掉程序樹並記錄單筆 EventLog。
+    func terminate(reason: ChatTerminationReason) {
+        shutdownDisconnected()
+        fallbackGeneration = UUID()
+        confirmedQuota = false
+        recordAccountHistory()
+        steeringDrain = nil
+        steeringWrites = []
+        cancelAgyRetry()
+        pendingExitReason = nil
+        if let t = conversationTag { BrowserServer.shared.revokeScopedTokens(conv: t) }
+        if let p = process {
+            logProcessExitOnce(process: p, pid: p.processIdentifier, reason: reason.rawValue)
+        } else if mlx != nil || apple != nil {
+            logProcessExitOnce(pid: nil, reason: reason.rawValue)
+        }
+        if status != .idle, reason != .userStop, agy?.hasIncompleteTurn == true { agy?.recordStop() }
+        drainProcess()
+        // 停掉了：還在等控制回覆的（設定頁的「設為預設」、MCP 控制請求）不會再收到，直接回報失敗，免得一直等
+        if reason == .switchModel, let id = modelRequestID {
+            settingRequests.removeValue(forKey: id)
+            modelRequestID = nil
+        }
+        let waiting = settingRequests.values; settingRequests.removeAll(); waiting.forEach { $0(false) }
+        let waitingMcp = mcpRequests.values; mcpRequests.removeAll(); waitingMcp.forEach { $0(nil) }
         agy = nil
         codex = nil
         copilot = nil
@@ -1108,16 +2188,35 @@ final class ChatSession {
         apple?.close()
         apple = nil
         pending.removeAll()
+        heldPeerMessages.removeAll()
+        peerDeliveryRequests.removeAll()
+        heldDecisionRequests.removeAll()
+        bypassRejected = false
+        modeRequest = nil
+        resetBackgroundFollowUp()
+        if pendingPermissionMode != nil {
+            pendingPermissionMode = nil
+            onPendingPermissionMode?(nil)
+        }
+        inActiveTurn = false
         pendingName = nil
+        pendingSettingRestart = false
+        let wasInTurn = status != .idle
         status = .idle
+        if wasInTurn, reason != .idleRelease {
+            lastTurnEndedWithError = true
+            currentTurnSawRateLimit = false
+            currentTurnSawApiError = false
+            onAbnormalTurnEnded?()
+        }
         // 主動關掉時 terminationHandler 會因為 process 已換掉而直接 return，這裡要自己處理還沒確認的訊息：
         // 不處理的話它們一直掛在 unacked，網頁永遠不卸載、寄件匣也一直當成「還在路上」不放回（agy Argon 11/6）。
-        // 一般 terminate 會透過 onLost 還原不確定訊息；闔蓋路徑已先保存摘要並抑制還原。
         let lost = unacked
         unacked.removeAll()
         // 排到下一輪再交出去：呼叫端（換模型、重開）常是 terminate(); 改設定; start()，同步呼叫 onLost 可能在中間重入（agy Opus 11/6）
-        if !suppressLostRestore, !lost.isEmpty { DispatchQueue.main.async { [weak self] in self?.onLost?(lost) } }
+        if !lost.isEmpty { DispatchQueue.main.async { [weak self] in self?.onLost?(lost) } }
         for m in lost { resolveDelivery(m.uuid, acknowledged: false) }
+        recordLaunchMode(nil)
         onTerminated?()
     }
 
@@ -1126,6 +2225,11 @@ final class ChatSession {
     /// 回傳 false＝真的寫進 claude 的標準輸入失敗（其他走法、agy 沒有的控制指令不送，都算 true）
     @discardableResult
     private func write(_ obj: [String: Any]) -> Bool {
+        if steeringDrain != nil {
+            if obj["type"] as? String == "user" { steeringWrites.append(obj) }
+            return true
+        }
+        if let hook = outgoingWriteForTest { return hook(obj) }
         if let codex { codex.outgoing(obj); return true }   // codex 自己翻成 JSON-RPC 再寫
         if let copilot { copilot.outgoing(obj); return true }
         if mlx != nil || apple != nil {   // 本機沒有程序：測試紀錄在這裡記
@@ -1177,7 +2281,10 @@ final class ChatSession {
                     guard let self, self.input === input else { return }   // 已經換了新程序：舊管子的錯誤不管
                     self.input = nil
                     // 管子壞了但程序還活著（claude 關了 stdin 卻沒結束）：start() 會一直以為還在跑、不重開。結束它，termination handler 會收尾，下一次送就會重開
-                    if self.process?.isRunning == true { self.process?.terminate() }
+                    if self.process?.isRunning == true {
+                        self.pendingExitReason = .stdinBrokenPipe
+                        self.process?.terminate()
+                    }
                 }
             }
         }
@@ -1194,7 +2301,7 @@ final class ChatSession {
                   let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
                 if let agy {
                     emit(agy.protocolFailure(L("收到無法解析的 JSON 行")))
-                    terminate()
+                    terminate(reason: .agyProtocolError)
                     break
                 }
                 continue
@@ -1211,23 +2318,45 @@ final class ChatSession {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak failedProcess] in
                             guard let self, let failedProcess, self.process === failedProcess,
                                   self.agy === failedBridge, failedBridge.requiresRestart else { return }
-                            self.terminate()
+                            self.terminate(reason: .agyErrorRestart)
                         }
                     }
                     break
                 }
                 if let retry = agy.takeRetryRequest() { scheduleAgyRetry(agy, retry) }
             } else if let codex { codex.incoming(obj) } else if let copilot { copilot.incoming(obj) } else {
-                let (observed, _) = terminalTurnTracker.observe(obj)
-                let event = ReplyTimeFormat.stampLiveResult(observed)
-                let eventLine = (try? JSONSerialization.data(withJSONObject: event)).flatMap { String(data: $0, encoding: .utf8) } ?? line
-                if swallowRename(event) { track(event); if let n = pendingName, status == .idle, silentRenames == 0 { sendRename(n) }; continue }
-                track(event); onLine?(eventLine, event)
-                if Self.isCrossSessionTraffic(line: line, event: event) { lastCrossSessionAt = Date() }
-                // Claude 做事時改的名字：這一輪結束（變閒置）後補送
-                if let n = pendingName, status == .idle { sendRename(n) }
+                processClaudeEvent(line: line, event: obj)
             }
         }
+    }
+
+    /// 處理單筆 Claude 串流 JSON 事件（主流程與單元測試共用）
+    func processClaudeEvent(line: String, event obj: [String: Any]) {
+        let (observed, _) = terminalTurnTracker.observe(obj)
+        let event = ReplyTimeFormat.stampLiveResult(observed)
+        let eventLine = (try? JSONSerialization.data(withJSONObject: event)).flatMap { String(data: $0, encoding: .utf8) } ?? line
+        if swallowRename(event) {
+            track(event, isSwallowedRename: true)
+            if pendingSettingRestart, restartForSettingChangeIfIdle(deferIfBusy: false) { return }
+            if let n = pendingName, status == .idle, silentRenames == 0 { sendRename(n) }
+            return
+        }
+        track(event)
+        onLine?(eventLine, event)
+        if Self.isCrossSessionTraffic(line: line, event: event) { lastCrossSessionAt = Date() }
+        if Self.isIncomingCrossSessionMessage(line: line, event: event) {
+            onIncomingCrossSessionMessage?()
+        }
+        if localEndpoint == nil, QuotaLimitParser.isRateLimitEvent(event) { onRateLimitEvent?(event) }
+        if pendingSettingRestart, restartForSettingChangeIfIdle(deferIfBusy: false) { return }
+        // Claude 做事時改的名字：這一輪結束（變閒置）後補送
+        if let n = pendingName, status == .idle { sendRename(n) }
+    }
+
+    /// 只有來自別的聊天室的 cross-session 訊息才算（用來取消額度接續本次排程，避免兩格互傳把上限洗掉）
+    static func isIncomingCrossSessionMessage(line: String, event: [String: Any]) -> Bool {
+        guard let type = event["type"] as? String else { return false }
+        return (type == "user" || type == "attachment") && line.contains("cross-session-message from=")
     }
 
     /// cross-session 往來：別的 Claude 寄來的 <cross-session-message>（user／attachment），或自己呼叫 SendMessage（assistant 的 tool_use）。
@@ -1240,6 +2369,8 @@ final class ChatSession {
             // 用解析後的內容判斷（不依賴 JSON 的空白或鍵序）：有 tool_use 且工具名是 SendMessage
             guard let blocks = (event["message"] as? [String: Any])?["content"] as? [[String: Any]] else { return false }
             return blocks.contains { $0["type"] as? String == "tool_use" && $0["name"] as? String == "SendMessage" }
+        case "system":
+            return event["subtype"] as? String == "peer_message_hold"
         default: return false
         }
     }
@@ -1252,6 +2383,7 @@ final class ChatSession {
         if mlx != nil || apple != nil, obj["type"] as? String != "stream_event" { Self.log?.write(Data("← ".utf8) + d + Data([0x0a])) }
         track(obj)
         onLine?(line, obj)
+        if pendingSettingRestart { _ = restartForSettingChangeIfIdle(deferIfBusy: false) }
     }
 
     /// 從事件推出目前狀態（給側欄的燈號）
@@ -1265,7 +2397,7 @@ final class ChatSession {
         track(["type": "assistant"])
     }
 
-    private func track(_ o: [String: Any]) {
+    private func track(_ o: [String: Any], isSwallowedRename: Bool = false) {
         // Claude 的背景工作回報不是模型新一輪輸出。通知可能是 system/task_notification，
         // 也可能以 user 事件包在 <task-notification> 標籤內；不能讓它把 result 後的 idle 拉回 working。
         func isBackgroundNotification(_ event: [String: Any]) -> Bool {
@@ -1276,20 +2408,68 @@ final class ChatSession {
             let blocks = message["content"] as? [[String: Any]] ?? []
             return blocks.contains { ($0["text"] as? String)?.contains("<task-notification>") == true }
         }
-        if isBackgroundNotification(o) { return }
+        if isBackgroundNotification(o) { expectBackgroundFollowUp(); return }
+        if o["type"] as? String == "system", o["subtype"] as? String == "background_tasks_changed" {
+            let tasks = (o["tasks"] as? [[String: Any]]) ?? []
+            let ids = Set(tasks.filter { $0["ambient"] as? Bool != true }.compactMap { $0["task_id"] as? String })
+            if !backgroundTaskIDs.isSubset(of: ids) { expectBackgroundFollowUp() }   // 有工作結束才算
+            backgroundTaskIDs = ids
+        }
         switch o["type"] as? String {
         case "control_request":
             if let req = o["request"] as? [String: Any], req["subtype"] as? String == "can_use_tool", let id = o["request_id"] as? String {
+                inActiveTurn = true
                 pending.insert(id)
                 status = .waiting
             }
         case "control_cancel_request":
             if let id = o["request_id"] as? String { pending.remove(id) }
-            if pending.isEmpty, status == .waiting { status = .working }
+            if pending.isEmpty, heldPeerMessages.isEmpty, status == .waiting {
+                status = inActiveTurn ? .working : .idle
+            }
         case "result":
-            // result 只代表這一輪結束，不能確認排隊中的其他訊息。
+            if shutdownState == .working, !isSwallowedRename {
+                let success = o["subtype"] as? String == "success" && o["is_error"] as? Bool == false
+                    && !TerminalTurnTracker.isStopped(o) && !currentTurnSawRateLimit && !currentTurnSawApiError
+                    && pending.isEmpty && heldPeerMessages.isEmpty
+                shutdownState = success ? .stopped : .notStopped
+            }
+            recordAccountHistory()
+            // result 只代表這一輪結束，不能確認排隊中的其他訊息，也不可誤清仍在等待核准的跨聊天室保留訊息。
             pending.removeAll()
-            status = .idle
+            inActiveTurn = false
+            if notifiedDuringTurn {
+                notifiedDuringTurn = false
+                expectBackgroundFollowUp()
+            } else {
+                endBackgroundFollowUp()
+            }
+            status = heldPeerMessages.isEmpty ? .idle : .waiting
+            if !isSwallowedRename {
+                let isErrorResult = (o["is_error"] as? Bool == true)
+                    || ((o["subtype"] as? String)?.hasPrefix("error") == true)
+                    || TerminalTurnTracker.isStopped(o)
+                defer { confirmedQuota = false }
+                if currentTurnSawRateLimit {
+                    if !currentTurnSawApiError && !TerminalTurnTracker.isStopped(o) {
+                        if confirmedQuota { onQuotaResult?() }
+                        if confirmedFive { onFiveHourResult?(fiveReset) }
+                    }
+                    lastTurnEndedWithRateLimit = true
+                    lastTurnEndedWithError = isErrorResult || currentTurnSawApiError
+                    onAbnormalTurnEnded?()
+                } else if isErrorResult || currentTurnSawApiError {
+                    lastTurnEndedWithRateLimit = false
+                    lastTurnEndedWithError = true
+                    onAbnormalTurnEnded?()
+                } else {
+                    lastTurnEndedWithRateLimit = false
+                    lastTurnEndedWithError = false
+                    onNormalTurnCompleted?()
+                }
+                currentTurnSawRateLimit = false
+                currentTurnSawApiError = false
+            }
         case "control_response":
             // 插話回「沒有等待中的訊息」：訊息可能還沒排進 claude 的佇列（剛寫進去就要求），等一下再要求，最多 6 次
             if let r = o["response"] as? [String: Any], let id = r["request_id"] as? String, let req = sendNowRequests.removeValue(forKey: id) {
@@ -1298,14 +2478,77 @@ final class ChatSession {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.sendNow(req.uuid, tries: req.tries + 1) }
                 }
             }
-            if let r = o["response"] as? [String: Any], let id = r["request_id"] as? String, let req = modeRequests.removeValue(forKey: id),
-               r["subtype"] as? String == "error" {
-                // 只有還停在這次要換的模式才退回（之後又按了 ⇧ Tab 就不要蓋掉）
-                if permissionMode == req.mode { permissionMode = req.old }
-                onPermissionModeError?(r["error"] as? String ?? "")
+            if let r = o["response"] as? [String: Any], let id = r["request_id"] as? String, let req = modeRequest, req.id == id {
+                let queued = pendingPermissionMode == req.mode ? nil : pendingPermissionMode
+                modeRequest = nil
+                pendingPermissionMode = queued
+                if req.mode == "bypassPermissions" {
+                    bypassRejected = r["subtype"] as? String != "success"
+                    // 回覆前又排了較嚴的模式時不會走重開；之後能重開時 ⇧ Tab 一樣要給
+                    bypassDeferred = queued != nil
+                        && (r["error"] as? String)?.contains("not launched with --dangerously-skip-permissions") == true
+                }
+                if r["subtype"] as? String == "success" {
+                    permissionMode = req.mode
+                    onPermissionMode?(req.mode)
+                } else {
+                    // 未獲 Claude 確認（錯誤或未辨識回覆）：絕不套用 req.mode，維持原本已確認的 permissionMode
+                    let err = (r["error"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? L("Claude 未確認權限模式切換")
+                    if req.mode == "bypassPermissions", req.userConfirmed, queued == nil,
+                       err.contains("not launched with --dangerously-skip-permissions") {
+                        restartForBypass(rankBefore: req.rankBefore, modeChanged: req.modeChanged)
+                    } else {
+                        onPermissionModeError?(err)
+                    }
+                }
+                // 等待期間 system 可能已回報更嚴的模式，不因補送而放寬。
+                if let queued,
+                   let target = PermissionMode.rank(engine: .claude, mode: queued),
+                   let actual = confirmedClaudeRank,
+                   target <= actual {
+                    if setPermissionMode(queued) { onPermissionMode?(queued) }
+                } else {
+                    pendingPermissionMode = nil
+                    onPendingPermissionMode?(nil)
+                }
             }
-            if let r = o["response"] as? [String: Any], let id = r["request_id"] as? String, let done = defaultRequests.removeValue(forKey: id) {
+            if let r = o["response"] as? [String: Any], let id = r["request_id"] as? String, let done = settingRequests.removeValue(forKey: id) {
                 done(r["subtype"] as? String == "success")
+            }
+            if let r = o["response"] as? [String: Any], let id = r["request_id"] as? String, let done = mcpRequests.removeValue(forKey: id) {
+                done(r)
+            }
+            if let r = o["response"] as? [String: Any], let id = r["request_id"] as? String, peerDeliveryRequests.remove(id) != nil {
+                if r["subtype"] as? String == "error" {
+                    EventLog.log("聊天程序", "\(convTag)：set_peer_delivery 回覆錯誤：\(r["error"] as? String ?? "不明原因")")
+                }
+            }
+            if let r = o["response"] as? [String: Any], let id = r["request_id"] as? String, let req = heldDecisionRequests.removeValue(forKey: id) {
+                if r["subtype"] as? String == "error" {
+                    let err = (r["error"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? L("無法處理這則保留訊息")
+                    onHeldPeerMessageFeedback?(.failed(holdID: req.holdID, message: err))
+                } else if r["subtype"] as? String == "success",
+                          let body = r["response"] as? [String: Any],
+                          let outcome = body["outcome"] as? String {
+                    switch outcome {
+                    case "waiting":
+                        onHeldPeerMessageFeedback?(.waiting(holdID: req.holdID))
+                    case "not-decidable":
+                        onHeldPeerMessageFeedback?(.failed(holdID: req.holdID, message: L("這則保留訊息目前無法放行，只能拒絕或等待解除")))
+                    case "gone":
+                        resolveHeldPeerMessage(req.holdID, outcome: outcome, note: L("這則保留訊息已過期或已被處理"))
+                    case "delivered", "denied", "refused", "dropped":
+                        resolveHeldPeerMessage(req.holdID, outcome: outcome, note: "")
+                    default:
+                        let detail = outcome.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let msg = detail.isEmpty
+                            ? L("收到未預期的回覆（缺少處理結果），請再試一次或拒絕")
+                            : L("收到未辨識的處理結果（\(detail)），請再試一次或拒絕")
+                        onHeldPeerMessageFeedback?(.failed(holdID: req.holdID, message: msg))
+                    }
+                } else {
+                    onHeldPeerMessageFeedback?(.failed(holdID: req.holdID, message: L("收到不完整的控制回覆，無法確認處理結果，請再試一次或拒絕")))
+                }
             }
             // initialize 的回覆裡有可選的模型清單
             if let r = (o["response"] as? [String: Any])?["response"] as? [String: Any], let ms = r["models"] as? [[String: Any]] {
@@ -1320,15 +2563,75 @@ final class ChatSession {
         case "system":
             if o["subtype"] as? String == "init", let m = o["model"] as? String { onModel?(m) }
             if o["subtype"] as? String == "init", let t = o["terminal_slash_commands"] as? [String] { SlashCommand.terminalOnly = Set(t) }
-            if let pm = o["permissionMode"] as? String, pm != permissionMode { permissionMode = pm; onPermissionMode?(pm) }
+            // 切換中若先收到 system 事件，只採用收緊的值，放寬必須等對應請求成功。
+            if let pm = o["permissionMode"] as? String, let request = modeRequest,
+               pm != request.modeBefore, pm != request.mode {
+                modeRequest?.modeChanged = true
+            }
+            // 目前等級無法判定時，只有 plan／default 這類一定是收緊的才採用
+            if let pm = o["permissionMode"] as? String,
+               modeRequest == nil || pm == "dontAsk" || (PermissionMode.rank(engine: .claude, mode: pm) ?? 4)
+                   < (confirmedClaudeRank ?? 2) {
+                if pm != permissionMode {
+                    permissionMode = pm
+                    onPermissionMode?(pm)
+                }
+                if pendingPermissionMode == pm && modeRequest == nil {
+                    pendingPermissionMode = nil
+                    onPendingPermissionMode?(nil)
+                }
+            }
+            if o["subtype"] as? String == "peer_message_hold",
+               let holdID = o["hold_id"] as? String, !holdID.isEmpty,
+               let state = o["state"] as? String {
+                switch state {
+                case "held":
+                    heldPeerMessages.insert(holdID)
+                    status = .waiting
+                case "released", "dropped":
+                    heldPeerMessages.remove(holdID)
+                    // 結案可能先於控制回覆，晚到的結果不可套到同 ID 的新卡。
+                    heldDecisionRequests = heldDecisionRequests.filter { $0.value.holdID != holdID }
+                    if pending.isEmpty, heldPeerMessages.isEmpty, status == .waiting {
+                        status = inActiveTurn ? .working : .idle
+                    }
+                default:
+                    break
+                }
+            }
         case "stream_event", "assistant":
             // 背景子代理（parent_tool_use_id 有值）在主回合 result 之後還會繼續吐事件：那不是新的一輪，
             // 不能把已經 idle 的狀態拉回 working（不然「完成」底下又出現「正在處理」，一直到背景子代理結束，07-28）。
             // 主回合還在 working 時子代理的事件照舊（狀態本來就是 working）。
-            if status == .idle, let parent = o["parent_tool_use_id"], !(parent is NSNull) { break }
-            if status == .idle, o["isSidechain"] as? Bool == true { break }
+            if !inActiveTurn, let parent = o["parent_tool_use_id"], !(parent is NSNull) { break }
+            if !inActiveTurn, o["isSidechain"] as? Bool == true { break }
+            if !isSwallowedRename {
+                let isRateLimit = localEndpoint == nil && QuotaLimitParser.isRateLimitEvent(o)
+                let isApiError = (o["isApiErrorMessage"] as? Bool == true)
+                let mainMessage = (o["parent_tool_use_id"] == nil || o["parent_tool_use_id"] is NSNull)
+                    && o["isSidechain"] as? Bool != true
+                if mainMessage { confirmedQuota = false }
+                if isRateLimit {
+                    if mainMessage {
+                        confirmedQuota = QuotaLimitParser.isAccountWeeklyLimit(o)
+                        confirmedFive = QuotaLimitParser.isAccountFiveHourLimit(o)
+                        if confirmedFive, case let .scheduled(reset, _, _) = QuotaLimitParser.parse(text: QuotaLimitParser.extractAssistantText(from: o)) {
+                            fiveReset = reset
+                        }
+                    }
+                    currentTurnSawRateLimit = true
+                    lastTurnEndedWithRateLimit = true
+                    onAbnormalTurnEnded?()
+                } else if isApiError {
+                    currentTurnSawApiError = true
+                    lastTurnEndedWithError = true
+                    onAbnormalTurnEnded?()
+                }
+            }
             // A 的 token 不能確認仍在排隊的 B；所有後端都等各則 UUID 回送。
-            if pending.isEmpty { status = .working }
+            if !inActiveTurn { endBackgroundFollowUp() }   // 下一輪開始了，之後由工作中狀態保護
+            inActiveTurn = true
+            if pending.isEmpty && heldPeerMessages.isEmpty { status = .working }
         case "user":
             // Claude 讀進了排隊的訊息（回送）：下一輪開始了
             if o["isReplay"] as? Bool == true {
@@ -1336,6 +2639,15 @@ final class ChatSession {
                 // 當成開工會一直轉圈。真的開工時第一個 stream_event／assistant 也會設 working（agy Argon 11/6）
                 var ours = false
                 if let u = o["uuid"] as? String {
+                    if shutdownIDs.remove(u.lowercased()) != nil {
+                        if shutdownID == u.lowercased(), shutdownState == .queued {
+                            shutdownState = .working
+                        }
+                        inActiveTurn = true
+                        if pending.isEmpty && heldPeerMessages.isEmpty { status = .working }
+                        break
+                    }
+                    if shutdownState == .working { shutdownState = .notStopped }
                     taken.insert(u.lowercased())
                     ours = unacked.contains { $0.uuid == u.lowercased() }
                     unacked.removeAll { $0.uuid == u.lowercased() }
@@ -1345,7 +2657,12 @@ final class ChatSession {
                 }
                 // 換模型的回報（從預設換過去時 claude 會回一則「Set model to …」）不是一輪的開始：後面沒有 result，當成開工會一直轉圈
                 let local = ((o["message"] as? [String: Any])?["content"] as? String)?.hasPrefix("<local-command-stdout>") == true
-                if pending.isEmpty, !local, ours { status = .working }
+                if !local, ours {
+                    inActiveTurn = true
+                    if pending.isEmpty && heldPeerMessages.isEmpty {
+                        status = .working
+                    }
+                }
             }
         default: break
         }
@@ -1411,6 +2728,58 @@ enum PermissionMode {
         case "bypassPermissions": return (engine == .copilot || engine == .agy) ? 3 : 4
         default: return nil
         }
+    }
+
+    /// 跨引擎統一安全等級（0 最嚴、4 完全放行）：
+    /// - plan(0) < default(1) < acceptEdits(2) < Claude/Codex auto(3) < bypassPermissions / Copilot·agy auto(4)
+    /// 注意：Copilot 與 agy 的 auto 實際行為等同 bypassPermissions，故等級為 4，不得由 Claude/Codex 的 auto(3) 放寬取得。
+    static func securityLevel(engine: Engine, mode: String) -> Int? {
+        switch mode {
+        case "plan": return 0
+        case "default": return 1
+        case "acceptEdits": return 2
+        case "auto": return isSilentAuto(engine: engine, mode: mode) ? 4 : 3
+        case "bypassPermissions": return 4
+        default: return nil
+        }
+    }
+
+    /// 建立者的跨引擎安全等級上限（未知分類、無效模式或終端機模式一律 fail-closed 不超過 default=1）。
+    static func creatorSecurityLevel(category: String, mode: String, isTerminal: Bool) -> Int {
+        let rawLevel: Int
+        if let eng = engine(category: category) {
+            rawLevel = securityLevel(engine: eng, mode: mode) ?? 1
+        } else if category == "local" {
+            rawLevel = securityLevel(engine: .claude, mode: mode) ?? 1
+        } else {
+            let base = securityLevel(engine: .claude, mode: mode) ?? 1
+            return min(base, 1)
+        }
+        return isTerminal ? min(rawLevel, 1) : rawLevel
+    }
+
+    /// 將候選模式收緊到目標引擎上安全等級不超過 `maxLevel` 的最寬模式。
+    static func cappedMode(engine: Engine, candidate: String, maxLevel: Int) -> (mode: String, wasCapped: Bool) {
+        let valid = isValidMode(candidate) ? candidate : "default"
+        let level = securityLevel(engine: engine, mode: valid) ?? 1
+        if level <= maxLevel {
+            return (valid, false)
+        }
+        let capped: String
+        switch maxLevel {
+        case ...0:
+            capped = "plan"
+        case 1:
+            capped = "default"
+        case 2:
+            capped = "acceptEdits"
+        case 3:
+            // Copilot 與 agy 的 auto 等同全部放行（level 4），只能收緊到 acceptEdits（level 2）
+            capped = (engine == .copilot || engine == .agy) ? "acceptEdits" : "auto"
+        default:
+            capped = valid
+        }
+        return (capped, true)
     }
 
     /// 共用確認視窗標題、內文與確認鈕（ChatPane 與 SettingsPages 共用）。
@@ -1512,17 +2881,60 @@ struct ResolvedChatPermission: Equatable {
     let source: String
 }
 
+/// 建立者的權限上限快照（跨引擎與未確認模式皆適用；有未確認切換時與已確認模式取較嚴者）。
+struct PermissionCreator: Equatable {
+    let modelCategory: String
+    let confirmedMode: String
+    let pendingMode: String?
+    let isTerminal: Bool
+
+    init(
+        modelCategory: String,
+        confirmedMode: String,
+        pendingMode: String? = nil,
+        isTerminal: Bool = false
+    ) {
+        self.modelCategory = modelCategory
+        self.confirmedMode = confirmedMode
+        self.pendingMode = pendingMode
+        self.isTerminal = isTerminal
+    }
+
+    /// 建立者可授權的最高跨引擎安全等級；若有尚未確認的切換，一律取已確認與待確認兩者較嚴者。
+    var ceilingLevel: Int {
+        let confirmedLevel = PermissionMode.creatorSecurityLevel(
+            category: modelCategory,
+            mode: confirmedMode,
+            isTerminal: isTerminal
+        )
+        guard let pendingMode else { return confirmedLevel }
+        let pendingLevel = PermissionMode.creatorSecurityLevel(
+            category: modelCategory,
+            mode: pendingMode,
+            isTerminal: isTerminal
+        )
+        return min(confirmedLevel, pendingLevel)
+    }
+}
+
 /// 總指揮新建（`codenv-todo new`）與交接（`codenv-todo handoff`）單一權限決策函式（規格 §4、§6、§10）：
 /// - 回傳的 `mode` 一律為明確字串（截斷 `ChatSession` 的 `?? Prefs.permissionMode` fallback）。
-/// - 同引擎沿用：直接取舊格有效權限（舊格 nil 先轉有效值再明確寫入；絕不與預設取較寬）；舊格值無法辨識則收緊為 `"default"`。
+/// - 同引擎沿用：先取舊格有效權限（舊格 nil 先轉有效值再明確寫入；絕不與預設取較寬）；舊格值無法辨識則收緊為 `"default"`。
 /// - 跨引擎沿用：不沿用舊格，套用新引擎設定預設值，來源標 `"引擎不同，用預設"`。
-/// - 無舊格或舊格非四引擎（local／apple）：套用新引擎設定預設值（預設為 default 且無放寬時來源標 `"每次都問"`）。
+/// - 無舊格或舊格非四引擎（local／apple）：若設定頁對此引擎有明確指定（`engineDefault != nil`）照指定值，否則用 `effectiveGeneralDefault`。
+/// - **統一建立者上限**：所有分支決策完成後，只要有建立者（`creator` 或 `creatorMode`），結果一律不得比建立者寬（含同名封存舊格、明確引擎預設、非 Claude 建立者、跨引擎建立、Copilot／agy `auto` 視為全部放行、終端機與未確認模式切換取較嚴者）。
 func resolveNewChatPermission(
     engine: PermissionMode.Engine,
     predecessor: PermissionPredecessor?,
     engineDefault: String?,
-    generalDefault: String?
+    generalDefault: String?,
+    creatorMode: String? = nil,
+    creator: PermissionCreator? = nil
 ) -> ResolvedChatPermission {
+    let effectiveCreator: PermissionCreator? = creator ?? creatorMode.map {
+        PermissionCreator(modelCategory: engine.rawValue, confirmedMode: $0, pendingMode: nil, isTerminal: false)
+    }
+
     func resolveDefault(crossEngine: Bool) -> ResolvedChatPermission {
         let mode: String
         let followGeneral: Bool
@@ -1545,33 +2957,146 @@ func resolveNewChatPermission(
         return ResolvedChatPermission(mode: mode, source: "預設")
     }
 
-    guard let predecessor,
-          let oldEngine = PermissionMode.engine(category: predecessor.modelCategory) else {
-        return resolveDefault(crossEngine: false)
-    }
-
-    if oldEngine != engine {
-        return resolveDefault(crossEngine: true)
-    }
-
-    let trimmedTitle = predecessor.title.trimmingCharacters(in: .whitespacesAndNewlines)
-    let oldTitle = trimmedTitle.isEmpty ? "舊格" : trimmedTitle
-
-    if let stored = predecessor.permissionMode {
-        guard PermissionMode.isValidMode(stored) else {
-            return ResolvedChatPermission(mode: "default", source: "沿用舊格（\(oldTitle)：值無法辨識，用最嚴）")
+    let base: ResolvedChatPermission
+    let usedPredecessor: Bool
+    if let predecessor, let oldEngine = PermissionMode.engine(category: predecessor.modelCategory) {
+        if oldEngine != engine {
+            base = resolveDefault(crossEngine: true)
+            usedPredecessor = false
+        } else {
+            usedPredecessor = true
+            let trimmedTitle = predecessor.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let oldTitle = trimmedTitle.isEmpty ? "舊格" : trimmedTitle
+            if let stored = predecessor.permissionMode {
+                if !PermissionMode.isValidMode(stored) {
+                    base = ResolvedChatPermission(mode: "default", source: "沿用舊格（\(oldTitle)：值無法辨識，用最嚴）")
+                } else {
+                    let source = PermissionMode.isSilentAuto(engine: engine, mode: stored)
+                        ? "沿用舊格（\(oldTitle)，全都不問）"
+                        : "沿用舊格（\(oldTitle)）"
+                    base = ResolvedChatPermission(mode: stored, source: source)
+                }
+            } else {
+                let effectiveOld = PermissionMode.effectiveGeneralDefault(generalDefault)
+                let source = PermissionMode.isSilentAuto(engine: engine, mode: effectiveOld)
+                    ? "沿用舊格（\(oldTitle)，全都不問）"
+                    : "沿用舊格（\(oldTitle)）"
+                base = ResolvedChatPermission(mode: effectiveOld, source: source)
+            }
         }
-        let source = PermissionMode.isSilentAuto(engine: engine, mode: stored)
-            ? "沿用舊格（\(oldTitle)，全都不問）"
-            : "沿用舊格（\(oldTitle)）"
-        return ResolvedChatPermission(mode: stored, source: source)
+    } else {
+        base = resolveDefault(crossEngine: false)
+        usedPredecessor = false
     }
 
-    let effectiveOld = PermissionMode.effectiveGeneralDefault(generalDefault)
-    let source = PermissionMode.isSilentAuto(engine: engine, mode: effectiveOld)
-        ? "沿用舊格（\(oldTitle)，全都不問）"
-        : "沿用舊格（\(oldTitle)）"
-    return ResolvedChatPermission(mode: effectiveOld, source: source)
+    guard let effectiveCreator else {
+        return base
+    }
+
+    // Codex 的 acceptEdits 與 auto 都能在工作區跑指令，跨引擎只允許改檔時必須再收緊。
+    let ceiling = effectiveCreator.ceilingLevel
+    let editsOnly = engine == .codex && effectiveCreator.modelCategory != "codex" && ceiling == 2
+    let (capped, wasCapped) = PermissionMode.cappedMode(
+        engine: engine,
+        candidate: base.mode,
+        maxLevel: editsOnly ? 1 : ceiling
+    )
+    let isPureClaudeFollowDefault = (engine == .claude
+        && !usedPredecessor
+        && predecessor.flatMap({ PermissionMode.engine(category: $0.modelCategory) }) == nil
+        && engineDefault == nil
+        && effectiveCreator.modelCategory == "claude"
+        && !effectiveCreator.isTerminal
+        && effectiveCreator.pendingMode == nil)
+
+    if wasCapped {
+        if isPureClaudeFollowDefault && capped == effectiveCreator.confirmedMode {
+            return ResolvedChatPermission(mode: capped, source: "預設（跟建立者）")
+        }
+        return ResolvedChatPermission(mode: capped, source: "\(base.source)（不超過建立者上限）")
+    }
+
+    if isPureClaudeFollowDefault
+        && base.source == "預設（跟一般新聊天室）"
+        && capped == effectiveCreator.confirmedMode {
+        return ResolvedChatPermission(mode: capped, source: "預設（跟建立者）")
+    }
+    return ResolvedChatPermission(mode: capped, source: base.source)
+}
+
+/// Claude 本機 session 之間使用 SendMessage 時，判定兩端權限模式是否跨越 bypassPermissions 邊界並組裝警告文字。
+/// 依據官方文件：一邊是 bypassPermissions、另一邊是非 bypass（default／acceptEdits／auto／dontAsk／plan）→ 訊息會被保留等使用者核准；同類直接送達。
+/// 只負責判定與組裝提示文字，不改任何權限或建立行為。
+enum SendMessagePermissionWarning {
+    /// 已知的 Claude 權限模式（含官方 dontAsk 與 codenv 既有模式）。
+    static let knownClaudeModes: Set<String> = [
+        "plan", "default", "acceptEdits", "auto", "dontAsk", "bypassPermissions"
+    ]
+
+    /// 判斷單一模式是否為 bypassPermissions；nil、空白或無法辨識的值回 nil（視為查不到）。
+    static func isBypassMode(_ rawMode: String?) -> Bool? {
+        guard let rawMode else { return nil }
+        let mode = rawMode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard knownClaudeModes.contains(mode) else { return nil }
+        return mode == "bypassPermissions"
+    }
+
+    /// 取得既有 Claude 聊天室的有效已知權限模式：
+    /// - 有存值（stored != nil）時只認 knownClaudeModes，無法辨識回 nil（不硬猜成 default）。
+    /// - 沒存值（stored == nil）時回退到 generalDefault（Prefs.permissionMode）；nil 或空字串代表「預設（每次問）」視為 `"default"`，無法辨識回 nil（視為查不到）。
+    static func effectiveKnownClaudeMode(stored: String?, generalDefault: String?) -> String? {
+        if let stored {
+            let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+            return knownClaudeModes.contains(trimmed) ? trimmed : nil
+        }
+        guard let generalDefault else { return "default" }
+        let trimmed = generalDefault.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "default" }
+        return knownClaudeModes.contains(trimmed) ? trimmed : nil
+    }
+
+    /// 判斷新聊天室與對方（呼叫者或所屬總指揮）是否跨 bypassPermissions 邊界。
+    /// 非 Claude 聊天室（任一方引擎非 "claude"）或查不到任一方模式時回 false。
+    static func hasBypassMismatch(
+        newEngine: String,
+        newMode: String?,
+        peerEngine: String? = "claude",
+        peerMode: String?
+    ) -> Bool {
+        guard newEngine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "claude",
+              (peerEngine ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "claude",
+              let newIsBypass = isBypassMode(newMode),
+              let peerIsBypass = isBypassMode(peerMode) else {
+            return false
+        }
+        return newIsBypass != peerIsBypass
+    }
+
+    /// 組裝單行警告文字；不需要警告（同類、非 Claude、或查不到任一方模式）時回 nil。
+    static func warningMessage(
+        newEngine: String,
+        newMode: String?,
+        peerEngine: String? = "claude",
+        peerMode: String?,
+        peerLabel: String? = nil
+    ) -> String? {
+        guard hasBypassMismatch(
+            newEngine: newEngine,
+            newMode: newMode,
+            peerEngine: peerEngine,
+            peerMode: peerMode
+        ),
+        let x = newMode?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let y = peerMode?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return nil
+        }
+        let cleanedPeer = (peerLabel ?? "")
+            .components(separatedBy: .newlines)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let who = cleanedPeer.isEmpty ? "你" : cleanedPeer
+        return "注意：新聊天室的權限模式是 \(x)，\(who) 是 \(y)；兩邊用 SendMessage 傳的訊息會被保留、要使用者核准才送到。"
+    }
 }
 
 /// 模型選單的一項（Claude 啟動時回報的清單）
@@ -1674,20 +3199,14 @@ final class WriteGate: @unchecked Sendable {
 final class ChatDrain {
     let process: Process
     let group: pid_t?
-    private let lidInterrupt: Bool
-    init(process: Process, group: pid_t?, lidInterrupt: Bool = false) {
-        self.process = process; self.group = group; self.lidInterrupt = lidInterrupt
+    init(process: Process, group: pid_t?) {
+        self.process = process; self.group = group
     }
 
     /// 群組確認空了就鎖死成「已結束」：之後就算 pid 被系統回收、剛好變成別的群組的編號，也不會誤判成還活著或誤殺。
     /// （群組還有成員時 pgid 不會被回收；只有「群組空了之後 pid 空間繞一圈又剛好成為群組組長」才可能，鎖死後這個窗口只剩第一次判斷之前）
     private let lock = NSLock()
     private var groupGone = false
-    private var forceKillSent = false
-    var didForceKillForLidInterrupt: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return lidInterrupt && forceKillSent
-    }
     var isAlive: Bool {
         if process.isRunning { return true }
         guard let g = group else { return false }
@@ -1702,12 +3221,8 @@ final class ChatDrain {
     }
     func sendKill() {
         let pid = process.processIdentifier
-        var sent = false
-        if let g = group, isAlive, kill(-g, SIGKILL) == 0 { sent = true }
-        if process.isRunning, kill(pid, SIGKILL) == 0 { sent = true }
-        if sent, lidInterrupt {
-            lock.lock(); forceKillSent = true; lock.unlock()
-        }
+        if let g = group, isAlive { _ = kill(-g, SIGKILL) }
+        if process.isRunning { _ = kill(pid, SIGKILL) }
     }
     /// 背景等：最多 5 秒（SIGTERM 階段），還活著就 SIGKILL，確認結束後在主執行緒呼叫 done
     func watchInBackground(done: @escaping () -> Void) {

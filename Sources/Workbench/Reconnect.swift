@@ -74,6 +74,43 @@ enum WakeCommanderRunningDecision: Equatable {
     case needsWake
 }
 
+/// codenv-todo touch 的目標解析結果（純邏輯，供 MainWindowController 與單測共用）
+enum TouchTargetResolution: Equatable {
+    case target(Conversation)
+    case failure(String)
+}
+
+/// 喚醒啟動嘗試結果：區分已啟動、已在線、舊程序仍在別處收尾、與其他失敗原因
+enum TouchStartAttempt: Equatable {
+    case started
+    case alreadyRunning
+    case liveElsewhere(pid: Int32)
+    case failed(String)
+}
+
+/// Claude 登錄檔摘要（與 ClaudeSessions.registration 對齊）
+struct TouchRegistration: Equatable {
+    var pid: Int32
+    var name: String
+}
+
+/// codenv-todo touch 的執行環境依賴（便於隔離測試重置計時、同名失敗、權限邊界、收尾重試）
+struct TouchRuntime {
+    var isPlaced: (UUID) -> Bool
+    var markWoken: (UUID) -> Void
+    var unmarkWoken: (UUID) -> Void
+    var resetIdleTimer: (UUID) -> Void
+    var isRunning: (Conversation) -> Bool
+    var currentPID: (Conversation) -> Int32?
+    var registration: (Conversation) -> TouchRegistration?
+    var tryStart: (Conversation) -> TouchStartAttempt
+    var scheduleAfter: (TimeInterval, @escaping () -> Void) -> Void
+    var now: () -> Date
+    var totalTimeout: TimeInterval = 20
+    var liveElsewhereTimeout: TimeInterval = 10
+    var pollInterval: TimeInterval = 0.3
+}
+
 /// codenv-todo wake --commander 的執行環境依賴（便於隔離測試「已在線不重開」等邏輯，不碰真實程序）
 struct WakeCommanderRuntime {
     var processSnapshot: (Conversation) -> WakeCommanderProcessSnapshot
@@ -136,10 +173,9 @@ extension Store {
     ///   同深度符合多個總指揮回 `.ambiguous`（fail-closed）；孤立分組／完全未歸組／程式碼學習專區回 `.none`（不兜底到第一個總指揮）。
     /// - 不以 `session.chief == c.id` 短路，確保 chief 被搬離原分組範圍（但 `session.chief` 尚未清除）時仍依實際分組判定。
     func resolveWakeCommanderSession(of conversationID: UUID) -> WakeCommanderSessionResolution {
-        guard let c = conversation(conversationID), !c.isGadget else { return .none }
+        guard let c = conversation(conversationID), !c.isGadget, !wantsVocab(c) else { return .none }
         guard let g = explicitWakeGroup(of: c) else { return .none }
-        if let lab = groups.first(where: { $0.name == Store.codeLabGroupName && $0.parentID == nil }),
-           isGroup(g, within: lab.id) {
+        if isInSpecialAreaGroup(g) {
             return .none
         }
         var bestDepth = -1
@@ -268,11 +304,274 @@ extension Store {
             }
         }
     }
+
+    /// codenv-todo touch <名字> 的目標解析：
+    /// - 名字在全域未封存聊天室中必須唯一（同名超過一格即拒絕，不做同總指揮消歧義）；
+    /// - 權限範圍同現行 wake，另允許「區長叫醒自己所屬的總指揮」（不可叫別的總指揮或本組區外成員）。
+    func resolveTouchTarget(name raw: String, caller: String?) -> TouchTargetResolution {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return .failure("要寫聊天室的名字（側欄上的名字）") }
+        let allNamed = conversations.filter { !$0.isGadget && $0.title == name }
+        let unarchived = allNamed.filter { !isArchived($0) }
+        let unarchivedChats = unarchived.filter { Store.isChat($0) }
+        if unarchivedChats.count > 1 {
+            let ids = unarchivedChats.map { String($0.id.uuidString.prefix(8)).lowercased() }.joined(separator: "、")
+            return .failure("有 \(unarchivedChats.count) 個未封存聊天室都叫「\(name)」（\(ids)），先在 codenv 裡改成不同的名字再喚醒")
+        }
+        guard let target = unarchivedChats.first else {
+            if !unarchived.isEmpty {
+                return .failure("「\(name)」是終端機、瀏覽器或草稿，不喚醒")
+            }
+            if !allNamed.isEmpty {
+                return .failure("「\(name)」已經封存，不喚醒")
+            }
+            return .failure("找不到叫「\(name)」的聊天室（名字要跟側欄上一樣）")
+        }
+        if let lead = areaLeadContext(caller: caller) {
+            let inOwnArea = areaLeadMembers(lead).contains(where: { $0.id == target.id })
+            let isOwnCommander = lead.session.chief == target.id
+                && commander(of: target.id)?.id == lead.session.id
+            guard inOwnArea || isOwnCommander else {
+                return .failure("目標「\(name)」不在區長管理範圍內（只可叫醒本區成員或自己所屬的總指揮）")
+            }
+        }
+        return .target(target)
+    }
+
+    /// 執行 codenv-todo touch <名字>：
+    /// - 名字在未封存聊天室須唯一；非 Claude 回成功但不開程序；
+    /// - 已在線不重開，直接重置閒置計時；未在線則啟動並重置閒置計時；
+    /// - 若剛被回收仍在別處收尾（.liveElsewhere），於時限內重試等舊程序退出再開；
+    /// - 全程不新掛監看、不撤銷既有監看。
+    func executeTouch(
+        name raw: String,
+        caller: String?,
+        runtime: TouchRuntime,
+        done: @escaping ([String: Any]) -> Void
+    ) {
+        if let soloErr = soloModeCommandError(cmd: "touch", caller: caller, target: raw) {
+            return done(["ok": false, "error": soloErr])
+        }
+        let target: Conversation
+        switch resolveTouchTarget(name: raw, caller: caller) {
+        case .failure(let error):
+            return done(["ok": false, "error": error])
+        case .target(let conv):
+            target = conv
+        }
+        let shortID = String(target.id.uuidString.prefix(8)).lowercased()
+        if let model = target.model, model.contains(":"),
+           let engine = model.split(separator: ":", maxSplits: 1).first {
+            return done([
+                "ok": true,
+                "name": target.title,
+                "id": shortID,
+                "engine": String(engine),
+                "note": "非 Claude 聊天室不需要喚醒，用 codenv-todo send"
+            ])
+        }
+
+        let startTime = runtime.now()
+        let totalDeadline = startTime.addingTimeInterval(runtime.totalTimeout)
+        let drainDeadline = startTime.addingTimeInterval(min(runtime.liveElsewhereTimeout, runtime.totalTimeout))
+
+        func pollRegistration(alreadyRunning: Bool) {
+            let latest = conversation(target.id) ?? target
+            if let reg = runtime.registration(latest), reg.pid == runtime.currentPID(latest) {
+                runtime.resetIdleTimer(latest.id)
+                return done([
+                    "ok": true,
+                    "alreadyRunning": alreadyRunning,
+                    "name": reg.name,
+                    "pid": Int(reg.pid),
+                    "placed": runtime.isPlaced(latest.id)
+                ])
+            }
+            if !runtime.isRunning(latest) {
+                if !alreadyRunning { runtime.unmarkWoken(latest.id) }
+                return done(["ok": false, "error": "claude 程序開了又結束了，原因看 codenv 那格的紀錄"])
+            }
+            if runtime.now() > totalDeadline {
+                let alive = runtime.isRunning(latest)
+                if !alive || !runtime.isPlaced(latest.id) {
+                    if !alreadyRunning { runtime.unmarkWoken(latest.id) }
+                }
+                let pidText = runtime.currentPID(latest).map(String.init) ?? "?"
+                return done([
+                    "ok": false,
+                    "error": alive
+                        ? "claude 程序開了（\(pidText)），但 \(Int(runtime.totalTimeout)) 秒內登錄檔（sessions/<pid>.json）沒出現，ListAgents 可能還找不到"
+                        : "claude 程序開了又結束了，原因看 codenv 那格的紀錄"
+                ])
+            }
+            runtime.scheduleAfter(runtime.pollInterval) {
+                pollRegistration(alreadyRunning: alreadyRunning)
+            }
+        }
+
+        if runtime.isRunning(target) {
+            runtime.resetIdleTimer(target.id)
+            if let reg = runtime.registration(target), reg.pid == runtime.currentPID(target) {
+                return done([
+                    "ok": true,
+                    "alreadyRunning": true,
+                    "name": reg.name,
+                    "pid": Int(reg.pid),
+                    "placed": runtime.isPlaced(target.id)
+                ])
+            }
+            pollRegistration(alreadyRunning: true)
+            return
+        }
+
+        runtime.markWoken(target.id)
+        runtime.resetIdleTimer(target.id)
+
+        func attemptStart() {
+            if let soloErr = soloModeTargetError(caller: caller, targetID: target.id) {
+                runtime.unmarkWoken(target.id)
+                return done(["ok": false, "error": soloErr])
+            }
+            guard let latest = conversation(target.id), Store.isChat(latest), !isArchived(latest) else {
+                runtime.unmarkWoken(target.id)
+                return done(["ok": false, "error": "找不到可喚醒的聊天室「\(target.title)」"])
+            }
+            switch runtime.tryStart(latest) {
+            case .alreadyRunning:
+                runtime.resetIdleTimer(latest.id)
+                pollRegistration(alreadyRunning: true)
+            case .started:
+                runtime.markWoken(latest.id)
+                runtime.resetIdleTimer(latest.id)
+                pollRegistration(alreadyRunning: false)
+            case .liveElsewhere(let pid):
+                if runtime.now() < drainDeadline {
+                    runtime.scheduleAfter(runtime.pollInterval) { attemptStart() }
+                } else {
+                    runtime.unmarkWoken(latest.id)
+                    done(["ok": false, "error": "這段對話正在別處進行（程序 \(pid)），不重複開"])
+                }
+            case .failed(let why):
+                runtime.unmarkWoken(latest.id)
+                done(["ok": false, "error": why])
+            }
+        }
+
+        attemptStart()
+    }
+
+    struct WakeWatchPlan: Equatable {
+        let assigner: Conversation
+        let params: ResolvedAutoWatchParams
+    }
+
+    struct WakeWatchPreparation: Equatable {
+        let plan: WakeWatchPlan?
+        let canRevokeOldWatch: Bool
+        let targetWorkDir: String?
+        let isolatedTestState: Bool
+    }
+
+    /// 計算 wake 時的自動監看處置：純 wake（keep／default）既不新掛也不撤銷既有監看；明確 --watch 才驗證並建表；明確 --no-watch 才允許撤銷舊監看。
+    func prepareWakeWatch(
+        caller: Conversation?,
+        target: Conversation,
+        watchRequest: AutoWatchRequest,
+        scoped: Bool,
+        isolatedTestState: Bool = AutoWatchPolicy.isIsolatedTestState()
+    ) -> Result<WakeWatchPreparation, AutoWatchPolicyError> {
+        let isNonClaude = target.model?.contains(":") == true
+        let targetWorkDir = target.worktreePath ?? project(target.projectID)?.path
+        let decision = AutoWatchPolicy.wakeWatchDecision(mode: watchRequest.mode)
+        var pendingPlan: WakeWatchPlan? = nil
+
+        if decision.shouldAttachWatch {
+            if scoped {
+                return .failure(AutoWatchPolicyError("沙盒聊天室不能建立或操作派工監看"))
+            }
+            if isNonClaude {
+                return .failure(AutoWatchPolicyError("非 Claude 聊天室不需要喚醒，請改用 codenv-todo send --watch"))
+            }
+            guard let assigner = resolveAutoWatchAssigner(caller: caller, target: target) else {
+                return .failure(AutoWatchPolicyError("只有所屬總指揮或區長能對同組管理範圍內的下層建立派工監看"))
+            }
+            switch AutoWatchPolicy.validateParams(watchRequest, isWake: true, targetWorkDir: targetWorkDir, isolated: isolatedTestState) {
+            case .success(let resolved):
+                pendingPlan = WakeWatchPlan(assigner: assigner, params: resolved)
+            case .failure(let err):
+                return .failure(err)
+            }
+        }
+
+        let canRevokeOldWatch = !scoped && !isNonClaude && decision.shouldRevokeExistingWatches
+            && resolveAutoWatchAssigner(caller: caller, target: target) != nil
+
+        return .success(WakeWatchPreparation(
+            plan: pendingPlan,
+            canRevokeOldWatch: canRevokeOldWatch,
+            targetWorkDir: targetWorkDir,
+            isolatedTestState: isolatedTestState
+        ))
+    }
+
+    /// 將 prepareWakeWatch 的決策套用至 wake 回應與 WatchTokenStore。
+    func applyWakeWatchOutcome(
+        to reply: [String: Any],
+        target: Conversation,
+        preparation: WakeWatchPreparation,
+        tokens: WatchTokenStore = BrowserServer.shared.watchTokens,
+        appInstanceID: String = BrowserServer.shared.appInstanceID
+    ) -> [String: Any] {
+        var out = reply
+        guard out["ok"] as? Bool == true, out["engine"] == nil else {
+            return out
+        }
+        if let plan = preparation.plan {
+            if let entry = tokens.issue(
+                assignerID: plan.assigner.id,
+                targetID: target.id,
+                targetTitle: target.title,
+                ttl: plan.params.ttl,
+                grace: plan.params.grace,
+                startGrace: plan.params.startGrace,
+                interval: plan.params.interval,
+                watchFile: plan.params.watchFile
+            ) {
+                out["targetID"] = target.id.uuidString.lowercased()
+                out["assignerID"] = plan.assigner.id.uuidString.lowercased()
+                out["watchID"] = entry.watchID
+                out["watchToken"] = entry.token
+                out["appInstanceID"] = appInstanceID
+                out["isolatedTestState"] = preparation.isolatedTestState
+                out["watchTTL"] = Int(plan.params.ttl)
+                out["watchGrace"] = Int(plan.params.grace)
+                out["watchStartGrace"] = Int(plan.params.startGrace)
+                out["watchInterval"] = Int(plan.params.interval)
+                if let wf = plan.params.watchFile { out["watchFile"] = wf }
+                if let root = preparation.targetWorkDir, !root.isEmpty { out["watchAllowedRoot"] = root }
+                if AutoWatchPolicy.shouldQuietExitWhenIdle(targetModelCategory: target.modelCategory, watchFile: plan.params.watchFile) {
+                    out["watchQuietOnIdle"] = true
+                }
+            } else {
+                EventLog.log("自動監看", "無法核發監看權杖（target=\(target.title)），本次喚醒未掛上自動監看")
+                out["watchError"] = "無法產生監看權杖，本次喚醒未掛上自動監看"
+            }
+        } else if preparation.canRevokeOldWatch {
+            let revoked = tokens.revokeAll(forTarget: target.id)
+            if !revoked.isEmpty {
+                out["revokedWatchIDs"] = revoked.map(\.watchID)
+            }
+        }
+        return out
+    }
 }
 
 extension MainWindowController {
     /// codenv-todo wake --commander：只喚醒呼叫者所屬 team 的上層總指揮（不收名字參數；已在線直接回「已在線」不重開）。
     func wakeCommander(caller: String?, done: @escaping ([String: Any]) -> Void) {
+        if let soloErr = store.soloModeCommandError(cmd: "wake", caller: caller, wakeCommander: true) {
+            return done(["ok": false, "error": soloErr])
+        }
         let runtime = WakeCommanderRuntime(
             processSnapshot: { [weak self] chief in
                 let isNonClaude = chief.model?.contains(":") == true
@@ -299,12 +598,15 @@ extension MainWindowController {
     /// codenv-todo wake <名字>：把那段聊天室的 claude 開起來（不送訊息），等到登錄檔（sessions/<pid>.json）出現、名字對了才回成功；最多等 20 秒。
     /// 不在版面上的也開，但不擺進版面（Workspace.woken 讓它不被 releaseUnplaced 收掉）；終端機、瀏覽器、草稿、封存的不開
     func wake(name raw: String, caller: String? = nil, done: @escaping ([String: Any]) -> Void) {
-        wake(name: raw, caller: caller, watchRequest: AutoWatchRequest(mode: .off), scoped: false, done: done)
+        wake(name: raw, caller: caller, watchRequest: AutoWatchRequest(mode: .keep), scoped: false, done: done)
     }
 
     func wake(name raw: String, caller: String? = nil, watchRequest: AutoWatchRequest, scoped: Bool = false, done: @escaping ([String: Any]) -> Void) {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return done(["ok": false, "error": "要寫聊天室的名字（側欄上的名字）"]) }
+        if let soloErr = store.soloModeCommandError(cmd: "wake", caller: caller, target: name) {
+            return done(["ok": false, "error": soloErr])
+        }
         var hits: [Conversation]
         if let lead = store.areaLeadContext(caller: caller) {
             let (target, error) = store.areaLeadTarget(name, context: lead)
@@ -329,80 +631,18 @@ extension MainWindowController {
         guard Store.isChat(c) else { return done(["ok": false, "error": "「\(name)」是終端機、瀏覽器或草稿，不喚醒"]) }
         guard !store.isArchived(c) else { return done(["ok": false, "error": "「\(name)」已經封存，不喚醒"]) }
 
-        let isNonClaude = c.model?.contains(":") == true
         let callerConv = store.conversation(callerPrefix: caller)
-        let isolatedTestState = AutoWatchPolicy.isIsolatedTestState()
-        let targetWorkDir = c.worktreePath ?? store.project(c.projectID)?.path
-        var pendingWatchPlan: (assigner: Conversation, params: ResolvedAutoWatchParams)? = nil
-
-        switch watchRequest.mode {
-        case .off:
-            break
-        case .explicit:
-            if scoped {
-                return done(["ok": false, "error": "沙盒聊天室不能建立或操作派工監看"])
-            }
-            if isNonClaude {
-                return done(["ok": false, "error": "非 Claude 聊天室不需要喚醒，請改用 codenv-todo send --watch"])
-            }
-            guard let assigner = store.resolveAutoWatchAssigner(caller: callerConv, target: c) else {
-                return done(["ok": false, "error": "只有所屬總指揮或區長能對同組管理範圍內的下層建立派工監看"])
-            }
-            switch AutoWatchPolicy.validateParams(watchRequest, isWake: true, targetWorkDir: targetWorkDir, isolated: isolatedTestState) {
-            case .success(let resolved):
-                pendingWatchPlan = (assigner, resolved)
-            case .failure(let err):
-                return done(["ok": false, "error": err.message])
-            }
-        case .default:
-            if !scoped && !isNonClaude,
-               let assigner = store.resolveAutoWatchAssigner(caller: callerConv, target: c),
-               case .success(let resolved) = AutoWatchPolicy.validateParams(watchRequest, isWake: true, targetWorkDir: targetWorkDir, isolated: isolatedTestState) {
-                pendingWatchPlan = (assigner, resolved)
-            }
+        let preparation: Store.WakeWatchPreparation
+        switch store.prepareWakeWatch(caller: callerConv, target: c, watchRequest: watchRequest, scoped: scoped) {
+        case .success(let prep):
+            preparation = prep
+        case .failure(let err):
+            return done(["ok": false, "error": err.message])
         }
 
-        let canRevokeOldWatch = !scoped && !isNonClaude && watchRequest.mode == .off
-            && store.resolveAutoWatchAssigner(caller: callerConv, target: c) != nil
-
-        wakeConversation(c) { reply in
-            var out = reply
-            if out["ok"] as? Bool == true, out["engine"] == nil {
-                if let plan = pendingWatchPlan {
-                    if let entry = BrowserServer.shared.watchTokens.issue(
-                        assignerID: plan.assigner.id,
-                        targetID: c.id,
-                        targetTitle: c.title,
-                        ttl: plan.params.ttl,
-                        grace: plan.params.grace,
-                        startGrace: plan.params.startGrace,
-                        interval: plan.params.interval,
-                        watchFile: plan.params.watchFile
-                    ) {
-                        out["targetID"] = c.id.uuidString.lowercased()
-                        out["assignerID"] = plan.assigner.id.uuidString.lowercased()
-                        out["watchID"] = entry.watchID
-                        out["watchToken"] = entry.token
-                        out["appInstanceID"] = BrowserServer.shared.appInstanceID
-                        out["isolatedTestState"] = isolatedTestState
-                        out["watchTTL"] = Int(plan.params.ttl)
-                        out["watchGrace"] = Int(plan.params.grace)
-                        out["watchStartGrace"] = Int(plan.params.startGrace)
-                        out["watchInterval"] = Int(plan.params.interval)
-                        if let wf = plan.params.watchFile { out["watchFile"] = wf }
-                        if let root = targetWorkDir, !root.isEmpty { out["watchAllowedRoot"] = root }
-                    } else {
-                        EventLog.log("自動監看", "無法核發監看權杖（target=\(c.title)），本次喚醒未掛上自動監看")
-                        out["watchError"] = "無法產生監看權杖，本次喚醒未掛上自動監看"
-                    }
-                } else if canRevokeOldWatch {
-                    let revoked = BrowserServer.shared.watchTokens.revokeAll(forTarget: c.id)
-                    if !revoked.isEmpty {
-                        out["revokedWatchIDs"] = revoked.map(\.watchID)
-                    }
-                }
-            }
-            done(out)
+        wakeConversation(c) { [weak self] reply in
+            guard let self else { return done(reply) }
+            done(self.store.applyWakeWatchOutcome(to: reply, target: c, preparation: preparation))
         }
     }
 
@@ -431,6 +671,36 @@ extension MainWindowController {
         }
         poll()
     }
+
+    /// codenv-todo touch <名字>：在線則重置閒置計時不重開，離線則叫醒（剛回收仍在收尾則重試再開）；不新掛也不撤銷監看。
+    func touch(name raw: String, caller: String? = nil, done: @escaping ([String: Any]) -> Void) {
+        let runtime = TouchRuntime(
+            isPlaced: { [weak self] id in self?.store.locate(id) != nil },
+            markWoken: { [weak self] id in _ = self?.workspace.woken.insert(id) },
+            unmarkWoken: { [weak self] id in _ = self?.workspace.woken.remove(id) },
+            resetIdleTimer: { [weak self] id in self?.workspace.resetIdleTimer(for: id) },
+            isRunning: { [weak self] conv in
+                (self?.workspace.panes[conv.id] as? ChatPane)?.session.isRunning == true
+            },
+            currentPID: { [weak self] conv in
+                (self?.workspace.panes[conv.id] as? ChatPane)?.session.pid
+            },
+            registration: { conv in
+                ClaudeSessions.registration(of: conv.claudeSession).map { TouchRegistration(pid: $0.pid, name: $0.name) }
+            },
+            tryStart: { [weak self] conv in
+                guard let pane = self?.workspace.pane(for: conv) as? ChatPane else {
+                    return .failed("開不出這格")
+                }
+                return pane.tryWakeStart()
+            },
+            scheduleAfter: { delay, block in
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: block)
+            },
+            now: { Date() }
+        )
+        store.executeTouch(name: raw, caller: caller, runtime: runtime, done: done)
+    }
 }
 
 extension ChatPane {
@@ -453,19 +723,28 @@ extension ChatPane {
         ownSessionStarted()
     }
 
+    /// 喚醒（codenv-todo wake / touch）：只把這段的 claude 程序開起來，不送任何訊息、不改模型和權限模式。
+    func tryWakeStart() -> TouchStartAttempt {
+        let s = session
+        if s.agyModel != nil || s.codexModel != nil || s.copilotModel != nil || s.mlxModel != nil || s.appleModel != nil || s.localEndpoint != nil {
+            return .failed(L("這段用的不是 Claude，沒有 Claude 程序可以喚醒"))
+        }
+        if s.isRunning { return .alreadyRunning }
+        if s.forkFrom != nil { return .failed(L("這段對話正在等「接手」複製，先在 codenv 裡處理")) }
+        if let l = liveElsewhere(), l.kind != "recent" { return .liveElsewhere(pid: l.pid) }
+        guard s.start() else { return .failed(L("claude 開不起來（看 codenv 那格的錯誤訊息）")) }
+        ownSessionStarted()
+        return .started
+    }
+
     /// 喚醒（codenv-todo wake）：只把這段的 claude 程序開起來，不送任何訊息、不改模型和權限模式。
     /// 回傳 nil＝開了或本來就在跑；不然是原因。沒有紀錄檔（還沒聊過）的也開（用這段的編號開新的，不花模型回合）
     func wakeStart() -> String? {
-        let s = session
-        if s.agyModel != nil || s.codexModel != nil || s.copilotModel != nil || s.mlxModel != nil || s.appleModel != nil || s.localEndpoint != nil {
-            return L("這段用的不是 Claude，沒有 Claude 程序可以喚醒")
+        switch tryWakeStart() {
+        case .started, .alreadyRunning: return nil
+        case .liveElsewhere(let pid): return L("這段對話正在別處進行（程序 \(pid)），不重複開")
+        case .failed(let why): return why
         }
-        if s.isRunning { return nil }
-        if s.forkFrom != nil { return L("這段對話正在等「接手」複製，先在 codenv 裡處理") }
-        if let l = liveElsewhere(), l.kind != "recent" { return L("這段對話正在別處進行（程序 \(l.pid)），不重複開") }
-        guard s.start() else { return L("claude 開不起來（看 codenv 那格的錯誤訊息）") }
-        ownSessionStarted()
-        return nil
     }
 }
 

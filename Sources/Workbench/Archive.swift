@@ -1,8 +1,8 @@
 import Foundation
 
-// 封存：一個禮拜沒碰的對話收進那個資料夾的「封存」裡（側欄最下面一個按鈕，展開是灰色字）。
-// 「沒碰」＝最後一次打開，和最後一次有新內容（紀錄檔修改時間），兩個都超過 7 天。
-// 正在跑的、正擺在畫面某一格的不收；打開封存裡的對話就算碰過，自己回到上面。
+// 封存：手動封存的對話收進「封存」裡（側欄最下面一個按鈕，展開是灰色字）；自動封存預設關閉，打開後才把久沒碰的對話收進封存。
+// 「沒碰」＝最後一次打開，和最後一次有新內容（紀錄檔修改時間），兩個都超過設定的天數（Prefs.shared.archiveDays）。
+// 正在跑的、正擺在畫面某一格的、總指揮聊天室不自動封存；打開封存裡的對話就算碰過，自己回到上面。
 
 extension Store {
     static var archiveAfter: TimeInterval { TimeInterval(Prefs.shared.archiveDays) * 24 * 3600 }
@@ -18,7 +18,7 @@ extension Store {
         if out != lastActivity { lastActivity = out }
         assignMissingOrders()
         // 第一次掃描時已經封存的聊天室記成「舊封存」，不補寫 README；
-        // 之後才變成封存的（逾 7 天自動收、手動封存）才寫。取消封存後再封存就算新的。
+        // 之後才變成封存的（自動收、手動封存）才寫。取消封存後再封存就算新的。
         if archivedAtLaunch == nil {
             archivedAtLaunch = Set(conversations.filter { isArchived($0) }.map(\.id))
         } else {
@@ -31,6 +31,7 @@ extension Store {
 
     func isArchived(_ c: Conversation) -> Bool {
         if c.manualArchive == true { return true }               // 自己按了封存
+        if !Prefs.shared.autoArchive { return false }            // 自動封存預設關閉
         if status[c.id] == .working || status[c.id] == .waiting { return false } // 正在跑
         if locate(c.id) != nil { return false }                  // 擺在畫面上
         if sessions.contains(where: { $0.chief == c.id }) { return false }   // 總指揮聊天室不自動封存（阿公 11/7）
@@ -67,18 +68,29 @@ extension Store {
         }
     }
 
-    /// 右鍵「封存」／「取消封存」
-    func setArchived(_ id: UUID, _ on: Bool) {
+    /// 右鍵「封存」／「取消封存」。quiet＝只收起來：不產生摘要、不整理框（archive --quiet 用）
+    func setArchived(_ id: UUID, _ on: Bool, quiet: Bool = false) {
         guard let i = conversations.firstIndex(where: { $0.id == id }) else { return }
         conversations[i].manualArchive = on ? true : nil
+        // 取消封存或使用者重新封存時清除本次執行的摘要重試上限與冷卻，允許再試
+        ArchiveReadme.clearRetryState(for: id)
         // 取消封存：當作剛碰過，不然一個禮拜沒碰的規則又會馬上把它收回去
-        if !on { conversations[i].lastOpened = Date() }
+        if !on {
+            conversations[i].lastOpened = Date()
+            archivedAtLaunch?.remove(id)   // 之後再封存就算新的
+        }
         if on {
             // 封存絕不刪除未送達／不確定派工 outbox 原文；只清除進行中旗標並通知派工者已保留（僅 --discard 才刪）。
             clearInterrupted(id)
             preserveDispatchesOnArchive(conversationID: id)
-            pruneBundles()
-            archiveReadmeIfNeeded(id)
+            if quiet {
+                // 記成「已知的封存」，refreshActivity 才不會事後補摘要（下次啟動的第一次掃描本來就算舊封存）
+                archivedAtLaunch?.insert(id)
+            } else {
+                pruneBundles()
+                archiveReadmeIfNeeded(id)
+            }
+            onConversationArchived?(id)
         }
     }
 

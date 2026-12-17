@@ -7,7 +7,8 @@ enum ImageCache {
 
     static func directory(_ name: String, base: URL? = nil, maxAge: TimeInterval = 7 * 86400) -> URL {
         let fm = FileManager.default
-        let root = base ?? fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("codenv")
+        let root = base ?? ClaudeTestRoots.unitRoot?.appendingPathComponent("Caches")
+            ?? fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("codenv")
         let dir = root.appendingPathComponent(name)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)      // 以前建的（0755）也收緊

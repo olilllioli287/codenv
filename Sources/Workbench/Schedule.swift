@@ -97,23 +97,49 @@ final class ScheduleStore: ObservableObject {
         return Edition.support("schedules.json")
     }()
 
-    init() {
-        if let d = try? Data(contentsOf: Self.file) {
+    private let fileURL: URL
+
+    init(file: URL = ScheduleStore.file) {
+        self.fileURL = file
+        if let d = try? Data(contentsOf: file) {
             let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-            if let list = try? dec.decode([WakeSchedule].self, from: d) { items = list; loadedOK = !d.isEmpty }
-            else if !d.isEmpty {
+            if let list = try? dec.decode([WakeSchedule].self, from: d) {
+                items = list
+                loadedOK = !d.isEmpty
+            } else if !d.isEmpty {
                 // 讀不懂（壞了或新版格式）：原檔另存一份，並且不再存檔蓋掉它（排程變空的話，下次 save 會把原檔洗掉）
+                protectOriginal = true
                 let f = DateFormatter(); f.dateFormat = "MMdd-HHmmss"
-                let bad = Self.file.deletingLastPathComponent().appendingPathComponent("schedules.json.讀不到-\(f.string(from: Date()))")
-                if (try? d.write(to: bad)) == nil { protectOriginal = true }
-                NSLog("排程：schedules.json 讀不到，已另存 %@", bad.lastPathComponent)
-                EventLog.log(L("檔案"), L("schedules.json 無法讀取，已備份為 \(bad.lastPathComponent)"))
+                let bad = file.deletingLastPathComponent().appendingPathComponent("schedules.json.讀不到-\(f.string(from: Date()))")
+                if (try? d.write(to: bad)) != nil {
+                    NSLog("排程：schedules.json 讀不到，已另存 %@", bad.lastPathComponent)
+                    EventLog.log(L("檔案"), L("schedules.json 無法讀取，已備份為 \(bad.lastPathComponent)"))
+                } else {
+                    NSLog("排程：schedules.json 讀不到，另存副本失敗；原檔仍保留")
+                    EventLog.log(L("檔案"), L("schedules.json 無法讀取，另存副本失敗；原檔仍受保護"))
+                }
+            } else if Self.backupHasData(for: file) {
+                // 主檔為 0 byte 但 .備份仍有資料：保護原檔與備份，避免新寫入後下次啟動洗掉備份
+                protectOriginal = true
+                NSLog("排程：schedules.json 是空檔但備份有資料，本次不存排程以保護備份")
+                EventLog.log(L("檔案"), L("schedules.json 是空檔但備份有資料，本次不存排程以保護備份"))
             }
-        } else if (try? Data(contentsOf: Self.file)) == nil, FileManager.default.fileExists(atPath: Self.file.path) {
-            protectOriginal = true      // 檔案在但讀不出來（權限、暫時讀不到）：不能當成沒有排程，不然下次存檔會蓋掉。空檔不算（讀得到、沒東西可保護）
+        } else if FileManager.default.fileExists(atPath: file.path) {
+            protectOriginal = true      // 檔案在但讀不出來（權限、暫時讀不到）：不能當成沒有排程，不然下次存檔會蓋掉
             NSLog("排程：schedules.json 存在但讀不出來，本次不存排程")
             EventLog.log(L("檔案"), L("schedules.json 存在但讀不出來，本次不存排程以保護原檔"))
         }
+    }
+
+    private static func backupHasData(for file: URL) -> Bool {
+        let backup = file.appendingPathExtension("備份")
+        guard FileManager.default.fileExists(atPath: backup.path) else { return false }
+        // 備份是空陣列（排程本來就刪光了）沒有東西要保護，不要因此卡住不能新增
+        if let data = try? Data(contentsOf: backup) {
+            return !data.isEmpty && String(decoding: data, as: UTF8.self).filter { !$0.isWhitespace } != "[]"
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: backup.path))?[.size] as? NSNumber
+        return size?.intValue != 0
     }
 
     /// 上一次存檔失敗：下一次 tick 先重存，存好了才送（沒存好就送，當掉重開會重送）
@@ -124,7 +150,7 @@ final class ScheduleStore: ObservableObject {
     /// 啟動時沒讀到 state.json（對話清單不可信）：到期的排程不能動
     var suspended = false
     private var retries: [String: Int] = [:]
-    /// schedules.json 讀不懂又沒能另存備份：保護原檔，不存檔
+    /// schedules.json 讀不懂、讀不到，或為空檔但備份有資料：保護原檔與備份，不存檔
     private var protectOriginal = false
 
     /// 暫存檔＋改名，權限 0600；每一步都檢查，失敗回 false（記憶體裡的改動留著，unsaved 會讓下一次 tick 重試）
@@ -132,16 +158,16 @@ final class ScheduleStore: ObservableObject {
     private func save() -> Bool {
         guard !protectOriginal else { return false }
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let dir = Self.file.deletingLastPathComponent()
+        let dir = fileURL.deletingLastPathComponent()
         let tmp = dir.appendingPathComponent(".schedules.\(getpid()).tmp")
         guard let d = try? enc.encode(items),
               (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
               FileManager.default.createFile(atPath: tmp.path, contents: d, attributes: [.posixPermissions: 0o600]),
-              rename(tmp.path, Self.file.path) == 0 else {
+              rename(tmp.path, fileURL.path) == 0 else {
             try? FileManager.default.removeItem(at: tmp)
             unsaved = true
             let errCode = errno
-            NSLog("排程存檔失敗：%@", Self.file.path)
+            NSLog("排程存檔失敗：%@", fileURL.path)
             EventLog.log(L("檔案"), L("schedules.json 存檔失敗（errno \(errCode)）"))
             return false
         }
@@ -205,7 +231,7 @@ final class ScheduleStore: ObservableObject {
     private var loadedOK = false
     private func backupOnce() {
         let fm = FileManager.default
-        let src = Self.file
+        let src = fileURL
         // 只有這次真的讀懂了才更新備份：壞檔、空檔不能蓋掉原本好的 .備份（agy Argon 11/6）
         guard !protectOriginal, loadedOK, fm.fileExists(atPath: src.path) else { return }
         let dst = src.appendingPathExtension("備份")

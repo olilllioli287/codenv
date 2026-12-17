@@ -98,6 +98,7 @@ extension RPData {
         if let chief = s.chief, store.conversation(chief) != nil {
             ids.insert(chief)
         }
+        if s.isSoloMode { return ids }
         for c in store.conversations(inCommander: s)
             where Store.isChat(c) && !c.isBrowser && !c.isGadget && c.draft != true && !store.isArchived(c) {
             ids.insert(c.id)
@@ -112,7 +113,7 @@ extension RPData {
         let nodes = store.areaNodes(s)
         let live = store.conversations(inCommander: s).filter { Store.isChat($0) && !$0.isBrowser && !$0.isGadget && $0.draft != true && !store.isArchived($0) }
         let leadsByArea = Dictionary(uniqueKeysWithValues: nodes.compactMap { area -> (UUID, Conversation)? in
-            GraphAssignmentTracker.shared.activeAreaLead(for: area.group, live: live, store: store).map { (area.group.id, $0) }
+            GraphAssignmentTracker.shared.activeAreaLead(for: area.group, live: live, store: store, excludingChief: s.chief).map { (area.group.id, $0) }
         })
         var graphAreaIDs: [UUID: UUID] = [:]
         for area in nodes { graphAreaIDs[area.group.id] = leadsByArea[area.group.id]?.id ?? area.group.id }
@@ -122,6 +123,13 @@ extension RPData {
         out.append(GraphNodeInfo(id: centerID, kind: .center, title: chief?.title ?? s.name,
                                  parent: nil, state: s.chief.map { graphState($0, store: store, workspace: workspace) } ?? .asleep,
                                  context: s.chief.flatMap { ctx[$0] }, placed: true, hue: 0))
+        if s.isSoloMode {
+            var h = Hasher()
+            h.combine(s.id)
+            h.combine(true)
+            for n in out { h.combine(n.id); h.combine(n.parent) }
+            return GraphSnapshot(sessionID: s.id, name: s.name, nodes: out, signature: h.finalize(), layout: s.graphLayout ?? .defaults)
+        }
         // 區：第一層的區各一種色相，底下的區沿用
         var hueOf: [UUID: CGFloat] = [:]
         var first = 0
@@ -187,6 +195,10 @@ final class GraphAssignmentTracker {
     private var cachedCollabMtime: Date?
     private var cachedGoalsLoaded = false
     private let transcriptRescanInterval: TimeInterval = 1
+    /// 測試接縫：未設定時維持原行為（由 CollabBoardModel.todoFile 讀取目標）。
+    var goalsProvider: (() -> [CollabGoal])?
+    /// 測試接縫：未設定時維持原行為（由 ContextMonitor.transcript 解析紀錄檔路徑）。
+    var transcriptURLProvider: ((Conversation, Store) -> URL?)?
     private static let isoFrac: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -200,9 +212,10 @@ final class GraphAssignmentTracker {
 
     func clearSeeds() { seeds.removeAll() }
 
-    /// 判斷這個區是否有有效的區長聊天室（直接隸屬該區、未封存、Claude 模型）。
-    func activeAreaLead(for group: ConvGroup, live: [Conversation], store: Store) -> Conversation? {
+    /// 判斷這個區是否有有效的區長聊天室（直接隸屬該區、未封存、非總指揮、Claude 模型）。
+    func activeAreaLead(for group: ConvGroup, live: [Conversation], store: Store, excludingChief chiefID: UUID? = nil) -> Conversation? {
         guard let lid = group.areaLeadID,
+              lid != chiefID,
               let c = live.first(where: { $0.id == lid }),
               store.groupOf(c) == group.id,
               !store.isArchived(c),
@@ -223,9 +236,10 @@ final class GraphAssignmentTracker {
         for node in out where node.kind == .area {
             graphAreaIDs[node.areaGroupID ?? node.id] = node.id
         }
+        let excludedChief = session.chief ?? chief?.id
         for a in areas {
             if let g = store.group(a.group.id) ?? Optional(a.group),
-               let lead = activeAreaLead(for: g, live: live, store: store) {
+               let lead = activeAreaLead(for: g, live: live, store: store, excludingChief: excludedChief) {
                 leadByArea[a.group.id] = lead
                 leadIDs.insert(lead.id)
             }
@@ -265,6 +279,7 @@ final class GraphAssignmentTracker {
     }
 
     private func loadGoalsIfNeeded() -> [CollabGoal] {
+        if let goalsProvider { return goalsProvider() }
         let url = CollabBoardModel.todoFile
         let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         if !cachedGoalsLoaded || url != cachedCollabURL || mtime != cachedCollabMtime {
@@ -277,6 +292,7 @@ final class GraphAssignmentTracker {
     }
 
     private func transcriptURL(for c: Conversation, store: Store) -> URL? {
+        if let transcriptURLProvider { return transcriptURLProvider(c, store) }
         let path = store.workingDirectory(for: c)
         return ContextMonitor.transcript(c, path: path)
     }
@@ -300,10 +316,21 @@ final class GraphAssignmentTracker {
         var scan = TranscriptScan(mtime: mtime, size: size, scannedAt: now)
         for line in text.split(separator: "\n") {
             guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  obj["isSidechain"] as? Bool != true,
+                  obj["isVisibleInTranscriptOnly"] as? Bool != true,
+                  obj["isCompactSummary"] as? Bool != true,
                   let type = obj["type"] as? String,
                   let msg = obj["message"] as? [String: Any] else { continue }
+            // 跨聊天室（SendMessage）傳來的 peer user 訊息在紀錄檔裡會帶 isMeta: true，不可跳過。
+            let isPeerUser = type == "user" && ((obj["origin"] as? [String: Any])?["kind"] as? String) == "peer"
+            if obj["isMeta"] as? Bool == true && !isPeerUser { continue }
+            if let parent = obj["parent_tool_use_id"], !(parent is NSNull) { continue }
             let ts = (obj["timestamp"] as? String).flatMap { Self.isoFrac.date(from: $0) ?? Self.isoPlain.date(from: $0) }
             if type == "user" {
+                if let blocks = msg["content"] as? [[String: Any]],
+                   blocks.contains(where: { $0["type"] as? String == "tool_result" }) {
+                    continue
+                }
                 let raw = Self.extractUserText(from: msg["content"])
                 if let parsed = Self.parseDispatchMessage(raw) {
                     scan.dispatchSender = parsed.sender
@@ -313,7 +340,8 @@ final class GraphAssignmentTracker {
                     scan.hasOutputAfterDispatch = false
                     scan.finishedAfterDispatch = false
                     scan.lastToolAction = nil
-                } else if scan.dispatchTime != nil {
+                } else if scan.dispatchTime != nil,
+                          !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     // 指派者在工作者完成後再次傳訊，代表已看過／接手，不再顯示待驗收。
                     scan.finishedAfterDispatch = false
                 }
@@ -435,11 +463,13 @@ final class GraphAssignmentTracker {
             if matchedStep != nil && matchedStep?.state != "done" { break }
         }
 
-        // 工作名稱優先序：(1) collab.json 指派給該聊天室且進行中的步驟標題 → (2) 最近一則來自總指揮／區長訊息第一句 → (3) 測試 seed → 不顯示
+        // 工作名稱優先序：(1) collab.json 指派給該聊天室且進行中的步驟標題 → (2) 最近一則來自總指揮／區長訊息第一句 → (3) 進行中派工紀錄摘錄 → (4) 測試 seed → 不顯示
         let stepTitle = matchedStep?.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let msgTitle = scan?.dispatchSentence?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dispatchTitle = dispatchRecord?.excerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
         let taskTitle = (stepTitle?.isEmpty == false ? stepTitle : nil)
             ?? (msgTitle?.isEmpty == false ? msgTitle : nil)
+            ?? (dispatchTitle?.isEmpty == false ? dispatchTitle : nil)
             ?? seed?.taskTitle
         guard let taskTitle, !taskTitle.isEmpty else { return nil }
 
@@ -449,7 +479,7 @@ final class GraphAssignmentTracker {
         let isStuck = stuckMins != nil || stateIsStuck || matchedStep?.state == "blocked" || matchedStep?.state == "卡住" || seed?.stage == .stuck
 
         let stepTime = matchedStep?.at.flatMap { Self.isoFrac.date(from: $0) ?? Self.isoPlain.date(from: $0) }
-        let startedAt = seed?.dispatchedAt ?? scan?.dispatchTime ?? stepTime
+        let startedAt = seed?.dispatchedAt ?? scan?.dispatchTime ?? dispatchRecord?.createdAt ?? stepTime
         let elapsedSec: Int
         if let stuckMins, isStuck {
             elapsedSec = max(stuckMins * 60, startedAt.map { Int(max(1, now.timeIntervalSince($0))) } ?? stuckMins * 60)
@@ -501,7 +531,7 @@ final class GraphAssignmentTracker {
             assignerName = scan?.dispatchSender ?? "總指揮「\(chief?.title ?? session.name)」"
         }
 
-        let dispatchDate = scan?.dispatchTime ?? seed?.dispatchedAt
+        let dispatchDate = scan?.dispatchTime ?? seed?.dispatchedAt ?? dispatchRecord?.createdAt
         let isActiveState: Bool
         switch state {
         case .working, .background, .stuck: isActiveState = true
@@ -869,8 +899,8 @@ final class ChatGraphView: NSView {
             }
             rememberViewport()
             activeSessionID = nil
-            nodes = []; index = [:]; childCounts = [:]; signature = 0; alpha = 0; alphaTarget = 0; hover = nil; hoverEdge = nil; hoverEdgeFrom = nil; fitting = false
-            lastHoverCardRect = nil
+            nodes = []; index = [:]; childCounts = [:]; signature = 0; alpha = 0; alphaTarget = 0; fitting = false
+            clearHover()
             labelLayoutGeneration &+= 1
             invalidateFullDisplay(); updateTimer(); return
         }
@@ -901,8 +931,8 @@ final class ChatGraphView: NSView {
             activeSessionID = snap.sessionID
             savedViewport = snap.sessionID.flatMap { viewports[$0] }
             // 每位總指揮使用自己的世界座標與力導向速度；不可把上一位的模擬狀態接過來。
-            nodes = []; index = [:]; signature = 0; alpha = 0; hover = nil; hoverEdge = nil; hoverEdgeFrom = nil; fitting = false
-            lastHoverCardRect = nil
+            nodes = []; index = [:]; signature = 0; alpha = 0; fitting = false
+            clearHover()
             if let savedViewport {
                 scale = savedViewport.scale; offset = savedViewport.offset; userMoved = savedViewport.userMoved
                 autoFitPending = !savedViewport.userMoved
@@ -964,7 +994,7 @@ final class ChatGraphView: NSView {
             if out[a].depth != out[b].depth { return out[a].depth < out[b].depth }
             return a < b
         }
-        if let h = hover, index[h] == nil { hover = nil; hoverEdge = nil; hoverEdgeFrom = nil; lastHoverCardRect = nil }
+        if let h = hover, index[h] == nil { clearHover() }
         if let edgeFrom = hoverEdgeFrom, index[edgeFrom] == nil { hoverEdge = nil; hoverEdgeFrom = nil }
         signature = snap.signature
         if first {
@@ -1248,6 +1278,51 @@ final class ChatGraphView: NSView {
                     return origin
                 }
             }
+        }
+        return nil
+    }
+
+    /// 節點標籤候選位置選擇：依序嘗試「下、上、右、左」並夾回畫布內（inset = 4）。
+    /// 夾回後若標籤文字框（不含外擴 inset）與自己節點圓外接方框重疊則跳過；
+    /// 四個候選皆不可用時，非 hot 節點回傳 nil，hot 節點優先選不壓到自己圓點的夾回候選，真的沒有才退回下方候選。
+    static func chooseNodeLabelOrigin(
+        center c: CGPoint,
+        radius r: CGFloat,
+        size: CGSize,
+        bounds: CGRect,
+        placed: [CGRect],
+        hot: Bool
+    ) -> CGPoint? {
+        let inset: CGFloat = 4
+        let minX = bounds.minX + inset
+        let minY = bounds.minY + inset
+        let maxX = max(minX, bounds.maxX - inset - size.width)
+        let maxY = max(minY, bounds.maxY - inset - size.height)
+        let spots = [
+            CGPoint(x: c.x - size.width / 2, y: c.y + r + 2),
+            CGPoint(x: c.x - size.width / 2, y: c.y - r - 2 - size.height),
+            CGPoint(x: c.x + r + 3, y: c.y - size.height / 2),
+            CGPoint(x: c.x - r - 3 - size.width, y: c.y - size.height / 2)
+        ]
+        let clampedSpots = spots.map { rawP in
+            CGPoint(x: min(max(rawP.x, minX), maxX),
+                    y: min(max(rawP.y, minY), maxY))
+        }
+        let selfCircle = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
+        for clampedP in clampedSpots {
+            let frame = CGRect(origin: clampedP, size: size)
+            if frame.intersects(selfCircle) { continue }
+            let rect = frame.insetBy(dx: -2, dy: -1)
+            // 自己的節點圓不算（它的圓一定在 placed 裡，標籤本來就貼著它）
+            if !placed.contains(where: { $0.intersects(rect) && !($0.width <= (r + 2) * 2 + 2 && abs($0.midX - c.x) < 0.5 && abs($0.midY - c.y) < 0.5) }) {
+                return clampedP
+            }
+        }
+        if hot {
+            if let safeFallback = clampedSpots.first(where: { !CGRect(origin: $0, size: size).intersects(selfCircle) }) {
+                return safeFallback
+            }
+            return clampedSpots[0]
         }
         return nil
     }
@@ -2048,12 +2123,14 @@ final class ChatGraphView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil, !nodes.isEmpty {
+        if window == nil {
+            clearHover()
+        } else if !nodes.isEmpty {
             if !userMoved, fitAfterLayout || !viewportFits() { fit(animated: false) }
         }
         updateTimer()
     }
-    override func viewDidHide() { super.viewDidHide(); updateTimer() }
+    override func viewDidHide() { super.viewDidHide(); clearHover(); updateTimer() }
     override func viewDidUnhide() {
         super.viewDidUnhide()
         if !nodes.isEmpty {
@@ -2072,12 +2149,18 @@ final class ChatGraphView: NSView {
         viewports[activeSessionID] = Viewport(scale: scale, offset: offset, userMoved: userMoved)
     }
 
+    /// 一般節點標籤寬度上限（約畫布寬 45%，至少 72pt，且不超過 bounds.width - 8）。
+    private var maxNodeLabelWidth: CGFloat {
+        min(max(1, bounds.width - 8), max(72, bounds.width * 0.45))
+    }
+
     /// 依指定縮放算出節點、標籤與上下留白的世界座標外框。
     private func visualWorldBounds(at candidateScale: CGFloat) -> CGRect? {
         guard !nodes.isEmpty, candidateScale > 0 else { return nil }
+        let labelWidthCap = maxNodeLabelWidth
         var minX = CGFloat.infinity, maxX = -CGFloat.infinity, minY = CGFloat.infinity, maxY = -CGFloat.infinity
         for n in nodes {
-            let half = max(n.r, n.lw * nodeScale / (2 * candidateScale))
+            let half = max(n.r, min(n.lw * nodeScale, labelWidthCap) / (2 * candidateScale))
             minX = min(minX, n.pos.x - half); maxX = max(maxX, n.pos.x + half)
             minY = min(minY, n.pos.y - n.r); maxY = max(maxY, n.pos.y + n.r + 18 / candidateScale)
         }
@@ -2586,7 +2669,7 @@ final class ChatGraphView: NSView {
                 let col: NSColor = n.info.kind == .chat ? secondaryTextColor : primaryTextColor
                 let a: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: hot ? size + 1 : size, weight: hot ? .semibold : weight),
                                                         .foregroundColor: (hot ? primaryTextColor : col).withAlphaComponent(faded ? 0.3 : 1)]
-                let maxLabelWidth = max(1, bounds.width - 8)
+                let maxLabelWidth = hot ? max(1, bounds.width - 8) : maxNodeLabelWidth
                 var displayTitle = n.info.title
                 var sz = (displayTitle as NSString).size(withAttributes: a)
                 if sz.width > maxLabelWidth {
@@ -2599,27 +2682,7 @@ final class ChatGraphView: NSView {
                 }
                 let c = toScreen(n.pos)
                 let r = max(n.r * scale * ns, n.info.kind == .chat ? 3 : 5) + (n.info.isAreaLead ? 5 : 0)
-                let inset: CGFloat = 4
-                let maxX = max(inset, bounds.maxX - inset - sz.width)
-                let maxY = max(inset, bounds.maxY - inset - sz.height)
-                let spots = [CGPoint(x: c.x - sz.width / 2, y: c.y + r + 2), CGPoint(x: c.x - sz.width / 2, y: c.y - r - 2 - sz.height),
-                             CGPoint(x: c.x + r + 3, y: c.y - sz.height / 2), CGPoint(x: c.x - r - 3 - sz.width, y: c.y - sz.height / 2)]
-                var chosen: CGPoint?
-                for rawP in spots {
-                    let clampedP = CGPoint(x: min(max(rawP.x, bounds.minX + inset), maxX),
-                                           y: min(max(rawP.y, bounds.minY + inset), maxY))
-                    let rect = CGRect(origin: clampedP, size: sz).insetBy(dx: -2, dy: -1)
-                    // 自己的節點圓不算（它的圓一定在 placed 裡，標籤本來就貼著它）
-                    if !placed.contains(where: { $0.intersects(rect) && !($0.width <= (r + 2) * 2 + 2 && abs($0.midX - c.x) < 0.5 && abs($0.midY - c.y) < 0.5) }) {
-                        chosen = clampedP; break
-                    }
-                }
-                if chosen == nil && hot {
-                    let fallback = CGPoint(x: min(max(spots[0].x, bounds.minX + inset), maxX),
-                                           y: min(max(spots[0].y, bounds.minY + inset), maxY))
-                    chosen = fallback
-                }
-                guard let p = chosen else { continue }
+                guard let p = Self.chooseNodeLabelOrigin(center: c, radius: r, size: sz, bounds: bounds, placed: placed, hot: hot) else { continue }
                 let frame = CGRect(origin: p, size: sz)
                 nextNodeLabels.append(CachedNodeLabel(id: n.id, displayTitle: displayTitle, fullTitle: n.info.title, origin: p, frame: frame, attrs: a))
                 lastDrawnNodeLabels[n.id] = DrawnNodeLabel(frame: frame, text: displayTitle, fullTitle: n.info.title)
@@ -2802,6 +2865,14 @@ final class ChatGraphView: NSView {
         invalidateFullDisplay()
     }
 
+    fileprivate func clearHover() {
+        if let old = hover { ChatInfoCard.shared.hoverEnded(old) }
+        hover = nil
+        hoverEdge = nil
+        hoverEdgeFrom = nil
+        lastHoverCardRect = nil
+    }
+
     private(set) var dbgDowns = 0, dbgHit = ""
     override func mouseDown(with event: NSEvent) {
         dbgDowns += 1
@@ -2865,7 +2936,13 @@ final class ChatGraphView: NSView {
         if plain, event.charactersIgnoringModifiers?.lowercased() == "i", let id = RightPanelModel.shared.selectedChat, store?.conversation(id) != nil {
             ChatInfoCard.shared.cancel(); onInfo?(id); return
         }
-        if event.keyCode == 53, let onEscape { onEscape(); return }
+        if event.keyCode == 53, let onEscape {
+            let hadHover = hover != nil || hoverEdge != nil || hoverEdgeFrom != nil
+            clearHover()
+            ChatInfoCard.shared.cancel()
+            if hadHover { invalidateFullDisplay() }
+            onEscape(); return
+        }
         super.keyDown(with: event)
     }
 
@@ -2885,23 +2962,71 @@ final class ChatGraphView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        menuActions = []
         let p = convert(event.locationInWindow, from: nil)
-        guard let hi = hit(p), let store else {
+        return buildContextMenu(forHitIndex: hit(p))
+    }
+
+    /// 供單元測試直接以節點 id（nil＝空白處）取得右鍵選單，不需模擬 NSEvent。
+    func contextMenuForTest(nodeID: UUID?) -> NSMenu? {
+        guard let nodeID else { return buildContextMenu(forHitIndex: nil) }
+        guard let hi = index[nodeID] else { return nil }
+        return buildContextMenu(forHitIndex: hi)
+    }
+
+    /// 測試接縫：未設定時開正式新增對話框。
+    var onPromptNewChat: ((UUID?) -> Void)?
+
+    private func triggerPromptNewChat(areaGroupID: UUID?) {
+        if let onPromptNewChat {
+            onPromptNewChat(areaGroupID)
+            return
+        }
+        guard let store else { return }
+        GraphNewChat.promptAndCreate(in: store, areaGroupID: areaGroupID)
+    }
+
+    func buildContextMenu(forHitIndex hi: Int?) -> NSMenu? {
+        menuActions = []
+        guard let hi, nodes.indices.contains(hi), let store else {
             let m = NSMenu()
+            if let store, store.currentSessionLayout?.isSoloMode != true {
+                m.addItem(item(L("新增聊天室…")) { [weak self] in self?.triggerPromptNewChat(areaGroupID: nil) })
+            }
             m.addItem(item(L("版面…")) { [weak self] in self?.onLayoutRequested?() })
             return m
         }
         let n = nodes[hi]
         ChatInfoCard.shared.cancel()
-        guard let c = store.conversation(n.id) else { return nil }       // 區節點沒有選單
+        guard let c = store.conversation(n.id) else {
+            // 純區節點（無區長代表對話）：只提供「在這個區新增聊天室…」
+            if n.info.kind == .area {
+                let areaID = n.info.areaGroupID ?? n.id
+                let m = NSMenu()
+                m.addItem(item(L("在這個區新增聊天室…")) { [weak self] in self?.triggerPromptNewChat(areaGroupID: areaID) })
+                return m
+            }
+            return nil
+        }
         RightPanelModel.shared.selectedChat = c.id
         let id = c.id
         let chief = n.info.kind == .center
+        let targetAreaID: UUID?
+        if chief {
+            targetAreaID = nil
+        } else if let explicitArea = n.info.areaGroupID {
+            targetAreaID = explicitArea
+        } else if let s = store.currentSessionLayout {
+            targetAreaID = store.areaID(of: c, in: store.areaNodes(s))
+        } else {
+            targetAreaID = nil
+        }
         let m = NSMenu()
         m.addItem(item(L("叫出來")) { [weak self] in self?.onSummon?(id) })
         m.addItem(item(L("聊天室資訊…")) { [weak self] in self?.onInfo?(id) })
         m.addItem(item(L("重新命名…")) { [weak self] in self?.promptRename(id) })
+        if store.currentSessionLayout?.isSoloMode != true {
+            m.addItem(item(L("新增聊天室…")) { [weak self] in self?.triggerPromptNewChat(areaGroupID: targetAreaID) })
+        }
         if !store.groups.isEmpty {
             if !chief, let s = store.currentSessionLayout {
                 let areas = NSMenu()
@@ -3013,9 +3138,10 @@ final class ChatGraphView: NSView {
             isDumping = false
         }
         let drawMs = (CACurrentMediaTime() - d0) * 1000
+        let labelWidthCap = maxNodeLabelWidth
         var minX = CGFloat.infinity, maxX = -CGFloat.infinity, minY = CGFloat.infinity, maxY = -CGFloat.infinity
         for n in nodes {
-            let half = max(n.r, n.lw * nodeScale / max(0.001, scale) / 2)
+            let half = max(n.r, min(n.lw * nodeScale, labelWidthCap) / max(0.001, scale) / 2)
             minX = min(minX, n.pos.x - half); maxX = max(maxX, n.pos.x + half)
             minY = min(minY, n.pos.y - n.r); maxY = max(maxY, n.pos.y + n.r + 18 / max(0.001, scale))
         }
@@ -3203,7 +3329,7 @@ struct ChatGraphRepresentable: NSViewRepresentable {
         v.onSummon = onSummon; v.onInfo = onInfo; v.onEscape = onEscape; v.onLayoutRequested = onLayoutRequested
     }
 
-    static func dismantleNSView(_ v: ChatGraphView, coordinator: ()) { v.updateTimer() }
+    static func dismantleNSView(_ v: ChatGraphView, coordinator: ()) { v.clearHover(); v.updateTimer() }
 }
 
 struct GraphLayoutControls: View {
@@ -3240,5 +3366,266 @@ struct GraphLayoutControls: View {
                 .font(.system(size: 11))
             Slider(value: Binding(get: { min(range.upperBound, max(range.lowerBound, value)) }, set: onChange), in: range, step: step)
         }
+    }
+}
+
+// MARK: 關聯圖／右欄共用「新增聊天室」
+
+enum GraphNewChatEngine: String, CaseIterable {
+    case claude, codex, copilot
+
+    var label: String {
+        switch self {
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        case .copilot: return "Copilot"
+        }
+    }
+}
+
+struct GraphNewChatResult {
+    let ok: Bool
+    let conversation: Conversation?
+    let error: String?
+    let reply: [String: Any]
+}
+
+enum GraphNewChat {
+    /// 驗證名字（必填）與負責說明（上限 Store.topicLimit 字）；回傳 nil 代表通過。
+    static func validate(name rawName: String, topic rawTopic: String?) -> String? {
+        let name = rawName.components(separatedBy: .newlines).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return L("請輸入聊天室名字") }
+        let topicCount = rawTopic?.trimmingCharacters(in: .whitespacesAndNewlines).count ?? 0
+        if topicCount > Store.topicLimit { return L("說明太長（上限 \(Store.topicLimit) 字）") }
+        return nil
+    }
+
+    /// 共用建立入口（與 `codenv-todo new` 同一條路徑：Claude 走 `commanderCreate`，Codex／Copilot 走 `commanderCreateEngine`）。
+    /// 不叫出格子、不搶焦點；建立成功後在右欄／關聯圖選中該新聊天室。
+    @discardableResult
+    static func create(
+        in store: Store,
+        name: String,
+        engine: String = "claude",
+        areaGroupID: UUID? = nil,
+        areaName: String? = nil,
+        topic: String? = nil,
+        selectInPanel: Bool = true
+    ) -> GraphNewChatResult {
+        if let err = validate(name: name, topic: topic) {
+            return GraphNewChatResult(ok: false, conversation: nil, error: err, reply: ["ok": false, "error": err])
+        }
+        guard let session = store.currentSessionLayout, session.groups != nil,
+              let chiefID = session.chief, store.conversation(chiefID) != nil else {
+            let msg = L("找不到目前的總指揮聊天室")
+            return GraphNewChatResult(ok: false, conversation: nil, error: msg, reply: ["ok": false, "error": msg])
+        }
+        let resolvedArea: String?
+        if let areaGroupID {
+            let path = store.areaPath(areaGroupID, in: session)
+            resolvedArea = path.isEmpty ? areaGroupID.uuidString : path
+        } else if let rawArea = areaName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawArea.isEmpty, rawArea.lowercased() != "root", rawArea != "/" {
+            resolvedArea = rawArea
+        } else {
+            resolvedArea = nil
+        }
+        let normalizedEngine = engine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedTopic = topic?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topicArg = (trimmedTopic?.isEmpty == false) ? trimmedTopic : nil
+        let res: (reply: [String: Any], conversation: Conversation?)
+        if normalizedEngine.isEmpty || normalizedEngine == "claude" {
+            res = store.commanderCreate(
+                caller: chiefID.uuidString,
+                name: name,
+                dir: nil,
+                project: nil,
+                model: nil,
+                effort: nil,
+                mcp: nil,
+                topic: topicArg,
+                area: resolvedArea
+            )
+        } else {
+            res = store.commanderCreateEngine(
+                caller: chiefID.uuidString,
+                name: name,
+                engine: normalizedEngine,
+                dir: nil,
+                project: nil,
+                model: nil,
+                effort: nil,
+                mcp: nil,
+                topic: topicArg,
+                area: resolvedArea
+            )
+        }
+        if res.reply["ok"] as? Bool == true, let created = res.conversation {
+            if selectInPanel {
+                if Thread.isMainThread {
+                    RightPanelModel.shared.selectedChat = created.id
+                } else {
+                    DispatchQueue.main.async { RightPanelModel.shared.selectedChat = created.id }
+                }
+            }
+            return GraphNewChatResult(ok: true, conversation: created, error: nil, reply: res.reply)
+        }
+        let err = res.reply["error"] as? String ?? L("建立聊天室失敗")
+        return GraphNewChatResult(ok: false, conversation: nil, error: err, reply: res.reply)
+    }
+
+    private final class DialogValidator: NSObject, NSTextFieldDelegate {
+        let nameField: NSTextField
+        let topicField: NSTextField
+        let hintLabel: NSTextField
+        let okButton: NSButton
+
+        init(nameField: NSTextField, topicField: NSTextField, hintLabel: NSTextField, okButton: NSButton) {
+            self.nameField = nameField
+            self.topicField = topicField
+            self.hintLabel = hintLabel
+            self.okButton = okButton
+        }
+
+        func update(showEmptyHint: Bool) {
+            let trimmedName = nameField.stringValue.components(separatedBy: .newlines).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            let topicCount = topicField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).count
+            if trimmedName.isEmpty {
+                okButton.isEnabled = false
+                hintLabel.stringValue = showEmptyHint ? L("請輸入聊天室名字") : ""
+            } else if topicCount > Store.topicLimit {
+                okButton.isEnabled = false
+                hintLabel.stringValue = L("說明超過上限（\(topicCount)/\(Store.topicLimit) 字）")
+            } else {
+                okButton.isEnabled = true
+                hintLabel.stringValue = ""
+            }
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            update(showEmptyHint: true)
+        }
+    }
+
+    /// 預設選中的位置：呼叫者帶入的區在清單內就選它；否則第一項（single 為「總指揮底下」，multi 為第一個區）。
+    static func defaultLocationIndex(options: [(title: String, areaID: UUID?)], areaGroupID: UUID?) -> Int {
+        options.firstIndex(where: { $0.areaID == areaGroupID }) ?? 0
+    }
+
+    /// 對話框「位置」選單：single 總指揮可選「總指揮底下（不分區）」；所有區（含巢狀，縮排顯示）。multi 總指揮不提供 root。
+    static func locationOptions(in store: Store) -> [(title: String, areaID: UUID?)] {
+        guard let session = store.currentSessionLayout, session.groups != nil else { return [(L("總指揮底下（不分區）"), nil)] }
+        var out: [(title: String, areaID: UUID?)] = []
+        if !store.commanderIsMulti(session) { out.append((L("總指揮底下（不分區）"), nil)) }
+        // allAreaNodes：連還沒有聊天室的空區也要能選（areaNodes 只回有未封存聊天室的區，會讓空區永遠建不了第一個聊天室）
+        for a in store.allAreaNodes(session) {
+            out.append((String(repeating: "　", count: max(0, a.depth - 1)) + a.group.name, a.group.id))
+        }
+        if out.isEmpty { out.append((L("總指揮底下（不分區）"), nil)) }
+        return out
+    }
+
+    /// 顯示新增聊天室對話框（NSAlert＋accessoryView），確認後走 `GraphNewChat.create`，失敗顯示錯誤對話框。
+    @discardableResult
+    static func promptAndCreate(in store: Store, areaGroupID: UUID? = nil) -> GraphNewChatResult? {
+        let alert = NSAlert()
+        if let areaGroupID, let areaName = store.group(areaGroupID)?.name, !areaName.isEmpty {
+            alert.messageText = L("在「\(areaName)」新增聊天室")
+        } else {
+            alert.messageText = L("新增聊天室")
+        }
+
+        if let session = store.currentSessionLayout, session.groups != nil, store.commanderIsMulti(session), areaGroupID == nil {
+            alert.informativeText = L("這個總指揮底下有區，請確認下方「位置」要放進哪個區。")
+        }
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 176))
+
+        let nameLabel = NSTextField(labelWithString: L("名字"))
+        nameLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        nameLabel.frame = NSRect(x: 0, y: 158, width: 300, height: 16)
+        container.addSubview(nameLabel)
+
+        let nameField = NSTextField(frame: NSRect(x: 0, y: 132, width: 300, height: 24))
+        nameField.placeholderString = L("聊天室名字（必填）")
+        container.addSubview(nameField)
+
+        let engineLabel = NSTextField(labelWithString: L("引擎"))
+        engineLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        engineLabel.frame = NSRect(x: 0, y: 109, width: 46, height: 18)
+        container.addSubview(engineLabel)
+
+        let enginePopUp = NSPopUpButton(frame: NSRect(x: 50, y: 105, width: 250, height: 24), pullsDown: false)
+        for eng in GraphNewChatEngine.allCases { enginePopUp.addItem(withTitle: eng.label) }
+        enginePopUp.selectItem(at: 0)
+        container.addSubview(enginePopUp)
+
+        // 位置：沒有區的（single）總指揮可放在總指揮底下；有區的（multi）一定要選一個區（codenv-todo new 同規則）
+        let locationOptions = locationOptions(in: store)
+        let locationLabel = NSTextField(labelWithString: L("位置"))
+        locationLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        locationLabel.frame = NSRect(x: 0, y: 79, width: 46, height: 18)
+        container.addSubview(locationLabel)
+        let locationPopUp = NSPopUpButton(frame: NSRect(x: 50, y: 75, width: 250, height: 24), pullsDown: false)
+        for opt in locationOptions { locationPopUp.addItem(withTitle: opt.title) }
+        let defaultIndex = defaultLocationIndex(options: locationOptions, areaGroupID: areaGroupID)
+        if !locationOptions.isEmpty { locationPopUp.selectItem(at: defaultIndex) }
+        container.addSubview(locationPopUp)
+
+        let topicLabel = NSTextField(labelWithString: L("負責說明（選填）"))
+        topicLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        topicLabel.frame = NSRect(x: 0, y: 54, width: 300, height: 16)
+        container.addSubview(topicLabel)
+
+        let topicField = NSTextField(frame: NSRect(x: 0, y: 28, width: 300, height: 24))
+        topicField.placeholderString = L("上限 \(Store.topicLimit) 字")
+        container.addSubview(topicField)
+
+        let hintLabel = NSTextField(labelWithString: "")
+        hintLabel.font = NSFont.systemFont(ofSize: 10.5)
+        hintLabel.textColor = .systemRed
+        hintLabel.frame = NSRect(x: 0, y: 0, width: 300, height: 15)
+        container.addSubview(hintLabel)
+
+        nameField.nextKeyView = enginePopUp
+        enginePopUp.nextKeyView = locationPopUp
+        locationPopUp.nextKeyView = topicField
+        topicField.nextKeyView = nameField
+
+        alert.accessoryView = container
+        let okButton = alert.addButton(withTitle: L("好"))
+        alert.addButton(withTitle: L("取消"))
+        alert.window.initialFirstResponder = nameField
+
+        let validator = DialogValidator(nameField: nameField, topicField: topicField, hintLabel: hintLabel, okButton: okButton)
+        nameField.delegate = validator
+        topicField.delegate = validator
+        validator.update(showEmptyHint: false)
+
+        let response = withExtendedLifetime(validator) {
+            AlertFieldFocus.runModal(alert, field: nameField)
+        }
+        guard response == .alertFirstButtonReturn else { return nil }
+
+        let idx = max(0, min(GraphNewChatEngine.allCases.count - 1, enginePopUp.indexOfSelectedItem))
+        let engine = GraphNewChatEngine.allCases[idx].rawValue
+        let locIdx = locationPopUp.indexOfSelectedItem
+        let chosenArea: UUID? = locationOptions.indices.contains(locIdx) ? locationOptions[locIdx].areaID : areaGroupID
+        let result = create(
+            in: store,
+            name: nameField.stringValue,
+            engine: engine,
+            areaGroupID: chosenArea,
+            topic: topicField.stringValue
+        )
+        if !result.ok {
+            let errAlert = NSAlert()
+            errAlert.alertStyle = .warning
+            errAlert.messageText = L("無法新增聊天室")
+            errAlert.informativeText = result.error ?? L("建立聊天室失敗")
+            errAlert.addButton(withTitle: L("好"))
+            errAlert.runModal()
+        }
+        return result
     }
 }

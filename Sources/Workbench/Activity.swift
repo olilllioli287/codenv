@@ -15,7 +15,9 @@ struct RunningItem: Identifiable, Equatable {
     var pid: Int32? = nil     // 掃程序掃到的才有：停止時用 pid＋啟動時間（since）確認是同一個程序
     var tag: String? = nil    // 用的模型（子代理：指定的或「同上」；指令：看得出叫了外部模型才有，例如 Gemini 4 Hydrogen、Codex gpt-6-luna、Copilot、本機）
     var progressFilePath: String? = nil // Claude Code 背景指令的輸出檔（只供本機右欄讀尾端）
+    var command: String? = nil
     var timeoutSeconds: TimeInterval? = nil // 背景 Bash 的上限秒數（從 tool_use input.timeout 毫秒換算；nil 時用預設 30 分）
+    var timeoutIsDefault = false     // timeoutSeconds 是填的預設值，不是指令自己給的（不據此畫進度條）
 }
 
 /// 背景 shell 時間進度條與光環顯示的純邏輯（可單測；不讀 pet-progress）。
@@ -117,6 +119,89 @@ enum BackgroundShellProgress {
         return item.background && item.kind == "bash"
     }
 
+    /// 這一列要不要畫時間進度條：常駐伺服器不畫；其他的要指令自己給了 timeout。不畫的只顯示「已跑 N 分」。
+    static func showsBar(for item: RunningItem) -> Bool {
+        guard isBackgroundShell(item) else { return false }
+        let command = item.command ?? item.text
+        if isServerCommand(command) { return false }
+        return item.timeoutSeconds != nil && !item.timeoutIsDefault
+    }
+
+    static func elapsedLabel(_ elapsed: TimeInterval) -> String {
+        L("已跑 \(elapsedMinutes(elapsed)) 分")
+    }
+
+    /// 常駐伺服器類指令（不會自己結束）。只看每一段開頭執行的程式，只是提到名字不算。
+    static func isServerCommand(_ command: String) -> Bool {
+        let normalized = command.replacingOccurrences(of: "&&", with: ";").replacingOccurrences(of: "||", with: ";")
+        return normalized.split(whereSeparator: { ";|&\n".contains($0) }).contains { segment in
+            isServerSegment(segment.split(whereSeparator: { " \t()".contains($0) })
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'\"")) })
+        }
+    }
+
+    private static func isServerSegment(_ segment: [String]) -> Bool {
+        var tokens = segment[...]
+        func base(_ token: String) -> String { (token as NSString).lastPathComponent.lowercased() }
+        // 去掉 VAR=值 和外層包裝
+        while let first = tokens.first {
+            let name = base(first), next = tokens.dropFirst().first
+            if first.contains("="), !first.hasPrefix("-"), !first.hasPrefix("/") {
+                tokens = tokens.dropFirst()
+            } else if ["sudo", "time", "nohup", "exec", "env", "command", "nice", "caffeinate", "npx", "bunx", "uvx"].contains(name) {
+                tokens = tokens.dropFirst().drop { $0.hasPrefix("-") || Int($0) != nil }
+            } else if (["uv", "poetry"].contains(name) && next == "run")
+                        || (["pnpm", "yarn", "bundle"].contains(name) && (next == "exec" || next == "dlx")) {
+                tokens = tokens.dropFirst(2)
+            } else {
+                break
+            }
+        }
+        guard let first = tokens.first else { return false }
+        var name = base(first)
+        var args = Array(tokens.dropFirst())
+        if name.hasPrefix("python") || name == "node" {
+            var i = 0
+            while i < args.count, args[i].hasPrefix("-"), args[i] != "-m" {
+                if args[i] == "-c" || args[i] == "-e" { return false }
+                i += 1
+            }
+            if i < args.count, args[i] == "-m" { i += 1 }
+            guard i < args.count else { return false }
+            name = base(args[i])
+            args = Array(args.dropFirst(i + 1))
+        } else if ["npm", "pnpm", "yarn", "bun", "deno"].contains(name) {
+            var rest = args.drop { $0.hasPrefix("-") }
+            if let verb = rest.first, ["run", "run-script", "task"].contains(verb) { rest = rest.dropFirst().drop { $0.hasPrefix("-") } }
+            guard let script = rest.first else { return false }
+            if ["dev", "serve", "start", "preview", "watch"].contains(String(script.prefix { $0 != ":" })) { return true }
+            name = base(script)
+            args = Array(rest.dropFirst())
+        }
+        var stem = name
+        if ["js", "mjs", "cjs", "ts", "py", "sh"].contains((name as NSString).pathExtension) {
+            stem = (name as NSString).deletingPathExtension
+        }
+        if ["http-server", "live-server", "serve", "uvicorn", "gunicorn", "hypercorn", "nodemon", "nginx",
+            "webpack-dev-server", "http.server"].contains(stem) { return true }
+        if !stem.hasPrefix("test"), stem == "server" || ["-server", "_server", ".server"].contains(where: stem.hasSuffix) { return true }
+        let verb = args.first ?? ""
+        switch stem {
+        case "tail": return args.contains { $0.hasPrefix("--follow") || ($0.hasPrefix("-") && !$0.hasPrefix("--") && $0.lowercased().contains("f")) }
+        case "vite": return !args.contains("build")
+        case "next", "nuxt", "astro": return ["dev", "start", "preview"].contains(verb)
+        case "flask": return args.contains("run")
+        case "manage", "django-admin": return verb == "runserver"
+        case "ollama", "jekyll", "mkdocs", "webpack", "mlx_lm", "mlx_vlm": return verb == "serve" || verb == "server"
+        case "hugo": return verb == "serve" || verb == "server"
+        case "php": return args.contains("-S")
+        case "caddy": return ["run", "file-server", "reverse-proxy"].contains(verb)
+        case "cloudflared": return verb == "tunnel"
+        case "wrangler": return verb == "dev" || verb == "tail"
+        default: return false
+        }
+    }
+
     /// 是否應顯示執行中光環：僅背景 shell 且非停止中；main、前景 bash、子代理與閒置格標題不顯示。
     static func shouldShowHalo(item: RunningItem?, stopping: Set<String>) -> Bool {
         guard let item, isBackgroundShell(item) else { return false }
@@ -146,7 +231,7 @@ final class SessionActivity: ObservableObject {
         let toolUseID: String
         let key: String
         let command: String
-        let timeout: TimeInterval
+        let timeout: TimeInterval?   // nil＝指令沒給 timeout
         let isBackground: Bool
         var consumed: Bool = false
         var scannedConsumed: Bool = false
@@ -259,6 +344,9 @@ final class SessionActivity: ObservableObject {
             case "groqfree":
                 if let m = value(after: ["--model", "-m"], in: c) { return "Groq " + m }
                 return "Groq"
+            case "museapi", "muse2api":
+                if let m = value(after: ["--model", "-m"], in: c) { return "Muse " + m }
+                return "Muse"
             case "gemfree":
                 if let m = value(after: ["--model", "-m"], in: c) {
                     let name = Self.prettyGeminiModel(m)
@@ -267,6 +355,11 @@ final class SessionActivity: ObservableObject {
                 return "Gemini"
             case "python", "python3", "mlx_lm", "mlx_vlm":
                 if c.contains("mlx_vlm") || c.contains("mlx_lm") { return L("本機") }
+                // 用 python 起的 muse2api 服務：命令列第一個程式檔就是它才算（grep muse2api 這種只是提到名字的不算）
+                if let script = tokens.dropFirst().first(where: { !$0.hasPrefix("-") }),
+                   ["muse2api", "muse2api.py"].contains((script as NSString).lastPathComponent) { return "Muse" }
+                // 實際的啟動方式（museapi 的說明裡寫的）：.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 18610；Muse 服務固定用 18610 埠
+                if c.contains("uvicorn"), c.range(of: #"--port(?:\s+|=)18610(?:\s|$)"#, options: .regularExpression) != nil { return "Muse" }
             default: break
             }
         }
@@ -380,6 +473,7 @@ final class SessionActivity: ObservableObject {
             "qwenapi --public -m qwen4-max",
             "dsh-safe \"x\"",
             "groqfree",
+            "museapi --model muse-image \"x\"",
             "gemfree",
             "echo x | dspublic --public",
         ]
@@ -454,6 +548,7 @@ final class SessionActivity: ObservableObject {
 
     /// 掃一次：沒有任何 claude 在跑就不讀程序表
     func scanNow() {
+        guard !ClaudeEnvironment.testing else { return }
         guard !scanning else { return }
         var owners: [Int32: UUID] = [:]
         for (id, f) in pidProviders {
@@ -529,6 +624,28 @@ final class SessionActivity: ObservableObject {
         }
     }
 
+    /// 切換前重掃一次，避免沿用上次掃描後已結束的工作。每筆事件只抵掉一個程序。
+    func switchJobs(_ id: UUID) -> [String] {
+        let pid = pidProviders[id]?() ?? lastClaudePIDs[id]
+        let fresh = pid.flatMap { ProcessScan.scan(claudePIDs: [$0])[$0] } ?? []
+        return Self.switchJobs(events: background[id] ?? [], fresh: fresh)
+    }
+
+    static func switchJobs(events: [RunningItem], fresh: [ScannedProcess]) -> [String] {
+        var jobs = events.map { $0.command ?? $0.text }
+        var unmatched = events.filter { $0.kind == "bash" }
+        for item in fresh {
+            let tag = externalModel(in: item.command)
+            if let i = unmatched.firstIndex(where: { $0.pid == item.pid || ($0.command ?? $0.text) == item.command })
+                ?? unmatched.firstIndex(where: { tag != nil && $0.tag == tag }) {
+                unmatched.remove(at: i)
+            } else {
+                jobs.append(item.command)
+            }
+        }
+        return jobs.map(ModelCarry.redact)
+    }
+
     /// 掃到的裡面，扣掉事件已經追到的（同一個模型標籤的事件項目有幾個，就少列幾個；留下最晚啟動的）
     private func extraScanned(_ id: UUID, besides events: [RunningItem]) -> [RunningItem] {
         var tracked: [String: Int] = [:]
@@ -565,7 +682,7 @@ final class SessionActivity: ObservableObject {
                                 toolUseID: tid,
                                 key: key,
                                 command: command,
-                                timeout: BackgroundShellProgress.parseTimeoutSeconds(input["timeout"]),
+                                timeout: BackgroundShellProgress.parseOptionalTimeoutSeconds(input["timeout"]),
                                 isBackground: isBg
                             ))
                             if recs.count > 100 { recs.removeFirst(recs.count - 100) }
@@ -617,22 +734,33 @@ final class SessionActivity: ObservableObject {
                     let type = t["task_type"] as? String ?? ""
                     let desc = (t["description"] as? String) ?? type
                     // 背景指令：用事件給的指令（有的話），不然用先前記下的「描述 → 指令」，最後才用描述本身
-                    let command = (t["command"] as? String) ?? Self.lookupCommand(desc, in: backgroundCommands[id] ?? [:]) ?? desc
+                    let command = (t["command"] as? String) ?? old[tid]?.command ?? Self.lookupCommand(desc, in: backgroundCommands[id] ?? [:]) ?? desc
                     let outputPath = ["output_file", "output_path", "outputFile", "outputPath"]
                         .compactMap { t[$0] as? String }
                         .first { Self.isLocalProgressPath($0, project: directory) }
                     let kind = type == "local_bash" ? "bash" : (type == "local_agent" ? "agent" : type)
-                    let timeoutSeconds: TimeInterval? = kind == "bash"
-                        ? (BackgroundShellProgress.parseOptionalTimeoutSeconds(t["timeout"])
-                            ?? old[tid]?.timeoutSeconds
-                            ?? Self.consumeTimeout(desc, command: command, from: &timeoutRecords)
-                            ?? BackgroundShellProgress.defaultTimeoutSeconds)
-                        : nil
+                    var timeoutSeconds: TimeInterval? = nil
+                    var timeoutIsDefault = false
+                    if kind == "bash" {
+                        if let given = BackgroundShellProgress.parseOptionalTimeoutSeconds(t["timeout"]) {
+                            timeoutSeconds = given
+                        } else if let previous = old[tid], let seconds = previous.timeoutSeconds {
+                            timeoutSeconds = seconds
+                            timeoutIsDefault = previous.timeoutIsDefault
+                        } else if let recorded = Self.consumeTimeout(desc, command: command, from: &timeoutRecords) {
+                            timeoutSeconds = recorded
+                        } else {
+                            timeoutSeconds = BackgroundShellProgress.defaultTimeoutSeconds
+                            timeoutIsDefault = true
+                        }
+                    }
                     return RunningItem(id: tid, text: desc, since: old[tid]?.since ?? Date(), background: true,
                                        kind: kind,
                                        tag: type == "local_bash" ? Self.externalModel(in: command) : (type == "local_agent" ? old[tid]?.tag ?? agentTags[id]?[desc] ?? L("同上") : nil),
                                        progressFilePath: outputPath,
-                                       timeoutSeconds: timeoutSeconds)
+                                       command: kind == "bash" ? command : nil,
+                                       timeoutSeconds: timeoutSeconds,
+                                       timeoutIsDefault: timeoutIsDefault)
                 }
                 if hadTimeoutRecords { backgroundTimeouts[id] = timeoutRecords }
             case "vcs_state_changed":
@@ -718,7 +846,12 @@ struct RunningActivityEntry: Identifiable {
 
 enum RunningActivitySummary {
     static func visibleChatIDs(_ store: Store) -> [UUID] {
-        (store.currentWindow?.root?.leaves ?? []).filter { store.conversation($0) != nil }
+        var ids = (store.currentWindow?.root?.leaves ?? []).filter { store.conversation($0) != nil }
+        // 分離視窗或重建中的格子可能不在目前的版面樹。只補有回合的額外帳號，不把常駐 CLI 當作忙碌。
+        for (id, status) in store.status where status != .idle && !ids.contains(id) {
+            if store.conversation(id)?.claudeAccountID != nil { ids.append(id) }
+        }
+        return ids
     }
 
     /// 目前右欄原本顯示的各格項目。
@@ -765,7 +898,9 @@ enum RunningActivitySummary {
         let projectRoot = URL(fileURLWithPath: store.workingDirectory(for: conversation), isDirectory: true)
         let allowedRoots = ProgressPathPolicy.roots(project: projectRoot)
         let source: RunningActivityProgress.Source?
-        if item.background, item.kind == "agent" {
+        if ClaudeEnvironment.testing || conversation.claudeAccountID != nil {
+            source = nil
+        } else if item.background, item.kind == "agent" {
             let transcript = Store.claudeTranscript(conversation.claudeSession, path: store.workingDirectory(for: conversation))
             let dir = transcript.deletingPathExtension().appendingPathComponent("subagents", isDirectory: true)
             source = .agent(directory: dir, taskID: item.id, description: item.text, since: item.since, allowedRoots: allowedRoots)
@@ -950,7 +1085,7 @@ struct ActivityBlock: View {
                 let pad = last ? "   " : "│  "
                 let isBgShell = BackgroundShellProgress.isBackgroundShell(l.item)
                 let showHalo = BackgroundShellProgress.shouldShowHalo(item: l.item, stopping: activity.stopping)
-                let bgProgress: BackgroundShellProgress.Snapshot? = isBgShell
+                let bgProgress: BackgroundShellProgress.Snapshot? = l.item.map(BackgroundShellProgress.showsBar) == true
                     ? BackgroundShellProgress.snapshot(elapsed: l.since.map { now.timeIntervalSince($0) } ?? 0, timeout: l.item?.timeoutSeconds)
                     : nil
                 let lineHeight = max(14, ceil(12 * s))
@@ -981,6 +1116,11 @@ struct ActivityBlock: View {
                         .frame(minWidth: 0, maxWidth: .infinity)
                         .frame(height: lineHeight)
                         .contentShape(Rectangle()).onTapGesture { store.show(id) }
+                    } else if isBgShell, let since = l.since {
+                        Text(BackgroundShellProgress.elapsedLabel(now.timeIntervalSince(since)))
+                            .font(InterfaceFont.swiftUIFont(size: 9 * s)).monospacedDigit().foregroundStyle(.tertiary).lineLimit(1)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing).frame(height: lineHeight)
+                            .contentShape(Rectangle()).onTapGesture { store.show(id) }
                     } else {
                         // 高度固定 14：外層 ScrollView 撐高時，Color.clear 會把多出來的高度吃掉、列與列之間被撐開
                         Color.clear.frame(minWidth: 0, maxWidth: .infinity).frame(height: 14).contentShape(Rectangle()).onTapGesture { store.show(id) }
@@ -1171,6 +1311,9 @@ enum ModelBadge {
             return (.qwen, r.isEmpty ? "" : qwenShort(r))
         }
         if lower.hasPrefix("qwen") { return (.qwen, qwenShort(t)) }
+        if ["museapi", "muse2api", "muse"].contains(lower) { return (.muse, "") }
+        // Muse 的模型名（muse-spark／muse-image／muse-video）或帶模型的標籤（Muse muse-image）
+        if lower.hasPrefix("muse-") || lower.hasPrefix("muse ") { return (.muse, museShort(t)) }
         if lower == "groqfree" || lower == "groq" { return (.groq, "") }
         if lower.hasPrefix("groq ") {
             let r = rest("groq")
@@ -1210,6 +1353,15 @@ enum ModelBadge {
             tok.contains(where: \.isLetter) ? tok.prefix(1).uppercased() + tok.dropFirst() : tok
         }.joined(separator: " ")
     }
+    /// muse-spark → Spark、Muse muse-image → Image、muse-video → Video
+    static func museShort(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespaces)
+        if s.lowercased().hasPrefix("muse ") { s = String(s.dropFirst(5)).trimmingCharacters(in: .whitespaces) }
+        if s.lowercased().hasPrefix("muse-") { s = String(s.dropFirst(5)) }
+        let tokens = s.split(whereSeparator: { "- ".contains($0) }).map(String.init)
+        return tokens.map { $0.contains(where: \.isLetter) ? $0.prefix(1).uppercased() + $0.dropFirst().lowercased() : $0 }.joined(separator: " ")
+    }
+
     /// llama-3.3-70b → Llama 3.3 70b、openai/gpt-oss-20b → Gpt Oss 20b
     private static func groqShort(_ raw: String) -> String {
         var s = raw
@@ -1257,7 +1409,7 @@ struct ModelBadgeView: View {
         case .copilot: return Color(red: 0.51, green: 0.40, blue: 0.93)
         case .local: return .orange
         case .groq: return Color(red: 0.96, green: 0.31, blue: 0.21)
-        default: return nil       // Claude、Gemini、DeepSeek、Qwen 的圖本來就有顏色
+        default: return nil       // Claude、Gemini、DeepSeek、Qwen、Muse 的圖本來就有顏色
         }
     }
 }

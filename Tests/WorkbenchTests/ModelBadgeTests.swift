@@ -63,8 +63,14 @@ final class ModelBadgeTests: XCTestCase {
         XCTAssertEqual(model.tabs.count, 5)
     }
 
+    private static func privateIconPresent(_ name: String) -> Bool {
+        let u = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/icons/\(name).svg")
+        return FileManager.default.fileExists(atPath: u.path)
+    }
+
     func testAllModelTabImagesLoad() {
         for tab in ModelTab.allCases {
+            if tab == .muse, !Self.privateIconPresent("muse") { continue }   // muse.svg 只在私人版（公版匯出會排除），公版沒有這個檔
             let img = tab.image
             XCTAssertNotNil(img, "ModelTab.\(tab.rawValue).image should load")
             XCTAssertGreaterThan(img?.size.width ?? 0, 0)
@@ -77,8 +83,8 @@ final class ModelBadgeTests: XCTestCase {
         let id = UUID()
         activity.injectFakeBadgesForTest(id)
         let items = activity.running(id)
-        XCTAssertEqual(items.count, 7)
+        XCTAssertEqual(items.count, 8)
         let tabs = items.compactMap { $0.tag.flatMap { ModelBadge.info($0).tab } }
-        XCTAssertEqual(tabs, [.gemini, .deepseek, .qwen, .deepseek, .groq, .gemini, .deepseek])
+        XCTAssertEqual(tabs, [.gemini, .deepseek, .qwen, .deepseek, .groq, .muse, .gemini, .deepseek])
     }
 }

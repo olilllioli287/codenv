@@ -99,7 +99,7 @@ struct CommanderCreateForm: View {
     @State private var problem: String?
 
     private var groupRows: [(group: ConvGroup, depth: Int)] {
-        store.groupTree().filter { $0.group.name != Store.codeLabGroupName }.map { ($0.group, $0.depth) }
+        store.groupTree().filter { !store.isSpecialAreaGroup($0.group) }.map { ($0.group, $0.depth) }
     }
 
     var body: some View {
@@ -464,10 +464,23 @@ extension Store {
         guard let callerUUID = UUID(uuidString: rawCaller) else {
             return fail("呼叫者身分不是合法的聊天室 UUID；只有總指揮聊天室能新增總指揮")
         }
-        guard conversation(callerUUID) != nil else {
+        guard let callerConv = conversation(callerUUID) else {
             return fail("找不到對應的呼叫者聊天室；只有總指揮聊天室能新增總指揮")
         }
-        guard let callerSession = sessions.first(where: { $0.area == nil && $0.groups != nil && $0.chief == callerUUID }) else {
+        let callerSession: SessionLayout
+        if let active = activeCommanderSession(forChief: callerUUID) {
+            callerSession = active
+        } else {
+            let hasRegularGroup = groups.contains { !isSpecialAreaGroup($0) }
+            if !hasRegularGroup,
+               !wantsCodeLab(callerConv),
+               !wantsVocab(callerConv),
+               sessions.contains(where: { $0.area == nil && $0.groups != nil && $0.chief == callerUUID }) {
+                if isSaveProtected {
+                    return fail("state.json 目前處於保護模式無法寫入，沒有建立新總指揮")
+                }
+                return fail("請先在 codenv 介面建立至少一個分組")
+            }
             if areaLeadContext(caller: callerUUID.uuidString) != nil {
                 return fail("區長不能新增總指揮，只有總指揮聊天室能執行")
             }
@@ -480,7 +493,7 @@ extension Store {
         }
 
         // 3. 零分組直接拒絕（不自動建「其他」）
-        let nonCodeLabGroups = groups.filter { $0.name != Store.codeLabGroupName }
+        let nonCodeLabGroups = groups.filter { !isSpecialAreaGroup($0) }
         guard !groups.isEmpty && !nonCodeLabGroups.isEmpty else {
             return fail("請先在 codenv 介面建立至少一個分組")
         }

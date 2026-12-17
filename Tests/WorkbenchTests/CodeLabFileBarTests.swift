@@ -284,6 +284,24 @@ final class CodeLabFileBarTests: XCTestCase {
         XCTAssertEqual(tree.folders[1].files.map(\.name), ["b.py", "a.py"])
     }
 
+    func testFilePopupLayoutPutsNewFileFirstThenSeparatorThenFilesInOrder() {
+        let layout = CodeLabFileBarModel.filePopupLayout(files: ["main.cpp", "chapter6/a.cpp", "chapter6/b.cpp"])
+        XCTAssertEqual(layout, [.newFile, .separator, .file("main.cpp"), .file("chapter6/a.cpp"), .file("chapter6/b.cpp")])
+        XCTAssertEqual(layout.first, .newFile, "新檔案…要在選單最上面")
+        XCTAssertEqual(layout[1], .separator, "第二項是分隔線")
+    }
+
+    func testFilePopupLayoutWhenNoFilesShowsNewFileSeparatorAndPlaceholder() {
+        XCTAssertEqual(CodeLabFileBarModel.filePopupLayout(files: []), [.newFile, .separator, .emptyPlaceholder])
+    }
+
+    func testCleanFilePopupItemsHandlesNewFileOnTop() {
+        // 新檔案…在最上面、接分隔線之後才是檔案：清理後只剩檔案、順序不變，不會把檔案誤當成新檔案項或漏掉
+        let raw = ["新檔案…", "---", "● main.cpp", "sub/hw1.cpp"]
+        XCTAssertEqual(CodeLabFileBarModel.cleanFilePopupItems(raw), ["main.cpp", "sub/hw1.cpp"])
+        XCTAssertEqual(CodeLabFileBarModel.cleanFilePopupItems(["新檔案…", "---", "（還沒有程式檔，點此開新檔案）"]), [])
+    }
+
     func testCleanFilePopupItemsStripsNoiseAndDirtyPrefix() {
         let raw = [
             "● main.cpp",
@@ -304,12 +322,12 @@ final class CodeLabFileBarTests: XCTestCase {
     // MARK: - 3. 偏好鍵讀寫與隔離（全新無鍵＝展開、寫入只碰指定 suite）
 
     func testPrefsDefaultsAndRoundTrip() {
-        let suite = "codenv-test-filebar-prefs-\(UUID().uuidString)"
+        let suite = temporaryTestSuiteName("filebar-prefs")
         guard let defaults = UserDefaults(suiteName: suite) else {
             XCTFail("無法建立暫存 UserDefaults suite")
             return
         }
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { removeTestSuiteFile(suite) }
 
         // 全新 state：預設展開、寬度 nil，讀取本身絕不寫入任何 key
         XCTAssertFalse(CodeLabFileBarPrefs.readCollapsed(defaults: defaults))

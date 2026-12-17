@@ -28,13 +28,14 @@ enum SyrtisMatchMethod: String, Equatable {
 
 struct SyrtisQuotaConfig: Equatable {
     static let historyEnvKey = "CODENV_SYRTIS_HISTORY_FILE"
+    static let testHistoryEnvKey = "CODENV_TEST_SYRTIS_HISTORY"
     static let matchStateEnvKey = "CODENV_SYRTIS_MATCH_STATE_FILE"
     static let staleThresholdSeconds: TimeInterval = 30 * 60
     static let eliminationWindowSeconds: TimeInterval = 7 * 86400
     static let resetAtToleranceSeconds: TimeInterval = 120
     /// 近期樣本（供重複 scope 合併的成對比對）：每個視窗最多幾筆、只留最新樣本往回多久（記憶體上限，見 retainRecentSamples）。
-    static let recentSampleLimitPerWindow = 12
-    static let recentSampleWindowSeconds: TimeInterval = 30 * 60
+    static let recentSampleLimitPerWindow = 2100
+    static let recentSampleWindowSeconds: TimeInterval = 7 * 86400
     /// 重複 scope 合併（規格：audit/2026-12-01/syrtis-dup-scope-spec.md）。
     /// 成對的取樣時間差上限、成對數下限、成對 usedPercent 差上限、邊界（任一邊 ≤ low 或 ≥ high 的成對不計入、也不當反證）、週 resetAt 至少吻合幾槽。
     static let mergePairedSampleMaxGapSeconds: TimeInterval = 10
@@ -55,14 +56,16 @@ struct SyrtisQuotaConfig: Equatable {
         formalSupportDir: URL = Edition.supportDir
     ) -> SyrtisQuotaConfig {
         let rawHistory = environment[historyEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTestHistory = environment[testHistoryEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawMatchState = environment[matchStateEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if swapConfig.isTestInstance {
-            // 測試實例絕不退回正式 Syrtis 路徑；只有明確提供 CODENV_SYRTIS_HISTORY_FILE 才啟用。
-            guard let rawHistory, !rawHistory.isEmpty else {
+            // 測試實例絕不退回正式 Syrtis 路徑；只有明確提供 CODENV_TEST_SYRTIS_HISTORY 或 CODENV_SYRTIS_HISTORY_FILE 才啟用。
+            let resolvedRawHistory = (rawTestHistory?.isEmpty == false) ? rawTestHistory : rawHistory
+            guard let resolvedRawHistory, !resolvedRawHistory.isEmpty else {
                 return SyrtisQuotaConfig(enabled: false, historyFileURL: nil, matchStateFileURL: nil)
             }
-            let historyURL = URL(fileURLWithPath: rawHistory).standardizedFileURL
+            let historyURL = URL(fileURLWithPath: resolvedRawHistory).standardizedFileURL
             let matchURL: URL
             if let rawMatchState, !rawMatchState.isEmpty {
                 matchURL = URL(fileURLWithPath: rawMatchState).standardizedFileURL
@@ -394,6 +397,7 @@ enum SyrtisQuotaReader {
             guard let sample = snapshot.windows[key],
                   let label = bucketLabel(for: key) else { continue }
             let validReset = UsageMonitor.validResetDate(sample.resetAt)
+            let isExpiredReset = validReset.map { $0 <= now } ?? false
             let remaining: Int
             let resets: String
             if let validReset {
@@ -402,7 +406,7 @@ enum SyrtisQuotaReader {
                     resetAt: validReset,
                     now: now
                 )
-                if validReset <= now {
+                if isExpiredReset {
                     resets = ""
                 } else {
                     resets = UsageMonitor.when(validReset)
@@ -416,7 +420,9 @@ enum SyrtisQuotaReader {
                 label: label,
                 used: 100 - remaining,
                 resets: resets,
-                resetAt: validReset
+                resetAt: validReset,
+                sampledAt: sample.sampledAt,
+                isExpiredReset: isExpiredReset
             ))
         }
         return out
@@ -537,31 +543,59 @@ enum SyrtisQuotaReader {
     }
 
     /// 同一 windowKey 內兩邊樣本的一對一配對：時間差 ≤ maxGap 才算一對；先配時間差最小的，每筆樣本只用一次。
+    /// 先各自依時間排序，再用滑動視窗只比對時間差在 maxGap 內的鄰近樣本，配對結果（含同差時依原索引排序）與全量比對完全相同。
     static func pairedSamples(
         _ lhs: [SyrtisWindowSample],
         _ rhs: [SyrtisWindowSample],
         maxGap: TimeInterval
     ) -> [(lhs: SyrtisWindowSample, rhs: SyrtisWindowSample)] {
+        guard !lhs.isEmpty, !rhs.isEmpty, maxGap >= 0 else { return [] }
+
+        let sortedLeft: [(index: Int, time: TimeInterval)] = lhs.indices
+            .map { (index: $0, time: lhs[$0].sampledAt.timeIntervalSinceReferenceDate) }
+            .sorted { a, b in
+                if a.time != b.time { return a.time < b.time }
+                return a.index < b.index
+            }
+        let sortedRight: [(index: Int, time: TimeInterval)] = rhs.indices
+            .map { (index: $0, time: rhs[$0].sampledAt.timeIntervalSinceReferenceDate) }
+            .sorted { a, b in
+                if a.time != b.time { return a.time < b.time }
+                return a.index < b.index
+            }
+
         var candidates: [(gap: TimeInterval, i: Int, j: Int)] = []
-        for i in lhs.indices {
-            for j in rhs.indices {
-                let gap = abs(lhs[i].sampledAt.timeIntervalSince(rhs[j].sampledAt))
-                if gap <= maxGap {
-                    candidates.append((gap: gap, i: i, j: j))
+        var rightStart = 0
+        for left in sortedLeft {
+            while rightStart < sortedRight.count && left.time - sortedRight[rightStart].time > maxGap {
+                rightStart += 1
+            }
+            var r = rightStart
+            while r < sortedRight.count {
+                let right = sortedRight[r]
+                if right.time - left.time > maxGap {
+                    break
                 }
+                let gap = abs(left.time - right.time)
+                if gap <= maxGap {
+                    candidates.append((gap: gap, i: left.index, j: right.index))
+                }
+                r += 1
             }
         }
+
         candidates.sort { a, b in
             if a.gap != b.gap { return a.gap < b.gap }
             if a.i != b.i { return a.i < b.i }
             return a.j < b.j
         }
-        var usedLeft: Set<Int> = []
-        var usedRight: Set<Int> = []
+
+        var usedLeft = Array(repeating: false, count: lhs.count)
+        var usedRight = Array(repeating: false, count: rhs.count)
         var pairs: [(lhs: SyrtisWindowSample, rhs: SyrtisWindowSample)] = []
-        for candidate in candidates where !usedLeft.contains(candidate.i) && !usedRight.contains(candidate.j) {
-            usedLeft.insert(candidate.i)
-            usedRight.insert(candidate.j)
+        for candidate in candidates where !usedLeft[candidate.i] && !usedRight[candidate.j] {
+            usedLeft[candidate.i] = true
+            usedRight[candidate.j] = true
             pairs.append((lhs: lhs[candidate.i], rhs: rhs[candidate.j]))
         }
         return pairs
@@ -639,7 +673,8 @@ enum SyrtisQuotaReader {
     }
 
     /// 找出要合併的重複 scope。只看 conflict 裡的衝突帳號與衝突 scope：
-    /// 每個衝突帳號取指紋吻合它的衝突 scope，≥ 2 個才是候選；同一 scope 若被兩個以上帳號認領，那幾組一律不合併。
+    /// 每個衝突帳號取指紋吻合它的衝突 scope，所有衝突帳號（含只吻合 1 個衝突 scope 者）都計入認領數；
+    /// 吻合 ≥ 2 個才是合併候選，同一 scope 若被兩個以上衝突帳號認領，那幾組一律不合併。
     /// 組內兩兩都 isDuplicateScopePair 才全併（三個以上也一樣，任一對不過就整組維持衝突）。
     /// 代表是 latestSampledAt 較新者（同時間取 accountScope 較小者），其餘視同不存在。沒有任何組合併 → nil。
     static func collapseDuplicateScopes(
@@ -653,6 +688,7 @@ enum SyrtisQuotaReader {
         let conflictedScopes = scopes.filter { conflict.conflictScopes.contains($0.accountScope) }
 
         var groups: [(account: String, members: [SyrtisScopeSnapshot])] = []
+        var claimCount: [String: Int] = [:]
         for account in conflict.conflictAccounts.sorted() {
             let members = conflictedScopes.filter { snapshot in
                 scopeFingerprintMatchesAccount(
@@ -664,15 +700,11 @@ enum SyrtisQuotaReader {
                     tolerance: tolerance
                 )
             }
+            for member in members {
+                claimCount[member.accountScope, default: 0] += 1
+            }
             if members.count >= 2 {
                 groups.append((account: account, members: members))
-            }
-        }
-
-        var claimCount: [String: Int] = [:]
-        for group in groups {
-            for member in group.members {
-                claimCount[member.accountScope, default: 0] += 1
             }
         }
 

@@ -481,6 +481,18 @@ enum CodeLabFileBarModel {
         return CodeLabFileTree(rootFiles: root, folders: folders)
     }
 
+    /// filePopup 的項目順序：「新檔案…」放最上面（檔案多時不用捲到底才找得到），接一條分隔線，再列檔案（或空佔位項）。
+    enum FilePopupEntry: Equatable {
+        case newFile
+        case separator
+        case emptyPlaceholder
+        case file(String)
+    }
+
+    static func filePopupLayout(files: [String]) -> [FilePopupEntry] {
+        [.newFile, .separator] + (files.isEmpty ? [.emptyPlaceholder] : files.map { .file($0) })
+    }
+
     /// 清理 filePopup 原始選單文字：去除分隔線、新檔案…、空佔位項與「● 」dirty 前綴。
     static func cleanFilePopupItems(
         _ rawTitles: [String],

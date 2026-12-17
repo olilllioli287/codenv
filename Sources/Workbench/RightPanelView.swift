@@ -52,24 +52,30 @@ final class RightPanelModel: ObservableObject {
     /// 正在開著「聊天室資訊」表單的聊天室
     @Published var infoChat: UUID?
     @Published var tab: RightTab {
-        didSet { appDefaults.set(tab.rawValue, forKey: "rightPanelTab") }
+        didSet { if persist { appDefaults.set(tab.rawValue, forKey: "rightPanelTab") } }
     }
     /// 「聊天室」那塊顯示成關聯圖（false＝列表），記住使用者的選擇
     @Published var chatGraph: Bool {
-        didSet { appDefaults.set(chatGraph, forKey: "rightPanelChatGraph") }
+        didSet { if persist { appDefaults.set(chatGraph, forKey: "rightPanelChatGraph") } }
     }
     @Published var dividerHeight: CGFloat {
         didSet {
             guard dividerHeight != oldValue else { return }
-            appDefaults.set(Double(dividerHeight), forKey: Prefs.rightPanelDividerHeightKey)
+            if persist { appDefaults.set(Double(dividerHeight), forKey: Prefs.rightPanelDividerHeightKey) }
         }
     }
     /// 最下面的桌寵空位要不要留（右欄本身的開關是 F4＝PetSlot.enabled）
     @Published var petSlotOn: Bool {
-        didSet { appDefaults.set(petSlotOn, forKey: "rightPanelPet"); NotificationCenter.default.post(name: PetSlot.changed, object: nil) }
+        didSet {
+            if persist {
+                appDefaults.set(petSlotOn, forKey: "rightPanelPet")
+                NotificationCenter.default.post(name: PetSlot.changed, object: nil)
+            }
+        }
     }
     /// 右欄整條開著（跟 PetSlot.enabled 同步，左側協作圖示的亮燈用）
     @Published private(set) var panelOn = PetSlot.enabled
+    private let persist: Bool
     private var panelObserver: NSObjectProtocol?
 
     /// 右欄的寬度（拖左緣調整，記起來）
@@ -138,6 +144,7 @@ final class RightPanelModel: ObservableObject {
     }
 
     private init() {
+        persist = true
         tab = RightTab(rawValue: appDefaults.string(forKey: "rightPanelTab") ?? "") ?? .windows
         petSlotOn = appDefaults.object(forKey: "rightPanelPet") as? Bool ?? true
         chatGraph = appDefaults.bool(forKey: "rightPanelChatGraph")
@@ -147,6 +154,23 @@ final class RightPanelModel: ObservableObject {
             guard let self else { return }
             if self.panelOn != PetSlot.enabled { self.panelOn = PetSlot.enabled }
         }
+    }
+
+    private init(testTab: RightTab, testPanelOn: Bool) {
+        persist = false
+        tab = testTab
+        petSlotOn = false
+        chatGraph = false
+        dividerHeight = AppDefaults.rightPanelDividerDefaultHeight
+        panelOn = testPanelOn
+    }
+
+    static func makeForTest(tab: RightTab = .windows, panelOn: Bool = true) -> RightPanelModel {
+        RightPanelModel(testTab: tab, testPanelOn: panelOn)
+    }
+
+    func setPanelOnForTest(_ on: Bool) {
+        if panelOn != on { panelOn = on }
     }
 
     /// 目前專案換了：檔案樹、git 都跟著換
@@ -238,6 +262,8 @@ struct RPChatSection: Identifiable {
 struct RPChats {
     var sessionID: UUID?
     var isCommander = false
+    var isSoloMode = false
+    var soloHiddenCount = 0
     var sections: [RPChatSection] = []
     var archived: [RPChatRow] = []
     var count: Int { sections.reduce(0) { $0 + $1.rows.count } }
@@ -297,6 +323,16 @@ enum RPData {
         }
         let list = store.conversations(inCommander: s).filter { !$0.isBrowser && !$0.isGadget && $0.draft != true }
         let live = list.filter { !store.isArchived($0) }
+        if s.isSoloMode {
+            out.isSoloMode = true
+            let chiefRows = live.filter { $0.id == s.chief }.map(row)
+            out.soloHiddenCount = live.filter { $0.id != s.chief }.count
+            if !chiefRows.isEmpty {
+                out.sections.append(RPChatSection(name: nil, rows: chiefRows, key: "·chief"))
+            }
+            out.archived = []
+            return out
+        }
         out.archived = list.filter { store.isArchived($0) }.map(row)
         // 總指揮置頂；沒分區的（直接放在總指揮涵蓋的組裡）一段；每個區（任意層）一段，樹狀前序，可收合
         let nodes = store.areaNodes(s)
@@ -333,6 +369,8 @@ enum RPData {
     struct ChatHeaderSummary {
         var sessionID: UUID?
         var isCommander = false
+        var isSoloMode = false
+        var soloHiddenCount = 0
         var count = 0
     }
 
@@ -340,10 +378,15 @@ enum RPData {
     static func chatHeaderSummary(_ store: Store) -> ChatHeaderSummary {
         guard let s = store.currentSessionLayout else { return ChatHeaderSummary() }
         guard s.groups != nil else { return ChatHeaderSummary(sessionID: s.id, isCommander: false, count: 0) }
-        let count = store.conversations(inCommander: s).reduce(0) { acc, c in
-            (!c.isBrowser && !c.isGadget && c.draft != true && !store.isArchived(c)) ? acc + 1 : acc
+        let live = store.conversations(inCommander: s).filter { c in
+            !c.isBrowser && !c.isGadget && c.draft != true && !store.isArchived(c)
         }
-        return ChatHeaderSummary(sessionID: s.id, isCommander: true, count: count)
+        if s.isSoloMode {
+            let chiefCount = live.contains { $0.id == s.chief } ? 1 : 0
+            let hiddenCount = live.filter { $0.id != s.chief }.count
+            return ChatHeaderSummary(sessionID: s.id, isCommander: true, isSoloMode: true, soloHiddenCount: hiddenCount, count: chiefCount)
+        }
+        return ChatHeaderSummary(sessionID: s.id, isCommander: true, count: live.count)
     }
 
     static func historyTargets(_ store: Store) -> [HistorySearchModel.Target] {
@@ -359,6 +402,27 @@ enum RPData {
     static func historyConvs(_ store: Store) -> [UUID] {
         guard let sess = store.currentSessionLayout, sess.groups != nil else { return [] }
         return store.conversations(inCommander: sess).filter { !$0.isBrowser }.map(\.id)
+    }
+
+    enum TimelineTarget {
+        case chat(UUID, ChatPane)
+        case unavailable(String)
+    }
+
+    /// 取得目前焦點的對話格（不呼叫 workspace.pane(for:) 以免誤開休眠聊天室）。
+    static func focusedTimelineTarget(_ store: Store, workspace: Workspace) -> TimelineTarget {
+        let focusedID = store.currentWindow != nil ? store.currentWindow?.focused : store.selected
+        guard let id = focusedID, let conv = store.conversation(id) else {
+            return .unavailable(L("目前不是對話格"))
+        }
+        if conv.isBrowser || conv.isGadget || (conv.terminal == true && conv.sandbox != true) {
+            return .unavailable(L("目前不是對話格"))
+        }
+        if let pane = workspace.panes[id] {
+            guard let chat = pane as? ChatPane else { return .unavailable(L("目前不是對話格")) }
+            return .chat(id, chat)
+        }
+        return .unavailable(L("這個聊天室還沒有訊息"))
     }
 
     static func shortBytes(_ b: UInt64) -> String {
@@ -468,7 +532,7 @@ struct RightPanelView: View {
                 case .windows: RPWindowsTab(store: store, workspace: workspace)
                 case .files: RPFilesTab(store: store, model: model)
                 case .git: RPGitTab(store: store, model: model)
-                case .history: RPHistoryTab(store: store, model: model)
+                case .history: RPHistoryTab(store: store, workspace: workspace, model: model)
                 case .board:
                     CollabBoardView(openConversation: { id in store.show(id) }, pause: pause, embedded: true)
                 }
@@ -622,6 +686,8 @@ struct RPWindowsTab: View {
         let chats: RPChats? = showGraph ? nil : RPData.chats(store, workspace: workspace)
         let chatCount = graphHeader?.count ?? chats?.count ?? 0
         let isCommander = graphHeader?.isCommander ?? chats?.isCommander ?? false
+        let isSoloMode = graphHeader?.isSoloMode ?? chats?.isSoloMode ?? false
+        let soloHiddenCount = graphHeader?.soloHiddenCount ?? chats?.soloHiddenCount ?? 0
         let sessionID = graphHeader?.sessionID ?? chats?.sessionID
         let effectiveWidth = panelWidth > 0 ? panelWidth : panelModel.width
         VStack(spacing: 0) {
@@ -629,7 +695,7 @@ struct RPWindowsTab: View {
                 .frame(height: upperRegionHeight, alignment: .top)
                 .clipped()
             divider
-            header(L("聊天室 (\(chatCount))"), trailing: isCommander ? AnyView(modeToggle(isCommander)) : nil)
+            header(L("聊天室 (\(chatCount))"), trailing: isCommander ? AnyView(chatHeaderTrailing(isCommander, isSoloMode: isSoloMode)) : nil)
             if isCommander && !panelModel.chatGraph && RightPanelLayout.showsColumnHeaders(panelWidth: effectiveWidth, uiScale: s) { columns }
             if showGraph {
                 ChatGraphRepresentable(store: store, workspace: workspace,
@@ -643,6 +709,16 @@ struct RPWindowsTab: View {
                             .popover(isPresented: $graphLayoutOpen, arrowEdge: .top) {
                                 GraphLayoutControls(store: store, sessionID: sessionID)
                             }
+                    }
+                    .overlay(alignment: .bottomLeading) {
+                        if isSoloMode {
+                            Text(L("已收起 \(soloHiddenCount) 個聊天室（實驗中）"))
+                                .font(InterfaceFont.swiftUIFont(size: 10.5 * s))
+                                .foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .accessibilityIdentifier("rightPanelSoloModeCollapsedNotice")
+                        }
                     }
             } else if let chats {
             ScrollView {
@@ -672,6 +748,14 @@ struct RPWindowsTab: View {
                                 ForEach(sec.rows) { chatRow($0, session: chats.sessionID, indent: sec.name == nil ? 0 : CGFloat(sec.depth) * 10) }
                             }
                         }
+                    }
+                    if chats.isSoloMode {
+                        Text(L("已收起 \(chats.soloHiddenCount) 個聊天室（實驗中）"))
+                            .font(InterfaceFont.swiftUIFont(size: 10.5 * s))
+                            .foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .accessibilityIdentifier("rightPanelSoloModeCollapsedNotice")
                     }
                     if !chats.archived.isEmpty {
                         Button { archivedOpen.toggle() } label: {
@@ -744,6 +828,24 @@ struct RPWindowsTab: View {
             .accessibilityIdentifier("rightPanelDivider")
     }
 
+    /// 標題列右側：新增聊天室「＋」＋列表／關聯圖切換
+    private func chatHeaderTrailing(_ on: Bool, isSoloMode: Bool) -> some View {
+        HStack(spacing: 4) {
+            if !isSoloMode {
+                Button { GraphNewChat.promptAndCreate(in: store, areaGroupID: nil) } label: {
+                    Image(systemName: "plus").font(.system(size: 10 * s, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
+                        .frame(width: 20 * s, height: 16 * s)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L("新增聊天室"))
+                .accessibilityIdentifier("rightPanelNewChatButton")
+            }
+            modeToggle(on)
+        }
+    }
+
     /// 列表／關聯圖切換（記住選擇）
     private func modeToggle(_ on: Bool) -> some View {
         HStack(spacing: 2) {
@@ -777,7 +879,7 @@ struct RPWindowsTab: View {
         HStack(spacing: 0) {
             Text(t).font(InterfaceFont.swiftUIFont(size: 10.5 * s, weight: .semibold)).foregroundStyle(Color(nsColor: Theme.secondaryTextColor)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 0)
-            if trailing != nil { Spacer().frame(width: RightPanelLayout.toggleButtonsWidth * s) }
+            if trailing != nil { Spacer().frame(width: (RightPanelLayout.toggleButtonsWidth + 24) * s) }
         }
         .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 2)
         .overlay(alignment: .trailing) { trailing?.padding(.trailing, 10) }
@@ -1357,14 +1459,16 @@ struct RPGitTab: View {
 struct RPHistoryTab: View {
     @Environment(\.uiScale) private var s
     @ObservedObject var store: Store
+    let workspace: Workspace
     @ObservedObject var model: RightPanelModel
     @ObservedObject private var history: HistorySearchModel
-    @State private var query = ""
     @State private var hoverHit: UUID?
     @State private var flashHit: UUID?
+    @State private var paneRevision: UInt64 = 0
 
-    init(store: Store, model: RightPanelModel) {
+    init(store: Store, workspace: Workspace, model: RightPanelModel) {
         self.store = store
+        self.workspace = workspace
         self.model = model
         history = model.history
     }
@@ -1373,8 +1477,17 @@ struct RPHistoryTab: View {
         VStack(spacing: 0) {
             HStack(spacing: 5) {
                 Image(systemName: "magnifyingglass").font(.system(size: 10 * s)).foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
-                TextField(L("搜尋這個總指揮的所有對話"), text: $query).textFieldStyle(.plain).font(InterfaceFont.swiftUIFont(size: 11.5 * s))
+                TextField(L("搜尋這個總指揮的所有對話"), text: $history.query).textFieldStyle(.plain).font(InterfaceFont.swiftUIFont(size: 11.5 * s))
                     .onSubmit { start() }
+                if !history.query.isEmpty {
+                    Button { history.clear() } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 10 * s))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
+                    .help(L("清除搜尋"))
+                    .accessibilityIdentifier("rightPanelHistoryClearButton")
+                }
                 if history.running {
                     Button(L("取消")) { history.stop() }.buttonStyle(.plain).font(InterfaceFont.swiftUIFont(size: 10.5 * s)).foregroundStyle(Color.accentColor)
                 } else {
@@ -1383,6 +1496,24 @@ struct RPHistoryTab: View {
             }
             .padding(.horizontal, 10).frame(height: 28 * s)
             Divider().opacity(0.5)
+            if history.isShowingSearch {
+                searchResultsSection
+            } else {
+                timelineSection
+            }
+        }
+        .onChange(of: history.query) { _, newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                history.clearResults()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Workspace.panesDidChange, object: workspace)) { _ in
+            paneRevision &+= 1
+        }
+    }
+
+    private var searchResultsSection: some View {
+        VStack(spacing: 0) {
             HStack(spacing: 5) {
                 if history.running { ProgressView().controlSize(.mini) }
                 Text(status).font(InterfaceFont.swiftUIFont(size: 10 * s)).foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
@@ -1415,15 +1546,36 @@ struct RPHistoryTab: View {
         }
     }
 
+    @ViewBuilder private var timelineSection: some View {
+        let _ = paneRevision
+        switch RPData.focusedTimelineTarget(store, workspace: workspace) {
+        case .chat(let id, let pane):
+            RPTimelineView(
+                pane: pane,
+                timeline: pane.timeline,
+                reportingActive: model.panelOn && model.tab == .history && !history.isShowingSearch
+            )
+            .id(id)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .unavailable(let message):
+            Text(message)
+                .font(InterfaceFont.swiftUIFont(size: 11 * s))
+                .foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .padding(.horizontal, 10)
+                .padding(.top, 16)
+        }
+    }
+
     private var status: String {
-        if history.total == 0 && !history.running { return query.isEmpty ? L("輸入關鍵字，Enter 搜尋") : "" }
+        if history.total == 0 && !history.running { return L("按 Enter 搜尋") }
         if history.running && history.usingIndex { return L("搜尋中…第一次要建索引（約一分鐘，在背景跑）") }
         let n = history.hits.count
         let head = history.indexed ? L("找到 \(n) 筆 · 全文索引 \(history.total) 個聊天室") : L("找到 \(n) 筆 · 已看 \(history.scanned)/\(history.total) 個聊天室")
         return head + (n >= HistorySearchModel.limit ? L("（只列前 200 筆）") : "")
     }
 
-    private func start() { history.search(query, targets: RPData.historyTargets(store), convs: RPData.historyConvs(store)) }
+    private func start() { history.search(history.query, targets: RPData.historyTargets(store), convs: RPData.historyConvs(store)) }
 
     private func summon(_ id: UUID) {
         if let sid = store.currentSessionLayout?.id { store.summonConversation(id, inSession: sid) }
@@ -1433,6 +1585,28 @@ struct RPHistoryTab: View {
 // MARK: 測試：--dump-right
 
 extension RightPanelModel {
+    /// `--dump-right` 時鐘分頁的時間軸摘要（只輸出刻度數、目前索引、是否有「載入更早」，不印訊息內文）。
+    static func historyTimelineDump(store: Store, workspace: Workspace, searching: Bool) -> [String: Any] {
+        switch RPData.focusedTimelineTarget(store, workspace: workspace) {
+        case .chat(_, let pane) where pane.codeLab?.mode != .noAI && !pane.timeline.isNoAI:
+            return [
+                "available": true,
+                "mode": searching ? "search" : "timeline",
+                "count": pane.timeline.items.count,
+                "activeIndex": pane.timeline.activeIndex ?? NSNull(),
+                "hasMore": pane.timeline.hasMore,
+            ]
+        case .chat, .unavailable:
+            return [
+                "available": false,
+                "mode": searching ? "search" : "unavailable",
+                "count": 0,
+                "activeIndex": NSNull(),
+                "hasMore": false,
+            ]
+        }
+    }
+
     func dump(store: Store, workspace: Workspace) -> [String: Any] {
         let chats = RPData.chats(store, workspace: workspace)
         func chat(_ r: RPChatRow) -> [String: Any] {
@@ -1465,6 +1639,8 @@ extension RightPanelModel {
         case .history:
             o["hits"] = history.hits.prefix(40).map { "\($0.title) [\($0.role)] \($0.snippet)" }
             o["scanned"] = history.scanned; o["total"] = history.total; o["indexed"] = history.indexed
+            o["searching"] = history.isShowingSearch
+            o["timeline"] = Self.historyTimelineDump(store: store, workspace: workspace, searching: history.isShowingSearch)
         case .board:
             o["boardTab"] = CollabBoardModel.shared.tab
             o["goals"] = CollabBoardModel.shared.goals.count

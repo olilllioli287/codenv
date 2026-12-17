@@ -23,8 +23,8 @@ struct LiveSession: Hashable {
 enum ClaudeSessions {
     /// Claude 的資料夾（~/.claude）。測試 App（有 --state-dir）可以用 --claude-home 指到暫存的設定資料夾（跟 CLAUDE_CONFIG_DIR 配對），不碰正式的
     static let home: URL = {
-        let a = CommandLine.arguments
-        if a.contains("--state-dir"), let i = a.firstIndex(of: "--claude-home"), i + 1 < a.count { return URL(fileURLWithPath: a[i + 1]) }
+        if ClaudeEnvironment.testing, let home = ClaudeTestRoots.home { return URL(fileURLWithPath: home) }
+        precondition(!ClaudeEnvironment.testing, "缺少測試預設根")
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
     }()
 
@@ -113,8 +113,19 @@ enum ClaudeSessions {
             }
         }
         guard !cwd.isEmpty else { return nil }
-        let title = !custom.isEmpty ? custom : (!ai.isEmpty ? ai : String(first.split(separator: "\n").first ?? "（沒有內容）").prefix(40).description)
+        let title = !custom.isEmpty ? sanitizeTitle(custom) : (!ai.isEmpty ? sanitizeTitle(ai) : sanitizeTitle(first, maxLength: 40))
         return (cwd, title, !custom.isEmpty)
+    }
+
+    static let emptyTitleFallback = "（沒有內容）"
+
+    /// 匯入標題遮罩：先過濾 `<private>…</private>` 再遮明確前綴金鑰；遮罩修剪後為空時沿用「（沒有內容）」。
+    static func sanitizeTitle(_ raw: String, maxLength: Int? = nil) -> String {
+        let redacted = KeyScan.redact(PrivateSegments.redact(raw), strongOnly: true)
+        let firstLine = redacted.split(separator: "\n").first.map(String.init) ?? ""
+        let clipped = maxLength.map { String(firstLine.prefix($0)) } ?? firstLine
+        let trimmed = clipped.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? emptyTitleFallback : trimmed
     }
 }
 
@@ -128,7 +139,7 @@ extension Store {
             let pid: UUID
             if let p = projects.first(where: { $0.path == s.cwd }) { pid = p.id }
             else { pid = addProject(path: s.cwd).id }
-            var c = Conversation(projectID: pid, title: s.title)
+            var c = Conversation(projectID: pid, title: ClaudeSessions.sanitizeTitle(s.title))
             c.claudeSession = s.id
             c.renamed = s.titleIsCustom
             c.createdAt = s.modified

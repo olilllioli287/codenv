@@ -4,7 +4,7 @@ import XCTest
 
 final class BrowserServerGateTests: XCTestCase {
     private let existingAllowedCommands = [
-        "wake", "show", "team", "rename", "new", "model", "mcp", "topic",
+        "wake", "touch", "show", "team", "rename", "new", "model", "mcp", "topic",
         "archive", "area", "send", "stop", "last", "new_engine", "merge_check",
         "sprint", "board_read", "board_write",
     ]
@@ -39,8 +39,8 @@ final class BrowserServerGateTests: XCTestCase {
         }
         XCTAssertEqual(
             BrowserServer.allowedCommandsWhenWebDisabled,
-            Set(existingAllowedCommands + handoffCommands + ["commander_new", "dispatch_ls", "dispatch_resume", "watch_notify", "watch_revoke", "watch_ls", "watch_cancel", "unattended", "inbox_wake"]),
-            "放行清單只應包含既有 18 個指令、4 個 handoff 指令、commander_new、dispatch_ls／dispatch_resume、自動監看 4 指令、unattended 與 inbox_wake"
+            Set(existingAllowedCommands + handoffCommands + ["commander_new", "dispatch_ls", "dispatch_resume", "watch_notify", "watch_revoke", "watch_ls", "watch_cancel", "unattended", "inbox_wake", "unarchive", "archive_quiet"]),
+            "放行清單只應包含既有 19 個指令（含 touch）、4 個 handoff 指令、commander_new、dispatch_ls／dispatch_resume、自動監看 4 指令、unattended、inbox_wake、unarchive 與 archive_quiet"
         )
     }
 

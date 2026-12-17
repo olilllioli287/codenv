@@ -19,18 +19,29 @@ enum NonoSandbox {
     /// 長效權杖放的鑰匙圈項目（service）
     static let tokenService = "codenv-nono-claude"
 
-    static func prepare(directory: String) -> Result<Prepared, SandboxError> {
+    /// 檢查工作資料夾是否過廣或重疊敏感資料夾；不安全時回傳拒絕說明，安全回 nil。
+    static func validateDirectory(_ directory: String, home: String = NSHomeDirectory()) -> String? {
         // 沙盒會把聊天室的工作資料夾整個開放讀寫：資料夾是家目錄或根目錄＝等於沒擋，不啟動
         let dir = URL(fileURLWithPath: directory).standardizedFileURL.resolvingSymlinksInPath().path
-        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
+        let resolvedHome = URL(fileURLWithPath: home).standardizedFileURL.resolvingSymlinksInPath().path
         // APFS 預設不分大小寫：路徑只差大小寫也是同一個資料夾
-        let d = dir.lowercased(), h = home.lowercased()
+        let d = dir.lowercased(), h = resolvedHome.lowercased()
         if d == "/" || d == h || h.hasPrefix(d + "/") {
-            return .failure(.text(L("這段對話的工作資料夾是 \(directory)，開沙盒等於整個家目錄都能改。先「換工作資料夾…」到專案資料夾再開")))
+            return L("這段對話的工作資料夾是 \(directory)，開沙盒等於整個家目錄都能改。先「換工作資料夾…」到專案資料夾再開")
         }
-        // 憑證與 codenv 自己的資料夾：設成工作資料夾（或其子資料夾）等於把它們整個開放讀寫
-        if let bad = sensitiveRoots(home: h).first(where: { d == $0 || d.hasPrefix($0 + "/") }) {
-            return .failure(.text(L("這段對話的工作資料夾是 \(directory)，位於敏感資料夾（\(bad)）內，開沙盒會把它整個開放讀寫。先「換工作資料夾…」到專案資料夾再開")))
+        // 憑證與 codenv 自己的資料夾：設成工作資料夾（或其子資料夾，或包含它們的上層資料夾）等於把它們整個開放讀寫
+        if let bad = sensitiveRoots(home: h).first(where: { d == $0 || d.hasPrefix($0 + "/") || $0.hasPrefix(d + "/") }) {
+            if bad.hasPrefix(d + "/") {
+                return L("這段對話的工作資料夾是 \(directory)，包含敏感資料夾（\(bad)），開沙盒會把它整個開放讀寫。先「換工作資料夾…」到專案資料夾再開")
+            }
+            return L("這段對話的工作資料夾是 \(directory)，位於敏感資料夾（\(bad)）內，開沙盒會把它整個開放讀寫。先「換工作資料夾…」到專案資料夾再開")
+        }
+        return nil
+    }
+
+    static func prepare(directory: String) -> Result<Prepared, SandboxError> {
+        if let reason = validateDirectory(directory) {
+            return .failure(.text(reason))
         }
         guard let nono = nonoPath else { return .failure(.text(L("找不到 nono（brew install nono）"))) }
         guard let profile = profilePath else { return .failure(.text(L("App 裡少了沙盒設定檔，請重新編譯安裝"))) }
@@ -55,8 +66,21 @@ enum NonoSandbox {
     private static var prefetching = false
     static var cacheTTL: TimeInterval = 300
 
+    /// 單元測試只准執行暫存目錄下的假 security（解開符號連結後判斷）；App 行程不受這條限制。
+    private static func mayExecuteSecurity(_ path: String) -> Bool {
+        guard let root = ClaudeTestRoots.unitRoot else { return true }
+        guard let real = ClaudeEnvironment.physical(path) else { return false }
+        return real.hasPrefix("/private/tmp/") || real.hasPrefix(root.path + "/")
+    }
+
+    /// 測試 App 一律不取權杖；單元測試只有注入假 security 時才走取權杖流程。
+    private static var tokenFetchAllowed: Bool {
+        ClaudeTestRoots.unitRoot == nil ? !ClaudeEnvironment.testing : mayExecuteSecurity(securityPath)
+    }
+
     /// 讀權杖（長效的優先；沒有就用 Claude Code 目前的登入權杖）。會呼叫 security，最多卡 keychainTimeout × 2 秒：不要在主執行緒呼叫
     static func fetchToken() -> Token? {
+        guard tokenFetchAllowed else { return nil }
         if let t = keychain(service: tokenService)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return Token(value: t, longLived: true) }
         if let json = keychain(service: "Claude Code-credentials"), let d = json.data(using: .utf8),
            let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -77,6 +101,7 @@ enum NonoSandbox {
 
     /// 背景先把權杖讀進快取（開沙盒、準備啟動前呼叫）；已經在讀就不重複
     static func prewarm() {
+        guard tokenFetchAllowed else { return }
         cacheLock.lock()
         if prefetching { cacheLock.unlock(); return }
         prefetching = true
@@ -91,7 +116,12 @@ enum NonoSandbox {
 
     /// 不准當沙盒工作資料夾的敏感資料夾（小寫比對；h 是小寫的家目錄）
     static func sensitiveRoots(home h: String) -> [String] {
-        [".ssh", ".claude", ".gnupg", ".aws", ".config", "library/keychains", "library/application support/ai 工作台"].map { h + "/" + $0 }
+        [
+            ".ssh", ".claude", ".gnupg", ".aws", ".config",
+            "library/keychains",
+            "library/application support/ai 工作台",
+            "library/application support/codenv",
+        ].map { h + "/" + $0 }
     }
 
     enum SandboxError: Error, CustomStringConvertible {
@@ -103,9 +133,10 @@ enum NonoSandbox {
 
     /// 測試實例只能執行 /private/tmp 下由 --security-bin 指定的假程式；未指定時 fail closed。
     /// 正式啟動仍使用系統 security，且只讀服務項目，不指定鑰匙圈檔案。
-    static var securityPath = "/usr/bin/security"
+    static var securityPath = ClaudeTestRoots.unitRoot == nil ? "/usr/bin/security" : "/usr/bin/false"
     static func configureSecurityBinary(arguments: [String]) {
-        guard KeyVault.isTestInstance(arguments) else {
+        // 單元測試行程不論傳入什麼參數都走測試分支，不能把路徑改回真的 security。
+        guard ClaudeTestRoots.unitRoot != nil || KeyVault.isTestInstance(arguments) else {
             securityPath = "/usr/bin/security"
             return
         }
@@ -135,8 +166,10 @@ enum NonoSandbox {
     }
 
     private static func runSecurity(_ arguments: [String], timeout: TimeInterval?, wantsOutput: Bool) -> String? {
+        let path = securityPath
+        guard mayExecuteSecurity(path) else { return nil }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: securityPath)
+        p.executableURL = URL(fileURLWithPath: path)
         p.arguments = arguments
         let out = Pipe()
         p.standardOutput = out

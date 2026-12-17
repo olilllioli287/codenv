@@ -41,7 +41,20 @@ final class LocalModelDiscovery {
 
     private struct FingerprintPart: Hashable {
         let path: String
-        let modificationTime: TimeInterval
+        let executable: Bool
+        let modificationTime: TimeInterval?
+
+        init(path: String, modificationTime: TimeInterval) {
+            self.path = path
+            self.executable = false
+            self.modificationTime = modificationTime
+        }
+
+        init(path: String, executable: Bool, modificationTime: TimeInterval?) {
+            self.path = path
+            self.executable = executable
+            self.modificationTime = modificationTime
+        }
     }
 
     private let cacheRoot: URL
@@ -50,6 +63,7 @@ final class LocalModelDiscovery {
     private let knownModelIDs: Set<String>
     private let omlxModelTypes: Set<String>
     private let isExecutable: (String) -> Bool
+    private let fileModificationDate: (String) -> Date?
     private let onConfigRead: (() -> Void)?
     private let logError: (String) -> Void
 
@@ -77,6 +91,7 @@ final class LocalModelDiscovery {
         knownModelIDs: Set<String>,
         omlxModelTypes: Set<String> = ["inkling2_loop"],
         isExecutable: @escaping (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) },
+        fileModificationDate: @escaping (String) -> Date? = { LocalModelDiscovery.defaultFileModificationDate(atPath: $0) },
         onConfigRead: (() -> Void)? = nil,
         logError: @escaping (String) -> Void = { message in EventLog.log("本機模型", message) }
     ) {
@@ -86,8 +101,14 @@ final class LocalModelDiscovery {
         self.knownModelIDs = knownModelIDs
         self.omlxModelTypes = omlxModelTypes
         self.isExecutable = isExecutable
+        self.fileModificationDate = fileModificationDate
         self.onConfigRead = onConfigRead
         self.logError = logError
+    }
+
+    static func defaultFileModificationDate(atPath path: String) -> Date? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        return (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
     }
 
     /// 檔案系統掃描及快取只由主執行緒存取。距離上次檢查（含指紋沒變的檢查）不到兩秒就直接沿用上次結果、不 stat；超過兩秒才算指紋，變了才重掃。
@@ -145,7 +166,9 @@ final class LocalModelDiscovery {
         }
 
         for python in [mlxPythonPath, omlxPythonPath] {
-            parts.insert(FingerprintPart(path: python, modificationTime: 0))
+            let executable = isExecutable(python)
+            let modificationTime = fileModificationDate(python)?.timeIntervalSince1970
+            parts.insert(FingerprintPart(path: python, executable: executable, modificationTime: modificationTime))
         }
         for url in modelDirectories(pythonPath: mlxPythonPath, package: "mlx_lm")
             + modelDirectories(pythonPath: mlxPythonPath, package: "mlx_vlm") {

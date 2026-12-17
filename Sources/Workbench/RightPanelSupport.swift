@@ -690,6 +690,7 @@ final class HistorySearchModel: ObservableObject {
 
     static let limit = 200
     static let perChat = 8
+    @Published var query = ""
     @Published private(set) var hits: [Hit] = []
     @Published private(set) var running = false
     @Published private(set) var scanned = 0
@@ -701,6 +702,11 @@ final class HistorySearchModel: ObservableObject {
     private var cancel: RPCancel?
     private var generation = 0
 
+    /// 搜尋框非空或正在搜尋中時顯示搜尋結果，清空後回到時間軸。
+    var isShowingSearch: Bool {
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || running
+    }
+
     func stop() {
         cancel?.cancel()
         generation += 1
@@ -708,10 +714,23 @@ final class HistorySearchModel: ObservableObject {
         usingIndex = false
     }
 
-    func clear() { stop(); hits = []; scanned = 0; total = 0; indexed = false; usingIndex = false }
+    func clearResults() {
+        stop()
+        hits = []
+        scanned = 0
+        total = 0
+        indexed = false
+        usingIndex = false
+    }
+
+    func clear() {
+        query = ""
+        clearResults()
+    }
 
     /// convs：這個總指揮底下所有聊天室的 id（索引搜尋用，含非 Claude 的）；targets：索引用不了時退回逐檔掃描（只掃 Claude 的）
     func search(_ query: String, targets: [Target], convs: [UUID] = []) {
+        if self.query != query { self.query = query }
         cancel?.cancel()
         generation += 1
         let gen = generation

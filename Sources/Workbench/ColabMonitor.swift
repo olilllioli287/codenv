@@ -27,7 +27,7 @@ final class ColabMonitor: ObservableObject {
     /// 閒置超過幾分鐘就標橘字
     static let idleMinutes = 30
 
-    private let isolated = CommandLine.arguments.contains("--state-dir")
+    private let isolated = ClaudeEnvironment.testing
     private var dir: String
     private var colabBin: String
     private var fakeUsage: (Double, Double, Int)?
@@ -56,7 +56,8 @@ final class ColabMonitor: ObservableObject {
     private init() {
         let env = ProcessInfo.processInfo.environment
         let args = CommandLine.arguments
-        dir = Self.resolvedConfigDir(isolated: isolated, env: env, home: NSHomeDirectory())
+        dir = ClaudeTestRoots.unitRoot?.appendingPathComponent("colab").path
+            ?? Self.resolvedConfigDir(isolated: isolated, env: env, home: NSHomeDirectory())
         colabBin = NSString(string: "~/.local/bin/colab").expandingTildeInPath
         if isolated {
             if let i = args.firstIndex(of: "--colab-bin"), i + 1 < args.count { colabBin = args[i + 1] }

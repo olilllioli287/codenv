@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // ChatGPT 經 Codex（OpenAI 官方的命令列工具 codex，用 ChatGPT 帳號登入）：
 // 開一個 `codex app-server`（stdin／stdout 一行一個 JSON-RPC 訊息），這裡把它的事件翻成 Claude Code 的格式，畫面照舊。
@@ -7,8 +8,8 @@ import Foundation
 // 對話紀錄跟 agy 一樣另外記一份 Claude 格式的，重開時畫面看得到；接回用 thread/resume。
 
 final class CodexBridge {
-    /// 選單上的模型（ChatGPT 帳號 model/list 列出來的；使用者現在是 Plus）
-    static let models: [(id: String, name: String)] = [
+    /// 內建 fallback 清單（無法執行 codex 或尚無快取時的最後防線）
+    static let builtinModels: [(id: String, name: String)] = [
         ("gpt-6.1-sol", "GPT-6.1 Sol"),
         ("gpt-6-sol", "GPT-6 Sol"),
         ("gpt-6.1-terra", "GPT-6.1 Terra"),
@@ -23,19 +24,35 @@ final class CodexBridge {
     /// 舊呼叫相容名稱：一般 Codex 強度；模型專用 UI 與送出路徑應使用 levels(for:)。
     static let levels = Effort.order
     static let defaultLevel = "medium"
-    private static let ultraModels: Set<String> = [
+    private static let builtinUltraModels: Set<String> = [
         "gpt-6.1-sol", "gpt-6-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra",
     ]
-    private static let lowDefaultModels: Set<String> = [
+    private static let builtinLowDefaultModels: Set<String> = [
         "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-5.6-sol",
     ]
+    static func builtinLevels(for model: String) -> [String] {
+        builtinUltraModels.contains(model) ? Effort.order + ["ultra"] : Effort.order
+    }
+    static func builtinDefaultLevel(for model: String) -> String {
+        builtinLowDefaultModels.contains(model) ? "low" : "medium"
+    }
+
+    /// 選單上的模型（由 ModelCatalog 自動偵測，回退順序：CLI → 快取 → 內建）
+    static var models: [(id: String, name: String)] {
+        ModelCatalog.shared.codexModels.map { ($0.id, $0.name) }
+    }
     static func levels(for model: String) -> [String] {
-        ultraModels.contains(model) ? Effort.order + ["ultra"] : Effort.order
+        ModelCatalog.shared.codexLevels(for: model)
     }
     static func defaultLevel(for model: String) -> String {
-        lowDefaultModels.contains(model) ? "low" : "medium"
+        ModelCatalog.shared.codexDefaultLevel(for: model)
     }
-    static func name(_ model: String) -> String { models.first { $0.id == model }?.name ?? model }
+    static func name(_ model: String) -> String {
+        ModelCatalog.shared.codexName(for: model)
+    }
+    static func isDeprecated(_ model: String) -> Bool {
+        ModelCatalog.shared.isDeprecated(engine: .codex, modelID: model)
+    }
 
     /// 有沒有裝 codex（Homebrew 或使用者 PATH）
     static var installed: Bool {
@@ -102,6 +119,9 @@ final class CodexBridge {
     let session: UUID
     let directory: String
     let transcriptURL: URL
+    // 測試可注入暫存 thread 儲存；正式呼叫維持 appDefaults。
+    private let loadThread: () -> String?
+    private let saveThread: (String) -> Void
     var model: String
     var effort: String?
     var mode: String?
@@ -115,6 +135,15 @@ final class CodexBridge {
     private var threadID: String?
     private var turnID: String?
     private var queue: [(uuid: String, input: [[String: Any]], text: [String: Any])] = []
+    // next() 或 steer() 取出後就交給 app-server，這裡只移除仍在排隊的訊息。
+    func removeQueuedMessage(id: String) -> Bool {
+        guard let index = queue.firstIndex(where: { $0.uuid == id.lowercased() }) else { return false }
+        queue.remove(at: index)
+        return true
+    }
+
+    /// 供非闔蓋測試探針檢查尚未送出的排隊訊息 UUID。
+    var queuedMessageIDsForTest: [String] { queue.map(\.uuid) }
     /// 插話請求送出去、還沒收到回覆的那幾則（請求編號 → 訊息）；已經記進紀錄了
     private var steering: [Int: (uuid: String, input: [[String: Any]], text: [String: Any])] = [:]
     /// 失敗後放回佇列的：紀錄裡已經有了，下一輪開始時不要再記一次
@@ -135,6 +164,8 @@ final class CodexBridge {
     private var pendingStop = false
     /// 已送出的 turn/interrupt 請求 id → 目標 turnID，避免舊輪遲到的錯誤回覆誤殺新輪。
     private var pendingInterrupts: [Int: String] = [:]
+    private var startupFailure: String?
+    var onStartupFailure: (() -> Void)?
 
     /// 尚有未完成的 turn（供程序意外退出時產生失敗結果；僅排在 queue 的訊息不計入）
     var hasIncompleteTurn: Bool { turnID != nil || starting != nil }
@@ -219,53 +250,20 @@ final class CodexBridge {
         return result
     }
 
-    /// 闔蓋時供通知列出尚未送完的內容；starting 即使尚無 turnID 也要保留 UUID。
-    func pendingForLidInterrupt() -> [LidQueuedMessage] {
-        var result = queue.map { LidQueuedMessage(id: $0.uuid, text: LidQueuedMessage.text(in: $0.text)) }
-        result += steering.values.map { LidQueuedMessage(id: $0.uuid, text: LidQueuedMessage.text(in: $0.text)) }
-        if let starting, !result.contains(where: { $0.id == starting }) {
-            result.append(LidQueuedMessage(id: starting, text: ""))
-        }
-        return result
-    }
-
-    func clearForLidInterrupt() {
-        queue.removeAll()
-        steering.removeAll()
-        starting = nil
-        pendingStop = false
-        pendingInterrupts.removeAll()
-        errorResultEmittedForTurn = false
-        lastErrorResultTurnID = nil
-        lastEndedTurnID = nil
-        endedTurnIDs.removeAll()
-        endedTurnOrder.removeAll()
-        lastErrorMessage = nil
-    }
-
-    /// 隔離闔蓋探針：建立等同 app-server 已接回、有一輪進行中的橋接狀態，不啟動 codex 程序。
-    func prepareForLidInterruptProbe(turnPending: Bool, starting message: LidQueuedMessage?,
-                                     queued: [LidQueuedMessage], steering: [LidQueuedMessage]) {
-        threadID = "lid-probe-thread"
-        turnID = turnPending ? nil : "lid-probe-turn"
-        starting = message?.id.lowercased()
-        queue = queued.map { item in
-            let text: [String: Any] = ["role": "user", "content": item.text]
-            return (item.id.lowercased(), Self.input(text), text)
-        }
-        self.steering = Dictionary(uniqueKeysWithValues: steering.enumerated().map { index, item in
-            let text: [String: Any] = ["role": "user", "content": item.text]
-            return (-index - 1, (item.id.lowercased(), Self.input(text), text))
-        })
-        calls.removeAll()
-        nextID = 0
-    }
-
-    init(session: UUID, directory: String, model: String, transcriptURL: URL? = nil) {
+    init(
+        session: UUID,
+        directory: String,
+        model: String,
+        transcriptURL: URL? = nil,
+        loadThread: (() -> String?)? = nil,
+        saveThread: ((String) -> Void)? = nil
+    ) {
         self.session = session
         self.directory = directory
         self.model = model
         self.transcriptURL = transcriptURL ?? Self.transcript(for: session)
+        self.loadThread = loadThread ?? { Self.thread(for: session) }
+        self.saveThread = saveThread ?? { Self.setThread($0, for: session) }
     }
 
     // MARK: 送進去
@@ -276,7 +274,7 @@ final class CodexBridge {
         send?(["jsonrpc": "2.0", "method": "initialized"])
         let p = Self.policy(mode)
         var params: [String: Any] = ["cwd": directory, "model": model, "approvalPolicy": p.approval, "sandbox": p.sandbox]
-        if let t = Self.thread(for: session) {
+        if let t = loadThread() {
             params["threadId"] = t
             params["excludeTurns"] = true
             call("thread/resume", params)
@@ -293,6 +291,10 @@ final class CodexBridge {
             // 內部送的 /effort 之類（沒有 uuid）是給 Claude 的；使用者打的 / 開頭路徑或 /help 有 uuid，要照送，吃掉了狀態會一直是工作中
             if obj["uuid"] == nil, let s = msg["content"] as? String, s.hasPrefix("/") { return }
             let uuid = (obj["uuid"] as? String)?.lowercased() ?? UUID().uuidString.lowercased()
+            if let startupFailure {
+                reportFailedMessage((uuid, Self.input(msg), msg), reason: startupFailure)
+                return
+            }
             queue.append((uuid, Self.input(msg), msg))   // 真的送出（next／steer）時才寫紀錄：排隊時就記會排在上一輪回答前面
             next()
         case "control_response":
@@ -341,7 +343,7 @@ final class CodexBridge {
 
     /// 閒著、有排隊的就開下一輪
     private func next() {
-        guard let t = threadID, turnID == nil, starting == nil, !queue.isEmpty else { return }
+        guard startupFailure == nil, let t = threadID, turnID == nil, starting == nil, !queue.isEmpty else { return }
         let q = queue.removeFirst()
         record(["type": "user", "message": q.text])
         starting = q.uuid
@@ -408,17 +410,17 @@ final class CodexBridge {
         switch method {
         case "initialize":
             if let err {
-                fail(L("Codex：") + Self.errorText(err["message"] as? String), persist: true)
+                failStartup(L("Codex：") + Self.errorText(err["message"] as? String))
             }
         case "thread/start", "thread/resume":
             if let err {
                 let message = Self.errorText(err["message"] as? String)
-                if method == "thread/resume", let oldThread = Self.thread(for: session) {
+                if method == "thread/resume", let oldThread = loadThread() {
                     Self.backupThread(oldThread, for: session)
                     EventLog.log("Codex 接回", "\(session.uuidString)：舊 thread=\(oldThread)，錯誤=\(message)")
                 }
                 if method == "thread/resume", Self.isProviderMismatch(message),
-                   Self.thread(for: session) != nil {
+                   loadThread() != nil {
                     providerHandoffPending = true
                     let p = Self.policy(mode)
                     call("thread/start", ["cwd": directory, "model": model, "approvalPolicy": p.approval,
@@ -427,21 +429,21 @@ final class CodexBridge {
                     resumeRetryCount += 1
                     let p = Self.policy(mode)
                     call("thread/resume", ["cwd": directory, "model": model, "approvalPolicy": p.approval,
-                                           "sandbox": p.sandbox, "threadId": Self.thread(for: session) ?? "",
+                                           "sandbox": p.sandbox, "threadId": loadThread() ?? "",
                                            "excludeTurns": true])
                 } else {
                     // 聊天室先顯示一行提示（跟「換了服務來源」同一種系統提示），再顯示錯誤細節
                     emit?(["type": "system", "subtype": "api_retry", "message": Self.resumeFailedNotice])
-                    fail(L("Codex 接不回舊對話，原對照未變更：") + message)
+                    failStartup(L("Codex 接不回舊對話，原對照未變更：") + message)
                 }
                 return
             }
             guard let t = (r?["thread"] as? [String: Any])?["id"] as? String else {
-                fail(L("Codex：") + L("無法建立對話"), persist: true)
+                failStartup(L("Codex：") + L("無法建立對話"))
                 return
             }
             threadID = t
-            Self.setThread(t, for: session)
+            saveThread(t)
             if providerHandoffPending {
                 providerHandoffPending = false
                 emit?(["type": "system", "subtype": "api_retry",
@@ -509,8 +511,14 @@ final class CodexBridge {
             .contains(where: lower.contains)
     }
 
-    static func providerHandoff(directory: String, transcript: URL) -> String {
-        let rows = ((try? String(contentsOf: transcript, encoding: .utf8)) ?? "")
+    static func providerHandoff(
+        directory: String,
+        transcript: URL,
+        gitExecutable: String = "/usr/bin/git",
+        gitEnvironment: [String: String]? = nil,
+        branchTimeout: TimeInterval? = nil
+    ) -> String {
+        let rows = Self.transcriptTail(transcript)
             .split(separator: "\n").suffix(12)
         let context = rows.compactMap { row -> String? in
             guard let data = String(row).data(using: .utf8),
@@ -522,7 +530,7 @@ final class CodexBridge {
             guard let content, !content.isEmpty else { return nil }
             return "\(role): \(String(content.suffix(2400)))"
         }.joined(separator: "\n")
-        let branch = branchName(directory: directory)
+        let branch = branchName(directory: directory, executable: gitExecutable, environment: gitEnvironment, timeout: branchTimeout)
         return """
         〔Codex 對話交接〕先前的 Codex thread 因 provider 不符而無法接回。請延續原工作，不要重做已完成的部分。
         工作資料夾：\(directory)
@@ -532,18 +540,53 @@ final class CodexBridge {
         """
     }
 
-    private static func branchName(directory: String) -> String {
+    static func branchName(
+        directory: String,
+        executable: String = "/usr/bin/git",
+        environment: [String: String]? = nil,
+        timeout: TimeInterval? = nil
+    ) -> String {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = ["-C", directory, "branch", "--show-current"]
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = [executable, "-C", directory, "branch", "--show-current"]
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
         guard (try? process.run()) != nil else { return "（無法取得）" }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let pid = process.processIdentifier
+        // Give a newly launched git executable a brief scheduling window before a short injected deadline.
+        if finished.wait(timeout: .now() + (timeout ?? 2) + 0.5) == .timedOut {
+            _ = killpg(pid, SIGTERM)
+            process.terminate()
+            if finished.wait(timeout: .now() + 0.25) == .timedOut {
+                _ = killpg(pid, SIGKILL)
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+            process.waitUntilExit()
+            return L("逾時")
+        }
         process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         let name = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return name.isEmpty ? "（無分支）" : name
+    }
+
+    private static func transcriptTail(_ url: URL) -> String {
+        let limit: UInt64 = 512 * 1024
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd() else { return "" }
+        let start = size > limit ? size - limit : 0
+        guard (try? handle.seek(toOffset: start)) != nil,
+              var data = try? handle.read(upToCount: Int(size - start)) ?? Data() else { return "" }
+        if start > 0, let newline = data.firstIndex(of: 0x0A) {
+            data.removeSubrange(...newline)
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// 這一輪還沒開始就失敗：畫面上收尾
@@ -551,6 +594,35 @@ final class CodexBridge {
         let out: [String: Any] = ["type": "result", "subtype": "error_during_execution", "is_error": true, "result": msg, "duration_ms": 0]
         if persist { record(out) }
         emit?(out)
+    }
+
+    /// 握手失敗後清掉的每一則訊息都先回送 UUID，再逐則送出錯誤結果，讓寄件匣與派工等待都能收尾。
+    private func failStartup(_ message: String) {
+        startupFailure = message
+        calls.removeAll()
+        threadID = nil
+        turnID = nil
+        starting = nil
+        pendingStop = false
+        providerHandoffPending = false
+        let queued = queue
+        queue.removeAll()
+        if queued.isEmpty {
+            fail(message, persist: true)
+        } else {
+            for item in queued { reportFailedMessage(item, reason: message) }
+        }
+        onStartupFailure?()
+    }
+
+    private func reportFailedMessage(
+        _ item: (uuid: String, input: [[String: Any]], text: [String: Any]),
+        reason: String
+    ) {
+        record(["type": "user", "message": item.text])
+        emit?(["type": "user", "isReplay": true, "uuid": item.uuid,
+               "message": ["role": "user", "content": []]])
+        fail(reason, persist: true)
     }
 
     private func request(_ method: String, _ id: Any, _ p: [String: Any]) {

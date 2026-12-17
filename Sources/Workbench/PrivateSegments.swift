@@ -10,15 +10,15 @@ enum PrivateSegments {
         var output = ""
         var cursor = text.startIndex
 
-        while let start = text.range(of: open, range: cursor..<text.endIndex) {
+        while let start = text.range(of: open, options: .caseInsensitive, range: cursor..<text.endIndex) {
             output += text[cursor..<start.lowerBound]
             var scan = start.upperBound
             var depth = 1
             var end: String.Index?
 
             while scan < text.endIndex {
-                let nextOpen = text.range(of: open, range: scan..<text.endIndex)
-                let nextClose = text.range(of: close, range: scan..<text.endIndex)
+                let nextOpen = text.range(of: open, options: .caseInsensitive, range: scan..<text.endIndex)
+                let nextClose = text.range(of: close, options: .caseInsensitive, range: scan..<text.endIndex)
                 guard let closing = nextClose else { break }
                 if let opening = nextOpen, opening.lowerBound < closing.lowerBound {
                     depth += 1

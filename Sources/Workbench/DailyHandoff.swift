@@ -18,8 +18,7 @@ final class DailyHandoff {
     private var timer: Timer?
     private var queue: [UUID] = []
     private var running = false
-    private var setAsideDone = false
-    private var protectOriginal = false      // 讀不懂、又另存不了：不覆蓋原檔
+    private let stateStore: StateStore
     private var observers: [Any] = []
 
     static let contextTokenThreshold = 20_000
@@ -31,6 +30,7 @@ final class DailyHandoff {
     init(store: Store, main: MainWindowController) {
         self.store = store
         self.main = main
+        self.stateStore = StateStore(stateURL: store.directory.appendingPathComponent("daily-handoff.json"))
     }
 
     // MARK: 啟動與觸發
@@ -52,35 +52,87 @@ final class DailyHandoff {
 
     // MARK: 一天的紀錄（daily-handoff.json）
 
-    private struct DayState: Codable {
+    struct DayState: Codable, Equatable {
         var day: String = ""
         var started = 0                       // 今天已開始的件數（延後的不算）
         var failures: [String: Int] = [:]     // 聊天室 UUID → 今天失敗次數
         var memoryChecked: Bool?              // 今天跑過記憶容量檢查了（舊檔沒有這欄＝nil）
     }
 
-    private var stateURL: URL { store.directory.appendingPathComponent("daily-handoff.json") }
+    /// daily-handoff.json 狀態儲存（測試接縫：可獨立以暫存檔測試，不需 Store／MainWindowController）
+    final class StateStore {
+        let stateURL: URL
+        private var setAsideDone = false
+        private(set) var protectOriginal = false      // 讀不到、解不開或存檔失敗：不覆蓋原檔，改用記憶體計數
+        private var memState: DayState?
 
-    private func loadState(for boundary: Date) -> DayState {
-        let key = Self.dayKey(boundary)
-        // 保護模式（原檔讀不懂又另存不了、不能寫檔）：用記憶體裡的當日計數，每日上限照樣生效，不要每輪都從 0 開始
-        if let m = memState, m.day == key { return m }
-        if let data = try? Data(contentsOf: stateURL) {
-            if let s = try? JSONDecoder().decode(DayState.self, from: data) { if s.day == key { return s } }
-            else if !setAsideDone { setAsideDone = UnreadableFile.setAside(stateURL, data: data); if !setAsideDone { protectOriginal = true } }   // 讀不懂：另存一份（只存一次，不是每 10 分鐘一份）
+        init(stateURL: URL) {
+            self.stateURL = stateURL
         }
-        return DayState(day: key)
+
+        func load(for boundary: Date) -> DayState {
+            let key = DailyHandoff.dayKey(boundary)
+            // 保護模式（原檔讀不到／解不開／存檔失敗、不能寫檔）：用記憶體裡的當日計數，每日上限照樣生效，不要每輪都從 0 開始
+            if let m = memState, m.day == key { return m }
+            if protectOriginal {
+                let fresh = DayState(day: key)
+                memState = fresh
+                return fresh
+            }
+            do {
+                let data = try Data(contentsOf: stateURL)
+                if let s = try? JSONDecoder().decode(DayState.self, from: data) {
+                    if s.day == key { return s }
+                    return DayState(day: key)
+                }
+                // 檔案讀得到但解不開（非空）：先另存一份（只做一次）。另存成功就當作空白的當日狀態，之後 save 照常覆寫原檔；
+                // 另存失敗才進入保護模式：不覆寫原檔，改用記憶體計數
+                if !data.isEmpty {
+                    if !setAsideDone {
+                        if UnreadableFile.setAside(stateURL, data: data) {
+                            setAsideDone = true
+                        } else {
+                            protectOriginal = true
+                            let fresh = DayState(day: key)
+                            memState = fresh
+                            return fresh
+                        }
+                    }
+                    return DayState(day: key)
+                }
+            } catch {
+                // 區分「檔不存在」與「存在但不可讀」：除確認為 0 byte 空一般檔外，一律進入保護模式不覆寫原檔
+                var st = stat()
+                let lstatOK = lstat(stateURL.path, &st) == 0
+                let exists = lstatOK || FileManager.default.fileExists(atPath: stateURL.path)
+                if exists {
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: stateURL.path)
+                    let size = (attrs?[.size] as? NSNumber)?.intValue
+                    let isRegularZero = lstatOK && (st.st_mode & S_IFMT) == S_IFREG && size == 0
+                    if !isRegularZero {
+                        protectOriginal = true
+                        EventLog.log("每日交接", "daily-handoff.json 存在但讀不到，本次不寫檔以保護原檔：\(error.localizedDescription)")
+                        let fresh = DayState(day: key)
+                        memState = fresh
+                        return fresh
+                    }
+                }
+            }
+            return DayState(day: key)
+        }
+
+        func save(_ s: DayState) {
+            memState = s
+            guard !protectOriginal, let data = try? JSONEncoder().encode(s) else { return }
+            do { try data.write(to: stateURL, options: .atomic) }
+            catch { protectOriginal = true; EventLog.log("每日交接", "計數存檔失敗，改用記憶體保留本次計數：\(error.localizedDescription)") }
+        }
     }
 
-    private var memState: DayState?
-    private func saveState(_ s: DayState) {
-        memState = s
-        guard !protectOriginal, let data = try? JSONEncoder().encode(s) else { return }
-        do { try data.write(to: stateURL, options: .atomic) }
-        catch { protectOriginal = true; EventLog.log("每日交接", "計數存檔失敗，改用記憶體保留本次計數：\(error.localizedDescription)") }
-    }
+    private func loadState(for boundary: Date) -> DayState { stateStore.load(for: boundary) }
+    private func saveState(_ s: DayState) { stateStore.save(s) }
 
-    private static func dayKey(_ boundary: Date) -> String {
+    static func dayKey(_ boundary: Date) -> String {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"
         return f.string(from: boundary)
     }
@@ -102,7 +154,7 @@ final class DailyHandoff {
     private func candidates(state: DayState, boundary: Date) -> [Candidate] {
         var out: [Candidate] = []
         for c in store.conversations {
-            guard Store.isChat(c), c.modelCategory == "claude", !store.isArchived(c),
+            guard c.claudeAccountID == nil, Store.isChat(c), c.modelCategory == "claude", !store.isArchived(c),
                   Store.claudeHasSession(c.claudeSession, path: store.workingDirectory(for: c)),
                   (state.failures[c.id.uuidString] ?? 0) < 2 else { continue }
             let path = store.workingDirectory(for: c)
@@ -132,7 +184,21 @@ final class DailyHandoff {
 
     /// Claude 的 5 小時或每週剩不到 15% 就暫停（還沒查到用量時不擋）
     private func usageLow() -> String? {
-        for b in UsageMonitor.shared.buckets where (b.label == "5 小時" || b.label == "每週") && b.remaining < Self.lowUsagePercent {
+        Self.usageLowReason(in: UsageMonitor.shared.buckets)
+    }
+
+    private static func isClaudeQuotaBucketLabel(_ label: String) -> Bool {
+        let targets: Set<String> = [
+            "5 小時", "每週",
+            "5 hours", "Weekly",
+            L("5 小時"), L("每週"),
+        ]
+        return targets.contains(label)
+    }
+
+    /// 測試接縫：從額度桶清單判斷是否因 Claude 5 小時或每週額度低於門檻而需暫停。
+    static func usageLowReason(in buckets: [UsageBucket]) -> String? {
+        for b in buckets where isClaudeQuotaBucketLabel(b.label) && b.remaining < Self.lowUsagePercent {
             return L("Claude \(b.label)額度只剩 \(b.remaining)%")
         }
         return nil

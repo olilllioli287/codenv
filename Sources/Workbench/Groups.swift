@@ -40,11 +40,11 @@ extension Store {
         return fallbackGroupID
     }
 
-    /// 沒歸組的對話、資料夾放哪一組（「其他」；沒有就最後一組）
+    /// 沒歸組的對話、資料夾放哪一組（「其他」；沒有就最後一個非程式碼學習專區的組，都沒有就是 nil）
     /// 不挑「程式碼學習專區」：它一定排在最後（ensureCodeLabGroup 用 append），挑到它的話沒分組的對話和資料夾全被當成學習專區的——首頁不列、打開還會跑到學習專區那一區
     var fallbackGroupID: UUID? {
         groups.first { $0.name == Store.otherGroupName }?.id
-            ?? groups.last { $0.name != Store.codeLabGroupName }?.id ?? groups.last?.id
+            ?? groups.last { !isSpecialAreaGroup($0) }?.id
     }
 
     func conversations(inGroup g: UUID) -> [Conversation] {
@@ -53,13 +53,14 @@ extension Store {
 
     /// 聊天室是否在這個首頁總指揮涵蓋的組裡；有效分類沿用 groupOf，子組沿祖先遞迴判斷
     func belongsToCommander(_ c: Conversation, session: SessionLayout) -> Bool {
-        guard session.area == nil, session.groups != nil, !c.isGadget, let g = groupOf(c) else { return false }
+        guard session.area == nil, session.groups != nil, !c.isGadget, !wantsVocab(c), let g = groupOf(c) else { return false }
         return commanderSessionID(forGroup: g) == session.id
     }
 
     /// 組屬於哪個總指揮：涵蓋它的組裡「最深」的那個勝出（A 組在 B 組底下，但另一個總指揮涵蓋 A → 歸那一個）。
-    /// 都沒有涵蓋、又不是程式碼學習專區：歸「其他」總指揮兜底，不然左右欄都找不到（阿公 11/7）
+    /// 獨立專區群組（含巢狀情況下的單字專區）一律最先排除，不受總指揮涵蓋；其餘沒有涵蓋的歸「其他」總指揮兜底（阿公 11/7）
     func commanderSessionID(forGroup g: UUID) -> UUID? {
+        if isInSpecialAreaGroup(g) { return nil }
         var best: (id: UUID, depth: Int)?
         for s in sessions where s.area == nil {
             for r in s.groups ?? [] where isGroup(g, within: r) {
@@ -68,7 +69,6 @@ extension Store {
             }
         }
         if let best { return best.id }
-        if let lab = groups.first(where: { $0.name == Store.codeLabGroupName && $0.parentID == nil }), isGroup(g, within: lab.id) { return nil }
         let other = groups.first { $0.name == Store.otherGroupName && $0.parentID == nil }?.id
         if let o = sessions.first(where: { s in s.area == nil && other != nil && (s.groups ?? []).contains(other!) })?.id { return o }
         // 沒有涵蓋「其他」的總指揮（公版、或使用者刪掉了）：歸第一個總指揮，不然這組的聊天室不屬於任何總指揮、team／派工找不到
@@ -83,8 +83,19 @@ extension Store {
 
     /// 查聊天室所屬的首頁總指揮；若手動設定的範圍重疊，以 Session 清單中第一個為準
     func commander(of conversation: UUID) -> SessionLayout? {
-        guard let c = self.conversation(conversation), !c.isGadget, let g = groupOf(c), let id = commanderSessionID(forGroup: g) else { return nil }
+        guard let c = self.conversation(conversation), !c.isGadget, !wantsVocab(c), let g = groupOf(c), let id = commanderSessionID(forGroup: g) else { return nil }
         return sessions.first { $0.id == id }
+    }
+
+    /// 查詢聊天室目前是否仍是其所屬首頁總指揮的有效總指揮聊天室（權限檢查共用入口；不改寫 sessions[*].chief）。
+    func activeCommanderSession(forChief id: UUID) -> SessionLayout? {
+        guard let c = conversation(id),
+              let session = commander(of: id),
+              session.area == nil,
+              session.groups != nil,
+              session.chief == id,
+              belongsToCommander(c, session: session) else { return nil }
+        return session
     }
 
     /// 涵蓋的聊天室總數包含封存項目，掛件不重複算一間聊天室
@@ -102,7 +113,7 @@ extension Store {
     /// 右鍵逐一勾選頂層組；空陣列保留「已設定」的意義，不會再觸發遷移
     func setCommanderGroup(_ session: UUID, group g: UUID, included: Bool) {
         guard let i = sessions.firstIndex(where: { $0.id == session && $0.area == nil && $0.groups != nil }),
-              groups.contains(where: { $0.id == g && $0.name != Store.codeLabGroupName }) else { return }
+              groups.contains(where: { $0.id == g && !isSpecialAreaGroup($0) }) else { return }
         var roots = sessions[i].groups ?? []
         roots.removeAll { $0 == g }
         if included { roots.append(g) }
@@ -116,6 +127,12 @@ extension Store {
 
     func move(_ conv: UUID, toGroup g: UUID) {
         guard let i = conversations.firstIndex(where: { $0.id == conv }) else { return }
+        if isVocabSaveProtected && isInVocabGroup(g) { return }
+        if isInVocabGroup(g) {
+            vocabConversationIDs.insert(conv)
+        } else {
+            vocabConversationIDs.remove(conv)
+        }
         // 跟資料夾預設的一樣就不用特別記
         conversations[i].groupID = project(conversations[i].projectID)?.groupID == g ? nil : g
         // 掛件框只框同一組的：移到別組就離開框
@@ -141,6 +158,7 @@ extension Store {
     /// 群組右鍵「在這一組開新對話」：組沒有資料夾，挑一個——組對應的資料夾（folder(ofGroup:)）→ 這組最近打開的對話的資料夾 → 目前選的 → 第一個
     @discardableResult
     func newConversation(inGroup g: UUID) -> Conversation? {
+        if isVocabSaveProtected && isInVocabGroup(g) { return nil }
         let recent = conversations(inGroup: g).filter { $0.draft != true }.max { $0.lastOpened < $1.lastOpened }
         let mapped = folder(ofGroup: g).map { path in projects.first(where: { $0.path == path })?.id ?? addProject(path: path).id }
         guard let pid = mapped ?? recent?.projectID
@@ -168,6 +186,7 @@ extension Store {
     }
 
     func setDefaultGroup(_ project: UUID, to g: UUID?) {
+        if isVocabSaveProtected, let g, isInVocabGroup(g) { return }
         guard let i = projects.firstIndex(where: { $0.id == project }) else { return }
         projects[i].groupID = g
     }
@@ -211,9 +230,10 @@ extension Store {
         return out.map { (group: $0.0, depth: $0.1) }
     }
 
-    /// 把 g 放到 parent 底下（nil＝最上層）。不能放進自己或自己底下的組
+    /// 把 g 放到 parent 底下（nil＝最上層）。不能放進自己或自己底下的組，也不得將單字專區群組巢狀化
     func setGroupParent(_ g: UUID, to parent: UUID?) {
-        if let parent, isGroup(parent, within: g) { return }
+        if isVocabGroup(g) { return }
+        if let parent, isVocabGroup(parent) || isGroup(parent, within: g) { return }
         guard let i = groups.firstIndex(where: { $0.id == g }) else { return }
         groups[i].parentID = parent
         if let parent, let pi = groups.firstIndex(where: { $0.id == parent }) { groups[pi].expanded = true }
@@ -223,7 +243,7 @@ extension Store {
     func reorderGroup(_ g: UUID, before target: UUID) { placeGroup(g, near: target, after: false) }
     func reorderGroup(_ g: UUID, after target: UUID) { placeGroup(g, near: target, after: true) }
     private func placeGroup(_ g: UUID, near target: UUID, after: Bool) {
-        guard g != target, !isGroup(target, within: g), let i = groups.firstIndex(where: { $0.id == g }) else { return }
+        guard g != target, !isVocabGroup(g), !isVocabGroup(target), !isGroup(target, within: g), let i = groups.firstIndex(where: { $0.id == g }) else { return }
         var moved = groups.remove(at: i)
         guard let t = groups.firstIndex(where: { $0.id == target }) else { groups.insert(moved, at: i); return }
         moved.parentID = groups[t].parentID
@@ -246,10 +266,11 @@ extension Store {
 
     @discardableResult
     func addGroup(named name: String, parent: UUID? = nil) -> ConvGroup {
-        if let g = groups.first(where: { $0.name == name && $0.parentID == parent }) { return g }
-        let g = ConvGroup(name: name, parentID: parent)
+        let resolvedParent = parent.flatMap { isVocabGroup($0) ? nil : $0 }
+        if let g = groups.first(where: { !isVocabGroup($0) && $0.name == name && $0.parentID == resolvedParent }) { return g }
+        let g = ConvGroup(name: name, parentID: resolvedParent)
         groups.append(g)
-        if let parent, let pi = groups.firstIndex(where: { $0.id == parent }) { groups[pi].expanded = true }
+        if let resolvedParent, let pi = groups.firstIndex(where: { $0.id == resolvedParent }) { groups[pi].expanded = true }
         return g
     }
 
@@ -259,8 +280,9 @@ extension Store {
     }
 
     func removeGroup(_ g: UUID) {
+        if vocabGroupID == g { vocabGroupID = nil }
         let fallback = group(g)?.parentID ?? groups.first { $0.id != g && $0.name == Store.otherGroupName }?.id
-            ?? groups.first { $0.id != g && $0.name != Store.codeLabGroupName }?.id ?? groups.first { $0.id != g }?.id   // 學習專區最後才挑（理由同 fallbackGroupID）
+            ?? groups.first { $0.id != g && !isSpecialAreaGroup($0) }?.id   // 不回退到獨立專區，沒有其他組就回 nil（理由同 fallbackGroupID）
         // 底下的子組往上提一層（不跟著刪）
         let up = group(g)?.parentID
         for i in groups.indices where groups[i].parentID == g { groups[i].parentID = up }

@@ -4,10 +4,18 @@ import Foundation
 /// 兩個入口：總指揮聊天室啟動時附在系統提示的角色說明；codenv-todo team 隨時查最新名單。
 extension Store {
     /// 這段聊天室是某個總指揮的聊天室：回傳角色說明；不是就 nil（一般聊天室不加任何東西）
-    func commanderRoleNote(for id: UUID) -> String? {
+    func commanderRoleNote(for id: UUID, sidebarModeOverride: String? = nil) -> String? {
         if let areaNote = areaLeadRoleNote(for: id) { return areaNote }
-        guard Prefs.shared.sidebarMode == "commander",
-              let session = sessions.first(where: { $0.area == nil && $0.chief == id }) else { return nil }
+        guard (sidebarModeOverride ?? Prefs.shared.sidebarMode) == "commander",
+              let session = activeCommanderSession(forChief: id) else { return nil }
+        if session.isSoloMode {
+            return """
+            你是 codenv 裡「\(session.name)」這個總指揮的總指揮聊天室，目前處於「單聊天室模式（實驗）」。
+            所有工作由你自己做：不開新聊天室（`codenv-todo new`），也不派給或喚醒其他聊天室（`codenv-todo send`／`wake`、SendMessage）。
+            你仍可使用子代理與指令列工具（例如 `codex exec`、`agyp` 等）。
+            專案裡指定由副把手做的 commit／出版等收尾工作，這段期間改由你本人照專案規則做。
+            """
+        }
         let members = commanderMembers(session).filter { $0.id != id }
         let list = members.isEmpty ? "（目前沒有別的聊天室）" : members.map { m in "「\(m.title)」" + (Store.cleanTopic(m.topic ?? "").map { "（負責：\(Store.oneLine($0, 80))）" } ?? "") }.joined(separator: "、")
         return """
@@ -38,13 +46,25 @@ extension Store {
 
     /// 這個總指揮底下未封存的聊天室（不含掛件、瀏覽器、終端機），總指揮排第一
     func commanderMembers(_ session: SessionLayout) -> [Conversation] {
-        let all = conversations(inCommander: session).filter { Store.isChat($0) && !isArchived($0) }
+        let all = conversations(inCommander: session).filter { $0.claudeAccountID == nil && Store.isChat($0) && !isArchived($0) }
         return all.sorted { a, b in (a.id == session.chief) && (b.id != session.chief) }
     }
 
     /// codenv-todo team 的資料：conv＝呼叫者的聊天室 id（CODENV_CONVERSATION），或 name＝總指揮名稱／聊天室名字
     func teamInfo(conversation: String?, name: String?, running: (UUID) -> Bool) -> [String: Any] {
-        if let lead = areaLeadContext(caller: conversation) { return areaLeadTeamInfo(lead, running: running) }
+        teamInfo(conversation: conversation, name: name, quotaWaiting: { _ in false }, lastTurnAbnormal: { _ in false }, running: running)
+    }
+
+    func teamInfo(
+        conversation: String?,
+        name: String?,
+        quotaWaiting: (UUID) -> Bool,
+        lastTurnAbnormal: (UUID) -> Bool = { _ in false },
+        running: (UUID) -> Bool
+    ) -> [String: Any] {
+        if let lead = areaLeadContext(caller: conversation) {
+            return areaLeadTeamInfo(lead, quotaWaiting: quotaWaiting, lastTurnAbnormal: lastTurnAbnormal, running: running)
+        }
         var session: SessionLayout?
         if let conv = conversation?.lowercased(), !conv.isEmpty,
            let c = self.conversation(callerPrefix: conv),
@@ -68,6 +88,11 @@ extension Store {
             let state = st == .working ? (CommanderStuck.shared.minutes(c.id).map { "可能卡住（\($0) 分鐘沒輸出）" } ?? "工作中") : st == .waiting ? "等你回答" : isRunning ? "待命（程序開著）" : "休眠"
             var m: [String: Any] = ["name": c.title, "chief": c.id == s.chief, "state": state, "placed": locate(c.id) != nil,
                                     "id": String(c.id.uuidString.prefix(8)).lowercased(), "engine": isClaude ? "claude" : String(c.model!.prefix(while: { $0 != ":" }))]
+            if quotaWaiting(c.id) {
+                m["quotaWaiting"] = true
+            } else if lastTurnAbnormal(c.id) {
+                m["lastTurnAbnormal"] = true
+            }
             if let t = Store.cleanTopic(c.topic ?? "") { m["topic"] = t }
             let nodes = areaNodes(s)
             m["area"] = areaID(of: c, in: nodes).map { areaPath($0, in: s) } ?? ""
@@ -82,7 +107,7 @@ extension Store {
 extension Store {
     private func callerInfo(_ conv: String?) -> (caller: Conversation, session: SessionLayout, chief: Bool)? {
         guard let cv = conv?.lowercased(), !cv.isEmpty,
-              let c = conversation(callerPrefix: cv),
+              let c = conversation(callerPrefix: cv), c.claudeAccountID == nil,
               let s = commander(of: c.id) else { return nil }
         return (c, s, s.chief == c.id)
     }
@@ -226,6 +251,49 @@ extension Store {
         return ["ok": true, "id": target.id.uuidString.lowercased(), "name": target.title]
     }
 
+    /// codenv-todo archive --quiet：任何總指揮的聊天室都能收（只限總指揮呼叫、只認完整 id），只設 manualArchive，不產生摘要、不刪東西
+    func commanderArchiveQuiet(caller: String?, id rawID: String) -> [String: Any] {
+        func fail(_ message: String) -> [String: Any] { ["ok": false, "error": message] }
+        guard let me = callerInfo(caller), me.chief else { return fail("只有總指揮聊天室能用 archive --quiet") }
+        guard let id = UUID(uuidString: rawID.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return fail("archive --quiet 要指定完整聊天室 UUID（不能用名字或前綴）")
+        }
+        guard let target = conversation(id), Store.isChat(target), target.draft != true else { return fail("找不到這個聊天室") }
+        if sessions.contains(where: { $0.chief == target.id }) { return fail("不能封存總指揮聊天室") }
+        if let state = status[target.id], state == .working || state == .waiting { return fail("「\(target.title)」正在工作或等待回覆，不能封存") }
+        if locate(target.id) != nil { return fail("「\(target.title)」正擺在畫面上，不能封存") }
+        if target.bundle != nil { return fail("「\(target.title)」在掛件框裡，請用右鍵封存") }
+        if target.manualArchive != true { setArchived(target.id, true, quiet: true) }
+        return ["ok": true, "id": target.id.uuidString.lowercased(), "name": target.title]
+    }
+
+    /// codenv-todo unarchive：取消封存聊天室（搜尋全部聊天室，不限總指揮）
+    func commanderUnarchive(target: String) -> [String: Any] {
+        func fail(_ m: String) -> [String: Any] { ["ok": false, "error": m] }
+        let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return fail("要指定哪個聊天室") }
+        let chats = conversations.filter { Store.isChat($0) }
+        let byId = t.count >= 4 ? chats.filter { $0.id.uuidString.lowercased().hasPrefix(t.lowercased()) } : []
+        let byName = chats.filter { $0.title == t }
+        let hit: Conversation
+        if byId.count == 1 {
+            hit = byId[0]
+        } else if byName.count == 1 {
+            hit = byName[0]
+        } else if byName.count > 1 {
+            let ids = byName.map { String($0.id.uuidString.prefix(8)).lowercased() }.joined(separator: "、")
+            return fail("有 \(byName.count) 個聊天室都叫「\(t)」，請改用 id（\(ids)）")
+        } else if byId.count > 1 {
+            let ids = byId.map { String($0.id.uuidString.prefix(8)).lowercased() }.joined(separator: "、")
+            return fail("id 前綴不唯一：「\(t)」命中 \(byId.count) 個聊天室（\(ids)），請輸入更長的 id")
+        } else {
+            return fail("找不到「\(t)」這個聊天室")
+        }
+        let wasArchived = isArchived(hit)
+        setArchived(hit.id, false)
+        return ["ok": true, "id": String(hit.id.uuidString.prefix(8)).lowercased(), "name": hit.title, "wasArchived": wasArchived]
+    }
+
     private func handoffTarget(caller: String?, target: String) -> (caller: Conversation?, session: SessionLayout?, target: Conversation?, error: String?) {
         guard let me = callerInfo(caller), me.chief else { return (nil, nil, nil, "只有總指揮聊天室能交接") }
         let key = target.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -235,6 +303,7 @@ extension Store {
         guard hits.count == 1, let hit = hits.first else {
             return (me.caller, me.session, nil, hits.count > 1 ? "聊天室名稱重複，請用 id 前綴" : "在你的總指揮底下找不到這個聊天室")
         }
+        guard hit.claudeAccountID == nil else { return (me.caller, me.session, nil, "非預設帳號不支援派工交接") }
         guard hit.id != me.session.chief else { return (me.caller, me.session, nil, "不能交接總指揮聊天室自己") }
         guard !isArchived(hit) else { return (me.caller, me.session, nil, "已封存的聊天室不能交接") }
         guard hit.model == nil || !hit.model!.contains(":") else { return (me.caller, me.session, nil, "handoff 只支援 Claude 聊天室") }
@@ -282,6 +351,46 @@ extension Store {
         let includeEngineInReply: Bool
     }
 
+    /// 取得建立者的權限上限快照（跨引擎、非 Claude、終端機與未確認模式切換皆套用）。
+    func permissionCreator(for caller: Conversation, generalDefault: String?) -> PermissionCreator {
+        let confirmed = PermissionMode.effectiveMode(stored: caller.permissionMode ?? launchPermissionModes[caller.id], generalDefault: generalDefault)
+        let pending = pendingPermissionModes[caller.id]
+        return PermissionCreator(
+            modelCategory: caller.modelCategory,
+            confirmedMode: confirmed,
+            pendingMode: pending,
+            isTerminal: caller.terminal == true
+        )
+    }
+
+    /// 計算新建／交接聊天室與呼叫者（無呼叫者時退回所屬總指揮）之間的 SendMessage 權限模式不一致警告。
+    /// 僅於兩端皆為 Claude 聊天室、且「是否 bypassPermissions」不同時回傳單行警告；不改任何權限。
+    func sendMessagePermissionWarning(
+        newEngine: PermissionMode.Engine,
+        newPermissionMode: String?,
+        caller: Conversation?,
+        in session: SessionLayout,
+        generalDefault: String?
+    ) -> String? {
+        let peer: Conversation? = caller ?? session.chief.flatMap { conversation($0) }
+        guard let peer, peer.terminal != true else { return nil }
+        let peerMode = SendMessagePermissionWarning.effectiveKnownClaudeMode(
+            stored: peer.permissionMode,
+            generalDefault: generalDefault
+        )
+        let peerLabel = peer.title
+            .components(separatedBy: .newlines)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return SendMessagePermissionWarning.warningMessage(
+            newEngine: newEngine.rawValue,
+            newMode: newPermissionMode,
+            peerEngine: peer.modelCategory,
+            peerMode: peerMode,
+            peerLabel: peerLabel.isEmpty ? nil : peerLabel
+        )
+    }
+
     /// 在原 projectID、對話分組和 MCP/topic 中建立 Sonnet 接手格，不強迫多子專案型指定新子專案。
     func commanderHandoffCreate(
         caller: String?,
@@ -290,6 +399,9 @@ extension Store {
         model rawModel: String,
         permissionOverrides: CommanderPermissionOverrides? = nil
     ) -> (reply: [String: Any], conversation: Conversation?) {
+        if let soloErr = soloModeCommandError(cmd: "handoff_create", caller: caller, target: target) {
+            return (["ok": false, "error": soloErr], nil)
+        }
         let found = handoffTarget(caller: caller, target: target)
         guard let old = found.target, let session = found.session else { return (["ok": false, "error": found.error ?? "找不到聊天室"], nil) }
         let name = cleanName(rawName)
@@ -297,14 +409,16 @@ extension Store {
         let normalized = Store.normalizeModel(rawModel)
         guard let model = normalized.value else { return (["ok": false, "error": normalized.error ?? "模型不正確"], nil) }
         guard !nameTaken(name, in: session, except: nil) else { return (["ok": false, "error": "名稱已被使用：\(name)"], nil) }
-        // handoff 直接以舊格 old 作為 predecessor（不走同名已封存搜尋；規格 §10.4）
+        // handoff 直接以舊格 old 作為 predecessor（不走同名已封存搜尋；規格 §10.4），並受建立者權限上限約束
         let engineDefault = permissionOverrides.map { $0.engineDefault(for: .claude) } ?? Prefs.shared.commanderChatPermission(for: .claude)
         let generalDefault = permissionOverrides.map(\.generalDefault) ?? Prefs.shared.permissionMode
+        let creator = found.caller.map { permissionCreator(for: $0, generalDefault: generalDefault) }
         let resolved = resolveNewChatPermission(
             engine: .claude,
             predecessor: PermissionPredecessor(old),
             engineDefault: engineDefault,
-            generalDefault: generalDefault
+            generalDefault: generalDefault,
+            creator: creator
         )
         let permission = resolved.mode
         var created = createConversation(in: old.projectID)
@@ -325,16 +439,29 @@ extension Store {
             return (["ok": false, "error": "新聊天室未落在原總指揮下，已取消"], nil)
         }
         EventLog.log("總指揮", "總指揮 \(session.name) 開了 \(created.title)，權限 \(permission)（\(resolved.source)）")
-        return (["ok": true, "id": created.id.uuidString.lowercased(), "name": created.title,
-                 "projectID": created.projectID.uuidString.lowercased(), "model": model,
-                 "mcp": McpMode.from(created.mcp).rawValue,
-                 "permissionMode": permission,
-                 "permissionSource": resolved.source], created)
+        var reply: [String: Any] = [
+            "ok": true, "id": created.id.uuidString.lowercased(), "name": created.title,
+            "projectID": created.projectID.uuidString.lowercased(), "model": model,
+            "mcp": McpMode.from(created.mcp).rawValue,
+            "permissionMode": permission,
+            "permissionSource": resolved.source
+        ]
+        if let mismatchWarning = sendMessagePermissionWarning(
+            newEngine: .claude,
+            newPermissionMode: permission,
+            caller: found.caller,
+            in: session,
+            generalDefault: generalDefault
+        ) {
+            reply["permissionMismatchWarning"] = mismatchWarning
+        }
+        return (reply, created)
     }
 
     /// 確認後一次完成：舊聊天室封存釋名，新聊天室改回舊名。
     func commanderFinishHandoff(caller: String?, oldID rawOld: String, newID rawNew: String) -> [String: Any] {
         func fail(_ message: String) -> [String: Any] { ["ok": false, "error": message] }
+        if let soloErr = soloModeCommandError(cmd: "handoff_finish", caller: caller) { return fail(soloErr) }
         guard let me = callerInfo(caller), me.chief else { return fail("只有總指揮能完成交接") }
         guard let oldID = UUID(uuidString: rawOld), let newID = UUID(uuidString: rawNew),
               let old = conversation(oldID), let new = conversation(newID),
@@ -570,7 +697,12 @@ extension Store {
     /// 把模型寫進存檔（pane 沒載入時下次開就用這個）
     func storeModel(_ id: UUID, model: String, effort: String?) {
         guard let i = conversations.firstIndex(where: { $0.id == id }) else { return }
+        let engine = conversations[i].modelCategory
         conversations[i].model = model
+        // 換了引擎（沒載入的聊天室只改這裡）：「全部不問」不沿用
+        if conversations[i].modelCategory != engine, conversations[i].permissionMode == "bypassPermissions" {
+            conversations[i].permissionMode = "default"
+        }
         if let effort { conversations[i].effort = effort }
         liveModel[id] = nil
     }
@@ -590,6 +722,7 @@ extension Store {
         permissionOverrides: CommanderPermissionOverrides? = nil
     ) -> (reply: [String: Any], conversation: Conversation?) {
         func fail(_ m: String) -> ([String: Any], Conversation?) { (["ok": false, "error": m], nil) }
+        if let soloErr = soloModeCommandError(cmd: "new", caller: caller) { return fail(soloErr) }
         // 總指揮開的分支預設 Sonnet（不跟 Prefs.defaultModel）；Fable 一律拒絕
         let nm = Store.normalizeModel((rawModel?.isEmpty == false) ? rawModel! : "sonnet")
         guard let newModel = nm.value else { return fail(nm.error ?? "模型不對") }
@@ -638,6 +771,7 @@ extension Store {
     ) -> (reply: [String: Any], conversation: Conversation?) {
         func fail(_ m: String) -> ([String: Any], Conversation?) { (["ok": false, "error": m], nil) }
         guard let me = callerInfo(caller) else { return fail("找不到你屬於哪個總指揮（要在 codenv 的聊天室裡跑）") }
+        if me.session.isSoloMode { return fail(Self.soloModeErrorMessage) }
         let lead = areaLeadContext(caller: caller)
         guard me.chief || lead != nil else { return fail("只有總指揮或區長能開新聊天室") }
         if (rawTopic?.trimmingCharacters(in: .whitespacesAndNewlines).count ?? 0) > Store.topicLimit { return fail("說明太長（上限 \(Store.topicLimit) 字）") }
@@ -717,11 +851,13 @@ extension Store {
         let engineDefault = permissionOverrides.map { $0.engineDefault(for: engineConfig.engine) }
             ?? Prefs.shared.commanderChatPermission(for: engineConfig.engine)
         let generalDefault = permissionOverrides.map(\.generalDefault) ?? Prefs.shared.permissionMode
+        let creator = permissionCreator(for: me.caller, generalDefault: generalDefault)
         let resolved = resolveNewChatPermission(
             engine: engineConfig.engine,
             predecessor: predecessor.map(PermissionPredecessor.init),
             engineDefault: engineDefault,
-            generalDefault: generalDefault
+            generalDefault: generalDefault,
+            creator: creator
         )
         let permission = resolved.mode
 
@@ -777,6 +913,15 @@ extension Store {
             reply["mcp"] = engineConfig.mcp.rawValue
         }
         if let worktreeAssignment { reply["worktreePath"] = worktreeAssignment.path; reply["worktreeBranch"] = worktreeAssignment.branch }
+        if let mismatchWarning = sendMessagePermissionWarning(
+            newEngine: engineConfig.engine,
+            newPermissionMode: permission,
+            caller: me.caller,
+            in: me.session,
+            generalDefault: generalDefault
+        ) {
+            reply["permissionMismatchWarning"] = mismatchWarning
+        }
         return (reply, c)
     }
 }
@@ -784,6 +929,9 @@ extension Store {
 extension MainWindowController {
     /// codenv-todo new：建好之後在背景把 claude 開起來（wake），這樣 team 看得到、SendMessage 找得到
     func commanderNewChat(caller: String?, name: String, dir: String?, project: String? = nil, model: String? = nil, effort: String? = nil, mcp: String? = nil, topic: String? = nil, area: String? = nil, worktree: String? = nil, sandboxed: Bool = false, done: @escaping ([String: Any]) -> Void) {
+        guard store.conversation(callerPrefix: caller)?.claudeAccountID == nil else {
+            return done(["ok": false, "error": "非預設帳號不支援派工"])
+        }
         let r = store.commanderCreate(caller: caller, name: name, dir: dir, project: project, model: model, effort: effort, mcp: mcp, topic: topic, area: area, worktree: worktree)
         guard var c = r.conversation else { return done(r.reply) }
         // 沙盒聊天室開出來的聊天室一律也在沙盒裡（先設再 wake：喚醒時才會包 nono）
@@ -810,7 +958,10 @@ extension MainWindowController {
     }
 
     func commanderHandoffSend(caller: String?, target: String, text: String, done: @escaping ([String: Any]) -> Void) {
-        guard let chief = store.conversation(callerPrefix: caller),
+        if let soloErr = store.soloModeCommandError(cmd: "handoff_send", caller: caller, target: target) {
+            return done(["ok": false, "error": soloErr])
+        }
+        guard let chief = store.conversation(callerPrefix: caller), chief.claudeAccountID == nil,
               let session = store.commander(of: chief.id), session.chief == chief.id else {
             return done(["ok": false, "error": "只有總指揮聊天室能發交接開場訊息"])
         }
@@ -818,7 +969,7 @@ extension MainWindowController {
         let members = store.conversations(inCommander: session).filter { Store.isChat($0) && !store.isArchived($0) }
         let byID = key.count >= 4 ? members.filter { $0.id.uuidString.lowercased().hasPrefix(key.lowercased()) } : []
         let matches = byID.count == 1 ? byID : members.filter { $0.title == key }
-        guard matches.count == 1, let chat = matches.first,
+        guard matches.count == 1, let chat = matches.first, chat.claudeAccountID == nil,
               chat.model == nil || !chat.model!.contains(":"),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return done(["ok": false, "error": "找不到新 Claude 聊天室或訊息為空"])
@@ -857,5 +1008,217 @@ extension MainWindowController {
         var r = store.commanderSetTopic(caller: caller, target: target, topic: topic)
         r["uuid"] = nil
         done(r)
+    }
+}
+
+// MARK: - 單聊天室模式（實驗開關）
+
+enum SoloModeToggleResult: Equatable {
+    case changed(enabled: Bool, chiefID: UUID?)
+    case unchanged
+    case blocked(busyTitles: [String])
+    case notCommander
+}
+
+struct SoloModeLogEntry: Codable, Equatable {
+    let timestamp: String
+    let sessionID: String
+    let commander: String
+    let chiefID: String?
+    let action: String
+    let enabled: Bool
+}
+
+extension Store {
+    static let soloModeErrorMessage = "單聊天室模式中"
+    static let soloModeLogFileName = "solo-mode-log.jsonl"
+
+    private static let soloModeISOFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    var soloModeLogURL: URL {
+        directory.appendingPathComponent(Self.soloModeLogFileName)
+    }
+
+    /// 這個總指揮在單聊天室模式下收起的未封存非總指揮聊天室數量。
+    func soloModeHiddenCount(for session: SessionLayout) -> Int {
+        conversations(inCommander: session).reduce(0) { acc, c in
+            guard c.id != session.chief,
+                  !c.isBrowser, !c.isGadget, c.draft != true,
+                  !isArchived(c) else { return acc }
+            return acc + 1
+        }
+    }
+
+    /// 這個總指揮底下目前正在工作（working／waiting 或額外忙碌條件）的非總指揮未封存聊天室清單。
+    func soloModeBlockingChats(
+        for session: SessionLayout,
+        extraBusy: (UUID) -> Bool = { _ in false }
+    ) -> [Conversation] {
+        conversations(inCommander: session).filter { c in
+            guard c.id != session.chief,
+                  !c.isBrowser, !c.isGadget, c.draft != true,
+                  !isArchived(c) else { return false }
+            if let st = status[c.id], st == .working || st == .waiting { return true }
+            return extraBusy(c.id)
+        }
+    }
+
+    /// 切換指定總指揮的單聊天室模式（不封存、不刪除、不搬動任何聊天室），成功切換時於狀態資料夾記一筆時間。
+    @discardableResult
+    func setCommanderSoloMode(
+        _ sessionID: UUID,
+        enabled: Bool,
+        extraBusy: (UUID) -> Bool = { _ in false },
+        now: Date = Date()
+    ) -> SoloModeToggleResult {
+        guard let i = sessions.firstIndex(where: { $0.id == sessionID && $0.area == nil && $0.groups != nil }) else {
+            return .notCommander
+        }
+        if sessions[i].isSoloMode == enabled {
+            return .unchanged
+        }
+        if enabled {
+            let blocking = soloModeBlockingChats(for: sessions[i], extraBusy: extraBusy)
+            if !blocking.isEmpty {
+                return .blocked(busyTitles: blocking.map(\.title))
+            }
+        }
+        sessions[i].soloMode = enabled ? true : nil
+        let session = sessions[i]
+        appendSoloModeLog(session: session, enabled: enabled, now: now)
+        EventLog.log("總指揮", "總指揮「\(session.name)」\(enabled ? "開啟" : "關閉")單聊天室模式（實驗）")
+        _ = saveNow()
+        return .changed(enabled: enabled, chiefID: session.chief)
+    }
+
+    private func appendSoloModeLog(session: SessionLayout, enabled: Bool, now: Date) {
+        guard !isSaveProtected else { return }
+        let entry = SoloModeLogEntry(
+            timestamp: Self.soloModeISOFormatter.string(from: now),
+            sessionID: session.id.uuidString.lowercased(),
+            commander: session.name,
+            chiefID: session.chief?.uuidString.lowercased(),
+            action: enabled ? "enabled" : "disabled",
+            enabled: enabled
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard var data = try? encoder.encode(entry) else { return }
+        data.append(0x0A)
+        let logURL = soloModeLogURL
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if FileManager.default.fileExists(atPath: logURL.path),
+           let fh = try? FileHandle(forWritingTo: logURL) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: data)
+        } else {
+            try? data.write(to: logURL, options: .atomic)
+        }
+    }
+
+    func readSoloModeLog() -> [SoloModeLogEntry] {
+        guard let raw = try? String(contentsOf: soloModeLogURL, encoding: .utf8) else { return [] }
+        let decoder = JSONDecoder()
+        return raw.split(separator: "\n", omittingEmptySubsequences: true).compactMap { line in
+            guard let data = line.data(using: .utf8) else { return nil }
+            return try? decoder.decode(SoloModeLogEntry.self, from: data)
+        }
+    }
+
+    /// 單聊天室模式對已知目標 ID 的重查閘門（例如 touch 延遲重試前）：
+    /// 同隊 solo 開著且目標是同隊其他成員時回「單聊天室模式中」；對自己與其他總指揮回 nil。
+    func soloModeTargetError(caller: String?, targetID: UUID) -> String? {
+        guard let me = conversation(callerPrefix: caller),
+              let session = commander(of: me.id),
+              session.isSoloMode else { return nil }
+        guard targetID != me.id, commander(of: targetID)?.id == session.id else { return nil }
+        return Self.soloModeErrorMessage
+    }
+
+    /// 單聊天室模式目標比對（fail-closed）：只要目標字串能對到任何同隊其他成員（不要求唯一），就視為命中。
+    private func soloModeMatchesOtherTeamMember(
+        _ key: String,
+        caller me: Conversation,
+        in session: SessionLayout,
+        allowIDPrefix: Bool,
+        excludeArchived: Bool = false
+    ) -> Bool {
+        let lowerKey = key.lowercased()
+        return conversations(inCommander: session).contains { member in
+            guard Store.isChat(member), member.id != me.id else { return false }
+            if excludeArchived && isArchived(member) { return false }
+            if member.title == key { return true }
+            if allowIDPrefix && lowerKey.count >= 4
+                && member.id.uuidString.lowercased().hasPrefix(lowerKey) {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// 單聊天室模式指令閘門：
+    /// 這個 team 內發出的 new／new_engine／send／wake／touch（對象是其他成員）以及 handoff_*／dispatch_resume 回錯誤「單聊天室模式中」；對自己、其他總指揮的行為不變。
+    func soloModeCommandError(
+        cmd: String,
+        caller: String?,
+        target: String? = nil,
+        wakeCommander: Bool = false
+    ) -> String? {
+        guard let me = conversation(callerPrefix: caller),
+              let session = commander(of: me.id),
+              session.isSoloMode else { return nil }
+        switch cmd {
+        case "new", "new_engine", "handoff_create", "handoff_send", "handoff_finish", "dispatch_resume":
+            return Self.soloModeErrorMessage
+        case "send":
+            let key = (target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if key.isEmpty || key == "self" { return nil }
+            let lowerKey = key.lowercased()
+            if session.chief != me.id,
+               let reportLead = reportingAreaLead(for: me, in: session),
+               reportLead.lead.id != me.id,
+               (reportLead.lead.title.lowercased() == lowerKey ||
+                (lowerKey.count >= 4 && reportLead.lead.id.uuidString.lowercased().hasPrefix(lowerKey))) {
+                return Self.soloModeErrorMessage
+            }
+            return soloModeMatchesOtherTeamMember(key, caller: me, in: session, allowIDPrefix: true)
+                ? Self.soloModeErrorMessage
+                : nil
+        case "wake":
+            if wakeCommander {
+                if let chief = session.chief, chief != me.id {
+                    return Self.soloModeErrorMessage
+                }
+                return nil
+            }
+            let key = (target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { return nil }
+            let isAreaLead = areaLeadContext(caller: caller) != nil
+            if isAreaLead && key == "self" { return nil }
+            return soloModeMatchesOtherTeamMember(
+                key,
+                caller: me,
+                in: session,
+                allowIDPrefix: isAreaLead,
+                excludeArchived: true
+            ) ? Self.soloModeErrorMessage : nil
+        case "touch":
+            let key = (target ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { return nil }
+            return soloModeMatchesOtherTeamMember(
+                key,
+                caller: me,
+                in: session,
+                allowIDPrefix: false,
+                excludeArchived: true
+            ) ? Self.soloModeErrorMessage : nil
+        default:
+            return nil
+        }
     }
 }

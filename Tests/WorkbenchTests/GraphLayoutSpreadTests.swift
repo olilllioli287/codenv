@@ -574,4 +574,56 @@ final class GraphLayoutSpreadTests: XCTestCase {
         XCTAssertEqual(decodedCustom.graphLayout, GraphLayoutSettings(commanderToArea: 180, areaToSubarea: 120, areaToChat: 90, repulsion: 3200),
                        "使用者自訂的 graphLayout 數值必須保留")
     }
+
+    // MARK: - 7. 長標題不壓垮自動縮放（右欄 330×291 畫布）
+
+    func testLongChatTitleDoesNotCollapseAutoFitScale() {
+        let bounds = NSRect(x: 0, y: 0, width: 330, height: 291)
+        let centerID = makeUUID(9900)
+        let area1ID = makeUUID(9901)
+        let area2ID = makeUUID(9902)
+        let area3ID = makeUUID(9903)
+        let longTitle = String(repeating: "長標題測試", count: 12) // 60 個中文字，寬度遠超 330pt
+
+        func buildInfos(targetTitle: String) -> [GraphNodeInfo] {
+            [
+                self.makeNode(id: centerID, kind: .center, title: "總指揮", parent: nil),
+                self.makeNode(id: area1ID, kind: .area, title: "施工區", parent: centerID),
+                self.makeNode(id: area2ID, kind: .area, title: "審查區", parent: centerID),
+                self.makeNode(id: area3ID, kind: .area, title: "研究區", parent: centerID),
+                self.makeNode(id: self.makeUUID(9910), kind: .chat, title: targetTitle, parent: area1ID),
+                self.makeNode(id: self.makeUUID(9911), kind: .chat, title: "聊天室二", parent: area1ID),
+                self.makeNode(id: self.makeUUID(9912), kind: .chat, title: "聊天室三", parent: area2ID),
+                self.makeNode(id: self.makeUUID(9913), kind: .chat, title: "聊天室四", parent: area2ID),
+                self.makeNode(id: self.makeUUID(9914), kind: .chat, title: "聊天室五", parent: area3ID)
+            ]
+        }
+
+        let longDump = ChatGraphView.renderDumpForTest(infos: buildInfos(targetTitle: longTitle), bounds: bounds, big: false)
+        XCTAssertEqual(longDump["allNodesVisible"] as? Bool, true, "含長標題時所有節點仍須落在畫布內")
+        let longViewport = longDump["viewport"] as? [String: Any]
+        let longScale = (longViewport?["scale"] as? Double) ?? 0
+        XCTAssertGreaterThan(longScale, 0.3, "含長標題時自動縮放 scale 不得崩塌：實際 \(longScale)")
+
+        let longNodes = (longDump["nodes"] as? [[String: Any]]) ?? []
+        XCTAssertEqual(longNodes.count, 9)
+        for i in 0..<longNodes.count {
+            for j in (i + 1)..<longNodes.count {
+                let a = longNodes[i], b = longNodes[j]
+                guard let ax = a["fx"] as? Double, let ay = a["fy"] as? Double,
+                      let bx = b["fx"] as? Double, let by = b["fy"] as? Double else {
+                    XCTFail("節點缺少世界座標 fx/fy")
+                    return
+                }
+                let screenDist = hypot(ax - bx, ay - by) * longScale
+                XCTAssertGreaterThan(screenDist, 8.0,
+                                     "節點 \(a["title"] ?? "") 與 \(b["title"] ?? "") 畫面距離過近：\(screenDist) pt")
+            }
+        }
+
+        let normalDump = ChatGraphView.renderDumpForTest(infos: buildInfos(targetTitle: "聊天室一"), bounds: bounds, big: false)
+        let normalViewport = normalDump["viewport"] as? [String: Any]
+        let normalScale = (normalViewport?["scale"] as? Double) ?? 0
+        XCTAssertGreaterThan(normalScale, 0.3, "無長標題的相同圖自動縮放 scale 須大於 0.3：實際 \(normalScale)")
+    }
 }

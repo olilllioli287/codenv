@@ -100,8 +100,12 @@ final class SprintRunner {
 
     private func usageLines() -> String {
         let m = UsageMonitor.shared
+        let now = Date()
         func lines(_ title: String, _ bs: [UsageBucket]) -> String? {
-            bs.isEmpty ? nil : "- \(title)：" + bs.map { "\($0.label) 剩 \($0.remaining)%" + ($0.resets.isEmpty ? "" : "（\($0.resets) 重置）") }.joined(separator: "；")
+            bs.isEmpty ? nil : "- \(title)：" + bs.map {
+                $0.isResetExpired(now: now) ? "\($0.label) —（" + L("已重置，待更新") + "）"
+                    : "\($0.label) 剩 \($0.remaining)%" + ($0.resets.isEmpty ? "" : "（\($0.resets) 重置）")
+            }.joined(separator: "；")
         }
         return [lines("Claude", m.buckets), lines("Gemini／agy", m.agyBuckets), lines("Codex／ChatGPT", m.codexBuckets), lines("Copilot", m.copilotBuckets)].compactMap { $0 }.joined(separator: "\n")
     }

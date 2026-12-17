@@ -82,7 +82,7 @@ enum UnattendedPathGuard {
 
     static func parseStateDirArgument(
         _ arguments: [String] = CommandLine.arguments,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ClaudeTestRoots.pathEnvironment
     ) -> StateDirArg {
         if let i = arguments.firstIndex(of: "--state-dir") {
             guard i + 1 < arguments.count else {
@@ -106,7 +106,7 @@ enum UnattendedPathGuard {
 
     static func stateDirFromArguments(
         _ arguments: [String] = CommandLine.arguments,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ClaudeTestRoots.pathEnvironment
     ) -> URL? {
         if case .valid(let url) = parseStateDirArgument(arguments, environment: environment) {
             return url
@@ -142,8 +142,8 @@ enum UnattendedPathGuard {
     static func validateIsolatedTarget(
         _ targetFile: URL,
         arguments: [String] = CommandLine.arguments,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        formalSupportDir: URL = Edition.supportDir
+        environment: [String: String] = ClaudeTestRoots.pathEnvironment,
+        formalSupportDir: URL = Edition.formalSupportDir
     ) -> Result<Void, UnattendedStoreError> {
         if isSymlinkPath(targetFile) {
             return .failure(.ioFailed("目標檔案為符號連結，已拒絕讀寫"))
@@ -172,16 +172,18 @@ enum UnattendedPathGuard {
     /// 決定 collab.json 路徑：帶 --state-dir 或 CODENV_STATE_DIR 時強制鎖在 state-dir 內；無效值絕不退回正式支援目錄。
     static func resolvedCollabFile(
         arguments: [String] = CommandLine.arguments,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        formalSupportDir: URL = Edition.supportDir
+        environment: [String: String] = ClaudeTestRoots.pathEnvironment,
+        formalSupportDir: URL? = nil
     ) -> URL {
+        // 比對用正式目錄，落點用目前資料目錄；呼叫端明確傳入時兩者都用傳入值。
+        let formal = formalSupportDir ?? Edition.formalSupportDir
         switch parseStateDirArgument(arguments, environment: environment) {
         case .invalid:
             return invalidStateDirSentinel(filename: "collab.json")
         case .valid(let dir):
             if let envPath = environment["CODENV_COLLAB_FILE"], !envPath.isEmpty {
                 let candidate = URL(fileURLWithPath: (envPath as NSString).expandingTildeInPath)
-                if !UsageSnapshotWriter.isInsideFormalSupportDir(candidate, formalSupportDir: formalSupportDir),
+                if !UsageSnapshotWriter.isInsideFormalSupportDir(candidate, formalSupportDir: formal),
                    isInsideDirectory(candidate, root: dir) {
                     return candidate
                 }
@@ -191,23 +193,25 @@ enum UnattendedPathGuard {
             if let envPath = environment["CODENV_COLLAB_FILE"], !envPath.isEmpty {
                 return URL(fileURLWithPath: (envPath as NSString).expandingTildeInPath)
             }
-            return formalSupportDir.appendingPathComponent("collab.json")
+            return (formalSupportDir ?? Edition.supportDir).appendingPathComponent("collab.json")
         }
     }
 
     /// 決定 unattended.json 路徑：帶 --state-dir 或 CODENV_STATE_DIR 時鎖在 state-dir 內；無效值絕不退回正式支援目錄。
     static func resolvedUnattendedFile(
         arguments: [String] = CommandLine.arguments,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        formalSupportDir: URL = Edition.supportDir
+        environment: [String: String] = ClaudeTestRoots.pathEnvironment,
+        formalSupportDir: URL? = nil
     ) -> URL {
+        // 比對用正式目錄，落點用目前資料目錄；呼叫端明確傳入時兩者都用傳入值。
+        let formal = formalSupportDir ?? Edition.formalSupportDir
         switch parseStateDirArgument(arguments, environment: environment) {
         case .invalid:
             return invalidStateDirSentinel(filename: "unattended.json")
         case .valid(let dir):
             if let envPath = environment["CODENV_UNATTENDED_FILE"], !envPath.isEmpty {
                 let candidate = URL(fileURLWithPath: (envPath as NSString).expandingTildeInPath)
-                if !UsageSnapshotWriter.isInsideFormalSupportDir(candidate, formalSupportDir: formalSupportDir),
+                if !UsageSnapshotWriter.isInsideFormalSupportDir(candidate, formalSupportDir: formal),
                    isInsideDirectory(candidate, root: dir) {
                     return candidate
                 }
@@ -217,7 +221,7 @@ enum UnattendedPathGuard {
             if let envPath = environment["CODENV_UNATTENDED_FILE"], !envPath.isEmpty {
                 return URL(fileURLWithPath: (envPath as NSString).expandingTildeInPath)
             }
-            return formalSupportDir.appendingPathComponent("unattended.json")
+            return (formalSupportDir ?? Edition.supportDir).appendingPathComponent("unattended.json")
         }
     }
 }
@@ -985,10 +989,12 @@ struct UnattendedModePill: View {
                         .frame(width: 6 * s, height: 6 * s)
                     Text(controller.mode == .unattended ? L("無人看管") : L("人在"))
                         .font(InterfaceFont.swiftUIFont(size: 11 * s, weight: controller.mode == .unattended ? .semibold : .regular))
+                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                     if controller.mode == .unattended, !elapsedShort.isEmpty {
                         Text(elapsedShort)
                             .font(InterfaceFont.swiftUIFont(size: 10 * s))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .padding(.horizontal, 7)
@@ -1206,14 +1212,14 @@ extension MainWindowController {
 enum UnattendedProbe {
     static func run(in stateDir: URL, outputPath: String, formalSupportDir: URL = Edition.supportDir) -> Bool {
         if UnattendedPathGuard.isSymlinkPath(stateDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(stateDir.appendingPathComponent("unattended.json"), formalSupportDir: Edition.supportDir) {
+            || UsageSnapshotWriter.isInsideFormalSupportDir(stateDir.appendingPathComponent("unattended.json"), formalSupportDir: Edition.formalSupportDir) {
             FileHandle.standardError.write(Data("codenv：--unattended-probe 拒絕符號連結或正式目錄 --state-dir\n".utf8))
             return false
         }
         let outURL = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath)
         if UnattendedPathGuard.isSymlinkPath(outURL)
             || !UnattendedPathGuard.isInsideDirectory(outURL, root: stateDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(outURL, formalSupportDir: Edition.supportDir) {
+            || UsageSnapshotWriter.isInsideFormalSupportDir(outURL, formalSupportDir: Edition.formalSupportDir) {
             FileHandle.standardError.write(Data("codenv：--unattended-probe 輸出路徑必須位於 --state-dir 內\n".utf8))
             return false
         }
@@ -1230,8 +1236,8 @@ enum UnattendedProbe {
             && UnattendedPathGuard.isInsideDirectory(resolvedCollab, root: stateDir)
         let insideFormal = UsageSnapshotWriter.isInsideFormalSupportDir(resolvedUnattended, formalSupportDir: formalSupportDir)
             || UsageSnapshotWriter.isInsideFormalSupportDir(resolvedCollab, formalSupportDir: formalSupportDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(resolvedUnattended, formalSupportDir: Edition.supportDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(resolvedCollab, formalSupportDir: Edition.supportDir)
+            || UsageSnapshotWriter.isInsideFormalSupportDir(resolvedUnattended, formalSupportDir: Edition.formalSupportDir)
+            || UsageSnapshotWriter.isInsideFormalSupportDir(resolvedCollab, formalSupportDir: Edition.formalSupportDir)
         guard insideState && !insideFormal else {
             writeOut(["ok": false, "insideState": insideState, "insideFormal": insideFormal])
             return false

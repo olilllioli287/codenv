@@ -303,12 +303,12 @@ final class CodeLabRefToggleTests: XCTestCase {
     // MARK: - 獨立 UserDefaults Suite 模擬持久化（不碰正式 domain）
 
     func testIsolatedUserDefaultsRoundTripForRefAndLastRefKeys() {
-        let suiteName = "codenv-test-reftoggle-\(UUID().uuidString)"
+        let suiteName = temporaryTestSuiteName("reftoggle")
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             XCTFail("無法建立獨立 UserDefaults suite")
             return
         }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { removeTestSuiteFile(suiteName) }
 
         let refKey = CodeLabView.refPersistenceKey(prefix: "codelab.ref.", chatKey: "chat-a")
         let lastKey = CodeLabView.refPersistenceKey(prefix: "codelab.lastRef.", chatKey: "chat-a")

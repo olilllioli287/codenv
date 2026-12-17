@@ -85,7 +85,7 @@ enum E4BReview {
     /// 以對話紀錄中的實際文字作為提及證據；檔案時間只提供保守候選，報告明確標示待確認。
     private static func submitColdReport() {
         let cutoff = Date().addingTimeInterval(-30 * 24 * 3600)
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let home = Edition.home
         var candidates: [(String, Date)] = []
         let skills = home.appendingPathComponent(".claude/skills", isDirectory: true)
         if let dirs = try? FileManager.default.contentsOfDirectory(at: skills, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {

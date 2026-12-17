@@ -1093,6 +1093,7 @@ final class WindowHost: NSViewController {
     var onEmptyAdd: ((UUID?, NSView) -> Void)?
     private var empties: [UUID: EmptyPaneView] = [:]
     private var emptyWindowView: EmptyPaneView?
+    private var vocabProtectionView: VocabSaveProtectionHostView?
     var sessionMenu: (() -> NSMenu)?
     static let barHeight: CGFloat = 36
     private let petView = PetSlotView()
@@ -1276,10 +1277,13 @@ final class WindowHost: NSViewController {
                     // 換到另一段聊天：游標直接進那格的輸入框（等這一下點擊處理完再放，不然會被網頁拿走）；
                     // 已經在這格裡，再點輸入框以外才會離開
                     if let c = self.workspace.panes[id] as? ChatPane {
-                        // 這 0.05 秒內又點了別格（或關了這格）：游標不要被拉回這裡（Astra 11/5：延遲的焦點動作要確認還是同一格）
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak c] in
-                            guard let self, let c, self.store.currentWindow?.focused == id, c.window != nil else { return }
-                            c.focusInput()
+                        let clickedInVocab = c.vocabPanel.map { !$0.isHidden && $0.bounds.contains($0.convert(e.locationInWindow, from: nil)) } ?? false
+                        if !clickedInVocab {
+                            // 這 0.05 秒內又點了別格（或關了這格）：游標不要被拉回這裡（Astra 11/5：延遲的焦點動作要確認還是同一格）
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak c] in
+                                guard let self, let c, self.store.currentWindow?.focused == id, c.window != nil else { return }
+                                c.focusInput()
+                            }
                         }
                     }
                 }
@@ -1541,7 +1545,8 @@ final class WindowHost: NSViewController {
         }
         lastRenderedWindow = w.id; lastRenderedFocus = w.focused
         let root: PaneNode? = w.zoomed ? w.focused.map { .leaf($0) } : w.root
-        let key = "\(w.id)|\(String(describing: root))"
+        let vocabProtected = store.area == Store.vocabArea && store.isVocabSaveProtected
+        let key = "\(w.id)|\(String(describing: root))|\(vocabProtected)"
         if key != shownKey {
             shownKey = key
             body.subviews.filter { $0 !== placeholder }.forEach { $0.removeFromSuperview() }
@@ -1552,6 +1557,13 @@ final class WindowHost: NSViewController {
                 tree.frame = body.bounds
                 tree.autoresizingMask = [.width, .height]
                 body.addSubview(tree)
+            } else if vocabProtected, let notice = store.vocabSaveProtectionMessage {
+                let v = vocabProtectionView ?? VocabSaveProtectionHostView(message: notice)
+                v.update(message: notice)
+                vocabProtectionView = v
+                v.frame = body.bounds
+                v.autoresizingMask = [.width, .height]
+                body.addSubview(v)
             } else {
                 let e = emptyWindowView ?? EmptyPaneView(slot: nil)
                 e.onAdd = { [weak self] v in self?.onEmptyAdd?(nil, v) }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import PDFKit
 
 // Gemini 經 agy（Google 官方的 Antigravity 命令列工具，~/.local/bin/agy）：
@@ -9,8 +10,8 @@ import PDFKit
 // agy 自己有對話紀錄，但格式不是 Claude 的：這裡另外記一份 Claude 格式的（只有訊息），重開時畫面才看得到舊對話。
 
 final class AgyBridge {
-    /// 選單上的 Gemini 模型（agy models 列得出來的；思考強度已經在名字裡）
-    static let models: [(id: String, name: String)] = [
+    /// 內建 fallback 清單（無法執行 agy 或尚無快取時的最後防線）
+    static let builtinModels: [(id: String, name: String)] = [
         ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen"),
         ("gemini-4-carbon-high", "Gemini 4 Carbon"),
         ("claude-opus-5-5-high", "Claude Opus 5.5"),
@@ -20,17 +21,39 @@ final class AgyBridge {
     ]
     /// 固定模型名稱本身已決定強度，不能套用尾碼拉桿。
     static let fixedModels: Set<String> = ["gpt-oss-120b-medium"]
-    static func name(_ model: String) -> String { models.first { base($0.id) == base(model) }?.name ?? model }
-    /// 一般 agy 模型可用的強度；Hydrogen 另外支援 xhigh。
-    static let levels = ["low", "medium", "high"]
-    static func levels(for model: String) -> [String] {
-        if fixedModels.contains(model) { return [] }
-        return base(model) == "gemini-4-hydrogen" ? levels + ["xhigh"] : levels
+    /// 選單上的 agy 模型（由 ModelCatalog 自動偵測，回退順序：CLI → 快取 → 內建）
+    static var models: [(id: String, name: String)] {
+        ModelCatalog.shared.agyModels.map { ($0.id, $0.name) }
     }
+    /// 目前清單內所有完整 id（含強度尾碼，供 CommanderEngine allowed 檢查）。
+    static var allowedModelIDs: [String] {
+        ModelCatalog.shared.agyAllowedIDs
+    }
+    static func name(_ model: String) -> String {
+        ModelCatalog.shared.agyName(for: model)
+    }
+    static func isDeprecated(_ model: String) -> Bool {
+        ModelCatalog.shared.isDeprecated(engine: .agy, modelID: model)
+    }
+    /// 舊呼叫相容名稱：一般 agy 模型可用的強度；內建 fallback 中 Hydrogen 與 Neon 另外支援 xhigh。
+    static let levels = ["low", "medium", "high"]
+    static let allLevels = ModelCatalog.agyLevelOrder
+    private static let builtinXhighBases: Set<String> = [
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+    ]
+    static func builtinLevels(for model: String) -> [String] {
+        if fixedModels.contains(model) { return [] }
+        return builtinXhighBases.contains(base(model)) ? levels + ["xhigh"] : levels
+    }
+    static func levels(for model: String) -> [String] {
+        ModelCatalog.shared.agyLevels(for: model)
+    }
+    /// 通用比對 low／medium／high／xhigh 尾碼（固定型模型回 nil）。
     static func level(_ model: String) -> String? {
         if fixedModels.contains(model) { return nil }
-        if model.hasSuffix("gemini-4-hydrogen-xhigh") { return "xhigh" }
-        return levels.first { model.hasSuffix("-" + $0) }
+        let lower = model.lowercased()
+        return allLevels.first { lower.hasSuffix("-" + $0) }
     }
     static func base(_ model: String) -> String { level(model).map { String(model.dropLast($0.count + 1)) } ?? model }
     /// 實際要開的模型：拉桿選了支援的強度就換尾巴；不支援的值照選單上的模型開。
@@ -311,11 +334,31 @@ final class AgyBridge {
     private(set) var retryAwaitingSend = false
     /// 上一個 agy 被 ⌃ C／停止 關掉時正在做的那幾則：下一則送出時附一句請它忽略（agy 用 --conversation 接回，取消的那則還在它的歷史裡）
     var cancelled: [String] = []
+    var steered = false
 
-    init(session: UUID, model: String) {
+    func recordStop() {
+        record(["type": "result", "subtype": "stopped", "stopped": true, "is_error": false])
+    }
+
+    // 保留完整訊息（含圖片與附註），不重送已被讀取的 current 或內部重試。
+    func steeringQueue(first uuid: String, additional: [[String: Any]]) -> [[String: Any]]? {
+        var queue: [[String: Any]] = waiting.compactMap { item in
+            guard !item.isRetry else { return nil }
+            var event: [String: Any] = ["type": "user", "message": item.msg]
+            if let id = item.uuid { event["uuid"] = id }
+            return event
+        }
+        queue += additional
+        guard let i = queue.firstIndex(where: { $0["uuid"] as? String == uuid }) else { return nil }
+        let first = queue.remove(at: i)
+        return [first] + queue
+    }
+
+    /// transcriptURL 是隔離測試接縫；未注入時維持原本依 session 選擇紀錄路徑。
+    init(session: UUID, model: String, transcriptURL: URL? = nil) {
         self.session = session
         self.model = model
-        transcriptURL = Self.transcript(for: session)
+        self.transcriptURL = transcriptURL ?? Self.transcript(for: session)
     }
 
     /// 程序在收到本輪完成事件前結束時，轉成聊天裡看得到的失敗結果。
@@ -378,7 +421,12 @@ final class AgyBridge {
         if let blocks = msg["content"] as? [[String: Any]] { send["content"] = blocks.map(Self.textOnly) }
         // /compact 要在開頭 agy 才認得：附註留到下一則一般訊息再附
         let isCompact = text == "/compact" || text.hasPrefix("/compact ")
-        if !isRetry, !cancelled.isEmpty, !isCompact {
+        if !isRetry, steered, !isCompact {
+            steered = false
+            let note = "（剛才那輪被插話打斷，先看這則再接著做。）\n\n"
+            if let t = send["content"] as? String { send["content"] = note + t }
+            else { send["content"] = [["type": "text", "text": note]] + (send["content"] as? [[String: Any]] ?? []) }
+        } else if !isRetry, !cancelled.isEmpty, !isCompact {
             let quoted = cancelled.map { "「" + ($0.count > 200 ? String($0.prefix(200)) + "…" : $0) + "」" }.joined(separator: "、")
             let note = "（codenv 自動附註，不是使用者打的：使用者剛才按了停止，取消了 \(quoted) 這則訊息。那則不用回答，也不要把它的內容當成這次問題的一部分。下面才是使用者這次的訊息。）\n\n"
             cancelled = []
@@ -394,21 +442,6 @@ final class AgyBridge {
         if let t = m["content"] as? String { return t }
         let t = (m["content"] as? [[String: Any]] ?? []).compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: "\n")
         return t.isEmpty ? "（一張圖片）" : t
-    }
-
-    func pendingForLidInterrupt() -> [LidQueuedMessage] {
-        ([current].compactMap { $0 } + waiting).compactMap { item in
-            guard let uuid = item.uuid?.lowercased(), !uuid.isEmpty else { return nil }
-            return LidQueuedMessage(id: uuid, text: LidQueuedMessage.text(in: item.msg))
-        }
-    }
-
-    func clearForLidInterrupt() {
-        waiting.removeAll()
-        current = nil
-        errorResultEmittedForTurn = false
-        errorReportedWaitingCount = 0
-        cancelRetryWait()
     }
 
     /// agy 的串流輸入只收文字區塊（送圖片會整輪報錯）：圖片存成檔，換成一句話請它用 read_file 打開（實測看得到圖）
@@ -572,11 +605,13 @@ final class AgyBridge {
                 return [toolUse(id, idx, msgID, raw, params, path, done: false)]
             }
             guard state == "DONE" || state == "ERROR" else { return [] }
+            let err = (info["error"] as? [String: Any])?["message"] as? String
+            let permissionDenied = Self.isPermissionDenied(err)
+            if permissionDenied { before[idx] = nil }
             var out: [[String: Any]] = []
-            let use = toolUse(id, idx, msgID, raw, params, path, done: true)
+            let use = toolUse(id, idx, msgID, raw, params, path, done: true, readDiskContent: !permissionDenied)
             out.append(use)
             record(use)
-            let err = (info["error"] as? [String: Any])?["message"] as? String
             var content = info["output"] as? String ?? ""
             if raw == "run_command" { content = Self.commandOutput(content) }
             // read_file：工具沒回內容時才自己補（PDF 要另外抽文字，peek 讀不出來）；工具有回的（只讀某幾行）照它的，不拿整份檔案蓋掉
@@ -585,18 +620,10 @@ final class AgyBridge {
                 else if let c = Self.peek(path) { content = c }
             }
             if let err { content = err }
-            if content.isEmpty, err == nil { content = "完成" }
-            let res: [String: Any] = ["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": id, "content": content, "is_error": err != nil]]]]
-            out.append(res)
-            // 自己的紀錄檔只存前 2 萬字（讀一次大 PDF 就是幾百 KB，重開時要整份讀回來）
-            if content.count > Self.recordLimit {
-                let short = String(content.prefix(Self.recordLimit)) + "\n…（紀錄只存前 \(Self.recordLimit / 10000) 萬字，完整內容在原檔）"
-                record(["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": id, "content": short, "is_error": err != nil]]]])
-            } else {
-                record(res)
-            }
+            if content.isEmpty, err == nil { content = state == "ERROR" ? "工具執行失敗" : "完成" }
+            out.append(recordToolResult(id, content: content, isError: err != nil || state == "ERROR"))
             toolIDs[raw] = id
-            if let err, err.contains("permission") { out += denied(id, raw) }
+            if permissionDenied { out += denied(id, raw) }
             return out
         default:
             return []
@@ -659,6 +686,7 @@ final class AgyBridge {
     /// 工具被拒：卡片標成「沒有權限」，第一次再加一行說明怎麼放行
     private func denied(_ id: String, _ raw: String) -> [[String: Any]] {
         deniedIDs.insert(id)
+        record(["type": "system", "subtype": "permission_denied", "tool_use_id": id, "tool_name": raw])
         var out: [[String: Any]] = [["type": "system", "subtype": "permission_denied", "tool_use_id": id, "tool_name": raw]]
         if !deniedHint {
             deniedHint = true
@@ -668,12 +696,27 @@ final class AgyBridge {
         return out
     }
 
+    private static func isPermissionDenied(_ message: String?) -> Bool {
+        message?.contains("permission") == true
+    }
+
+    private func recordToolResult(_ id: String, content: String, isError: Bool) -> [String: Any] {
+        let result: [String: Any] = ["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": id, "content": content, "is_error": isError]]]]
+        if content.count > Self.recordLimit {
+            let short = String(content.prefix(Self.recordLimit)) + "\n…（紀錄只存前 \(Self.recordLimit / 10000) 萬字，完整內容在原檔）"
+            record(["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": id, "content": short, "is_error": isError]]]])
+        } else {
+            record(result)
+        }
+        return result
+    }
+
     private func stream(_ event: [String: Any], _ msgID: String) -> [String: Any] {
         ["type": "stream_event", "event": event, "api_message_id": msgID]
     }
 
     /// agy 的工具 → Claude 的工具名稱和參數（畫面才畫得出指令、檔名、內容、差異）
-    private func toolUse(_ id: String, _ idx: Int, _ msgID: String, _ raw: String, _ p: [String: Any], _ path: String?, done: Bool) -> [String: Any] {
+    private func toolUse(_ id: String, _ idx: Int, _ msgID: String, _ raw: String, _ p: [String: Any], _ path: String?, done: Bool, readDiskContent: Bool = true) -> [String: Any] {
         var name = raw
         var input = p
         switch raw {
@@ -683,10 +726,13 @@ final class AgyBridge {
             name = "Read"; input = ["file_path": path ?? ""]
         case "write_file", "write_to_file":
             name = "Write"; input = ["file_path": path ?? ""]
-            if done { input["content"] = p["Content"] as? String ?? p["content"] as? String ?? p["CodeContent"] as? String ?? (path.flatMap { Self.peek($0) }) ?? "" }
+            if done { input["content"] = p["Content"] as? String ?? p["content"] as? String ?? p["CodeContent"] as? String ?? (readDiskContent ? path.flatMap { Self.peek($0) } : nil) ?? "" }
         case "edit_file", "replace_file_content", "multi_replace_file_content":
             name = "Edit"; input = ["file_path": path ?? ""]
-            if done, let path { input["old_string"] = before[idx] ?? ""; input["new_string"] = Self.peek(path) ?? "" }
+            if done, let path {
+                input["old_string"] = readDiskContent ? before[idx] ?? "" : ""
+                input["new_string"] = readDiskContent ? Self.peek(path) ?? "" : ""
+            }
         case "list_dir":
             name = "LS"; input = ["path": path ?? p["DirectoryPath"] as? String ?? ""]
         case "grep_search":
@@ -716,8 +762,11 @@ final class AgyBridge {
     static let recordLimit = 20_000
 
     /// PDF 每頁的文字給畫面看（標「第 n 頁」，最多約 10 萬字）；掃描的圖片 PDF 抽不到字就回 nil，照舊顯示「完成」
-    static func pdfText(_ path: String, limit: Int = 100_000) -> String? {
-        guard let doc = PDFDocument(url: URL(fileURLWithPath: path)) else { return nil }
+    /// 文字預覽維持 400 KB 上限；PDF 限於 128 MiB，涵蓋一般教科書與數十 MB 掃描檔。
+    /// maxInputBytesForTesting 可注入較小上限測試，不能提高正式上限。
+    static func pdfText(_ path: String, limit: Int = 100_000, maxInputBytesForTesting: Int? = nil) -> String? {
+        let maxInputBytes = min(pdfMaxInputBytes, maxInputBytesForTesting ?? pdfMaxInputBytes)
+        guard let data = readRegularFile(path, maxBytes: maxInputBytes), let doc = PDFDocument(data: data) else { return nil }
         var out = "", any = false
         for i in 0..<doc.pageCount {
             let t = (doc.page(at: i)?.string ?? "").replacingOccurrences(of: "\u{FFFC}", with: "")
@@ -733,10 +782,38 @@ final class AgyBridge {
         return any ? out : nil
     }
 
-    /// 讀檔給畫面看（太大的不讀）
+    /// 讀檔給畫面看（太大的不讀）；open/fstat 檢查 symlink 實際指向的一般檔，並限制實際讀取 bytes。
     static func peek(_ path: String) -> String? {
-        guard let a = try? FileManager.default.attributesOfItem(atPath: path), (a[.size] as? Int ?? 0) < 400_000 else { return nil }
-        return try? String(contentsOfFile: path, encoding: .utf8)
+        guard let data = readRegularFile(path, maxBytes: 399_999) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static let pdfMaxInputBytes = 128 * 1024 * 1024
+
+    /// 先跟隨符號連結開啟目標，再用 fstat 確認一般檔；O_NONBLOCK 讓特殊檔可安全拒絕。
+    private static func readRegularFile(_ path: String, maxBytes: Int) -> Data? {
+        guard maxBytes >= 0, maxBytes < Int.max else { return nil }
+        let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= off_t(maxBytes) else { return nil }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: min(8192, maxBytes + 1))
+        while true {
+            let remaining = maxBytes + 1 - data.count
+            let n = Darwin.read(fd, &buffer, min(buffer.count, remaining))
+            if n < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if n == 0 { return data }
+            if n > maxBytes - data.count { return nil }
+            data.append(buffer, count: n)
+        }
     }
 
     /// 記一筆進自己的紀錄檔（只記訊息，不記串流片段）

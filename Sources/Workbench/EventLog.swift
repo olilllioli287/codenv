@@ -17,10 +17,7 @@ enum EventLog {
 
     /// ~/Library/Logs/codenv/events（私人版與公版都照 ChatSession.debugLogDir 的慣例放在 codenv 底下；--state-dir 測試時改放測試資料夾，不碰正式紀錄）
     static let dir: URL = {
-        let a = CommandLine.arguments
-        if let i = a.firstIndex(of: "--state-dir"), i + 1 < a.count {
-            return URL(fileURLWithPath: a[i + 1], isDirectory: true).appendingPathComponent("events", isDirectory: true)
-        }
+        if let state = ClaudeTestRoots.state { return state.appendingPathComponent("events", isDirectory: true) }
         return ChatSession.debugLogDir.appendingPathComponent("events", isDirectory: true)
     }()
 
@@ -105,11 +102,13 @@ enum EventLog {
         }
     }
 
-    /// 視窗診斷類類別（含多螢幕、cgAll 與呼叫堆疊欄位）允許較長單行上限，其餘維持 400 字；皆照常走隱私清洗。
+    /// 視窗診斷類類別（含多螢幕、cgAll 與呼叫堆疊欄位）允許較長單行上限，用量失敗診斷允許 800 字，其餘維持 400 字；皆照常走隱私清洗。
     static func maxMessageLength(for category: String) -> Int {
         switch category {
         case "視窗診斷", "視窗診斷!", "視窗快照", "視窗半透明", "視窗救援":
             return 1600
+        case "用量":
+            return 800
         default:
             return 400
         }

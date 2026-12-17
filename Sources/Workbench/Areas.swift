@@ -22,7 +22,7 @@ extension Store {
         var out: [AreaNode] = []
         var seen = Set<UUID>(s.groups ?? [])
         func walk(_ g: ConvGroup, depth: Int, parent: UUID?) {
-            guard g.name != Store.codeLabGroupName, !seen.contains(g.id), commanderSessionID(forGroup: g.id) == s.id else { return }
+            guard !isSpecialAreaGroup(g), !seen.contains(g.id), commanderSessionID(forGroup: g.id) == s.id else { return }
             seen.insert(g.id)
             out.append(AreaNode(group: g, depth: depth, parent: parent))
             for c in childGroups(of: g.id) { walk(c, depth: depth + 1, parent: g.id) }
@@ -310,15 +310,30 @@ extension Store {
     }
 
     func areaLeadTeamInfo(_ context: AreaLeadContext, running: (UUID) -> Bool) -> [String: Any] {
+        areaLeadTeamInfo(context, quotaWaiting: { _ in false }, lastTurnAbnormal: { _ in false }, running: running)
+    }
+
+    func areaLeadTeamInfo(
+        _ context: AreaLeadContext,
+        quotaWaiting: (UUID) -> Bool,
+        lastTurnAbnormal: (UUID) -> Bool = { _ in false },
+        running: (UUID) -> Bool
+    ) -> [String: Any] {
         let nodes = allAreaNodes(context.session)
         let members = areaLeadMembers(context)
         let rows: [[String: Any]] = members.map { c in
             let state = status[c.id] == .working ? (CommanderStuck.shared.minutes(c.id).map { "可能卡住（\($0) 分鐘沒輸出）" } ?? "工作中")
                 : status[c.id] == .waiting ? "等你回答" : running(c.id) ? "待命（程序開著）" : "休眠"
-            return ["name": c.title, "chief": c.id == context.caller.id, "state": state,
-                    "placed": locate(c.id) != nil, "id": String(c.id.uuidString.prefix(8)).lowercased(),
-                    "engine": c.modelCategory, "topic": Store.cleanTopic(c.topic ?? "") ?? "",
-                    "area": areaPath(context.area.id, in: context.session)]
+            var row: [String: Any] = ["name": c.title, "chief": c.id == context.caller.id, "state": state,
+                                      "placed": locate(c.id) != nil, "id": String(c.id.uuidString.prefix(8)).lowercased(),
+                                      "engine": c.modelCategory, "topic": Store.cleanTopic(c.topic ?? "") ?? "",
+                                      "area": areaPath(context.area.id, in: context.session)]
+            if quotaWaiting(c.id) {
+                row["quotaWaiting"] = true
+            } else if lastTurnAbnormal(c.id) {
+                row["lastTurnAbnormal"] = true
+            }
+            return row
         }
         return ["ok": true, "kind": "area", "commander": context.area.name, "chief": context.caller.title,
                 "area": areaPath(context.area.id, in: context.session), "members": rows,

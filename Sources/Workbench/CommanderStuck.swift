@@ -113,7 +113,10 @@ final class CommanderStuck: ObservableObject {
         (conversation.commanderDispatches ?? []).filter { $0.started && !$0.isTerminal && $0.waitMode != true }
     }
 
+    var shutdownPaused = false
+
     private func queueSupervisionNotice(conv: UUID, text: String) {
+        guard !shutdownPaused else { return }
         if let sink = testNoticeSink {
             sink(conv, text)
         } else {
@@ -231,6 +234,7 @@ final class CommanderStuck: ObservableObject {
     }
 
     func tick(now: Date = Date()) {
+        guard !shutdownPaused else { return }
         guard let store else { return }
         let expiredStopResults = autoStopResultDeadlines.filter { $0.value <= now }.map(\.key)
         for id in expiredStopResults {
@@ -716,7 +720,7 @@ final class CommanderStuck: ObservableObject {
 
     private static func petSay(_ message: String) {
         var tool = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/pet-say").path
-        if CommandLine.arguments.contains("--state-dir") {
+        if ClaudeEnvironment.testing {
             guard let i = CommandLine.arguments.firstIndex(of: "--pet-say"), i + 1 < CommandLine.arguments.count else { return }
             tool = CommandLine.arguments[i + 1]
         }

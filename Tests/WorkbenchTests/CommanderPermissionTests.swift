@@ -6,12 +6,12 @@ final class CommanderPermissionTests: XCTestCase {
     // MARK: - Helpers
 
     private func makeIsolatedDefaults() -> (suite: UserDefaults, name: String) {
-        let name = "codenv-test-perm-\(UUID().uuidString.lowercased())"
+        let name = temporaryTestSuiteName("perm")
         let suite = UserDefaults(suiteName: name)!
         suite.removePersistentDomain(forName: name)
         addTeardownBlock {
             suite.removeVolatileDomain(forName: UserDefaults.argumentDomain)
-            suite.removePersistentDomain(forName: name)
+            removeTestSuiteFile(name)
         }
         return (suite, name)
     }
@@ -443,8 +443,8 @@ final class CommanderPermissionTests: XCTestCase {
                 permissionOverrides: .init(engineDefaults: [.claude: "bypassPermissions"], generalDefault: "auto")
             )
             XCTAssertEqual(res.reply["ok"] as? Bool, true)
-            XCTAssertEqual(res.conversation?.permissionMode, "bypassPermissions")
-            XCTAssertEqual(res.reply["permissionSource"] as? String, "預設")
+            XCTAssertEqual(res.conversation?.permissionMode, "auto")
+            XCTAssertEqual(res.reply["permissionSource"] as? String, "預設（不超過建立者上限）")
         }
     }
 
@@ -502,12 +502,12 @@ final class CommanderPermissionTests: XCTestCase {
         )
 
         XCTAssertEqual(res.reply["ok"] as? Bool, true)
-        XCTAssertEqual(res.conversation?.permissionMode, "bypassPermissions")
-        XCTAssertEqual(res.reply["permissionMode"] as? String, "bypassPermissions")
-        XCTAssertEqual(res.reply["permissionSource"] as? String, "預設")
+        XCTAssertEqual(res.conversation?.permissionMode, "auto")
+        XCTAssertEqual(res.reply["permissionMode"] as? String, "auto")
+        XCTAssertEqual(res.reply["permissionSource"] as? String, "預設（不超過建立者上限）")
         XCTAssertEqual(res.reply["engine"] as? String, "codex")
         XCTAssertEqual(logged.count, 1, "非 Claude 建格絕不可先以 Claude 記一筆再以 Codex 記第二筆（§10.3）")
-        XCTAssertTrue(logged[0].1.contains("權限 bypassPermissions（預設）"))
+        XCTAssertTrue(logged[0].1.contains("權限 auto（預設（不超過建立者上限））"))
     }
 
     func testSandboxedScopedPathFollowsSamePermissionAndScopeRules() throws {

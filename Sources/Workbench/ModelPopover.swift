@@ -13,6 +13,7 @@ struct ModelRow: Identifiable, Equatable {
     let tip: String
     let checked: Bool
     var disabled = false
+    var isHeader = false
 
     /// 放在哪個分頁：看 id 的前綴（local: 本機；agy: 經 agy，名字有 claude 的歸 Claude，其他歸 Gemini；沒前綴是 Claude Code）
     var tab: ModelTab {
@@ -37,7 +38,7 @@ struct ModelRow: Identifiable, Equatable {
 enum ModelTab: String, CaseIterable {
     case claude, gemini, chatgpt, copilot, local
     /// 以下僅用於右側欄「正在跑」模型徽章，不出現在模型彈出框分頁
-    case deepseek, qwen, groq
+    case deepseek, qwen, groq, muse
 
     /// 模型彈出框實際顯示的分頁清單（維持原本 5 頁，不隨徽章廠商增加）
     static let popoverCases: [ModelTab] = [.claude, .gemini, .chatgpt, .copilot, .local]
@@ -52,6 +53,7 @@ enum ModelTab: String, CaseIterable {
         case .deepseek: "DeepSeek"
         case .qwen: "Qwen"
         case .groq: "Groq"
+        case .muse: "Muse"
         }
     }
     /// 單色圖示（OpenAI、Copilot、本機、Groq）：跟著文字顏色上色
@@ -67,6 +69,7 @@ enum ModelTab: String, CaseIterable {
         case .deepseek: Self.load("deepseek")
         case .qwen: Self.load("qwen")
         case .groq: Self.load("groq")
+        case .muse: Self.load("muse")   // Meta 圖示（上游沒有 Muse 專屬圖示，見 ATTRIBUTION.md）
         }
     }
     private static var cache: [String: NSImage] = [:]
@@ -93,10 +96,23 @@ final class ModelPanelModel: ObservableObject {
     @Published var defaultEffort: String?              // Claude 設定裡這個模型的預設（settings.json）
     @Published var canSetDefault = false               // Claude 模型才有「設為預設」（存進 settings.json）
     @Published var defaultNote: String?                // 存完的結果（存好了／存不進去）
+    @Published var claudeAccountManager: ClaudeAccountManager?
+    @Published var fallbackAccount: UUID?
+    @Published var weekly = false
+    @Published var fiveHours = false
+    @Published var dailyBudget = false
+    var changeWindow: ((MaxWindow, Bool) -> Void)?
+    var setFallback: ((UUID?) -> Void)?
+    @Published var claudeAccountID: UUID?
+    @Published var claudeAccountBlockReason: String?
+    @Published var claudeAccountError: String?
+    @Published var showingClaudeAccounts = false
     var onSetDefault: ((String) -> Void)?
     var onEffort: ((String?) -> Void)?
     var onPickModel: ((String) -> Void)?
     var onLocalSettings: (() -> Void)?
+    var onSelectClaudeAccount: ((UUID?) -> String?)?
+    var onManageClaudeAccounts: (() -> Void)?
     var onSizeChange: (() -> Void)?
 
     var shownLevel: String? { effort ?? defaultEffort }
@@ -196,6 +212,48 @@ struct ModelPanel: View {
                 .disabled(m.effort == nil)
                 .padding(.top, 4)
             }
+            if let manager = m.claudeAccountManager,
+               (!manager.rows.isEmpty || m.claudeAccountID != nil) {
+                Divider().opacity(0.4)
+                if m.claudeAccountID == nil {
+                    Menu {
+                        Button("關閉") { m.setFallback?(nil) }
+                        ForEach(manager.rows) { row in
+                            Button(row.name) { m.setFallback?(row.id) }.disabled(row.blockedReason != nil)
+                        }
+                    } label: {
+                        Text("備援帳號：" + (manager.rows.first { $0.id == m.fallbackAccount }?.name ?? "關閉"))
+                    }
+                    if m.fallbackAccount != nil {
+                        Toggle("每週額度用完自動切帳", isOn: Binding(get: { m.weekly }, set: { m.changeWindow?(.weekly, $0) }))
+                        Toggle("5 小時額度用完自動切帳", isOn: Binding(get: { m.fiveHours }, set: { m.changeWindow?(.five, $0) }))
+                        Toggle("週用量今天合計增加 \(MaxWindow.dailyPoints) 個百分點就切帳", isOn: Binding(get: { m.dailyBudget }, set: { m.changeWindow?(.daily, $0) }))
+                    }
+                    Text("去回會複製完整對話，每天最多 4 次。切出後按「繼續」才送出，至少 30 分鐘且額度恢復才切回。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ClaudeAccountMenu(
+                    manager: manager,
+                    selectedAccountID: m.claudeAccountID,
+                    blockReason: m.claudeAccountBlockReason,
+                    errorMessage: $m.claudeAccountError,
+                    expanded: $m.showingClaudeAccounts,
+                    onSelect: { accountID in
+                        let err = m.onSelectClaudeAccount?(accountID)
+                        m.claudeAccountError = err
+                        if err == nil {
+                            m.showingClaudeAccounts = false
+                        }
+                        m.onSizeChange?()
+                    },
+                    onManageAccounts: {
+                        m.onManageClaudeAccounts?()
+                    },
+                    onToggleExpand: {
+                        m.onSizeChange?()
+                    }
+                )
+            }
         }
         .padding(.horizontal, 18).padding(.vertical, 14)
     }
@@ -233,20 +291,30 @@ struct ModelPanel: View {
                     ForEach(Array(m.shownSections.enumerated()), id: \.offset) { i, sec in
                         Divider().opacity(0.4).padding(.vertical, 4).padding(.horizontal, 12)
                         ForEach(sec) { row in
-                            Button(action: { m.onPickModel?(row.id); m.showingModels = false; m.tab = nil; m.onSizeChange?() }) {
-                                HStack(spacing: 6) {
-                                    Text(row.shownTitle).font(.system(size: 15))
-                                        .foregroundStyle(row.disabled ? Color.secondary : Color.primary)
-                                    if let v = row.via { Text("(\(v))").font(.system(size: 13)).foregroundStyle(.tertiary) }
-                                    Spacer()
-                                    if row.checked { Image(systemName: "checkmark").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary) }
+                            if row.isHeader {
+                                Text(row.shownTitle)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 18)
+                                    .padding(.top, 4)
+                                    .padding(.bottom, 2)
+                                    .help(row.tip)
+                            } else {
+                                Button(action: { m.onPickModel?(row.id); m.showingModels = false; m.tab = nil; m.onSizeChange?() }) {
+                                    HStack(spacing: 6) {
+                                        Text(row.shownTitle).font(.system(size: 15))
+                                            .foregroundStyle(row.disabled ? Color.secondary : Color.primary)
+                                        if let v = row.via { Text("(\(v))").font(.system(size: 13)).foregroundStyle(.tertiary) }
+                                        Spacer()
+                                        if row.checked { Image(systemName: "checkmark").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary) }
+                                    }
+                                    .padding(.horizontal, 18).padding(.vertical, 7)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, 18).padding(.vertical, 7)
-                                .contentShape(Rectangle())
+                                .buttonStyle(HoverPlain())
+                                .disabled(row.disabled)
+                                .help(row.tip)
                             }
-                            .buttonStyle(HoverPlain())
-                            .disabled(row.disabled)
-                            .help(row.tip)
                         }
                     }
                     if m.shownTab == .local {
@@ -310,12 +378,13 @@ struct ModelPanel: View {
         }
     }
 
-    /// 清單照模型數量撐開（每列約 34 點、分隔線約 9 點），最多 380，超過可以捲
+    /// 清單照模型數量撐開（每列約 34 點、小標題約 22 點、分隔線約 9 點），最多 380，超過可以捲
     private var listHeight: CGFloat {
         let secs = m.shownSections
-        let rows = secs.reduce(0) { $0 + $1.count } + (m.shownTab == .local ? 1 : 0)
+        let headers = secs.joined().filter(\.isHeader).count
+        let rows = secs.reduce(0) { $0 + $1.count } - headers + (m.shownTab == .local ? 1 : 0)
         let dividers = secs.count + (m.shownTab == .local ? 1 : 0)
-        return min(380, CGFloat(rows) * 34 + CGFloat(dividers) * 9 + 8)
+        return min(380, CGFloat(rows) * 34 + CGFloat(headers) * 22 + CGFloat(dividers) * 9 + 8)
     }
 }
 
@@ -428,7 +497,7 @@ struct StepSlider: View {
 enum ClaudeSettings {
     /// ~/.claude/settings.json 裡這個模型的預設思考強度（modelSettings.<模型>.effortLevel，或最外層 effortLevel）；只讀
     static func effort(for model: String) -> String? {
-        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json")
+        let url = Edition.home.appendingPathComponent(".claude/settings.json")
         guard let d = try? Data(contentsOf: url), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return nil }
         if let ms = o["modelSettings"] as? [String: Any], let m = ms[model] as? [String: Any], let e = m["effortLevel"] as? String { return e }
         return o["effortLevel"] as? String

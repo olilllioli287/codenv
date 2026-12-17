@@ -61,6 +61,8 @@ final class DraftPersistence {
     var testBeforePrimaryJSONWrite: (() -> Void)?
     /// Completion signal for isolated probes that must inspect disk before the debounce fires.
     var testAfterPrimaryWrite: ((Bool) -> Void)?
+    /// 測試接縫：大草稿 commitIfCurrent 成功後、刪除舊圖前的同步掛鉤（正式執行永為 nil）。
+    var testAfterPrimaryCommitBeforeImageCleanup: (@Sendable () -> Void)?
     /// N2 lengthens only the isolated probe's debounce observation window.
     var testDebounceDelay: TimeInterval = 1
 
@@ -95,7 +97,8 @@ final class DraftPersistence {
                                   recoveryURL: recoveryURL, imagePrefix: imagePrefix, testWriteDelay: testWriteDelay,
                                   testAfterPrimaryImageWrite: testHooksEnabled ? testAfterPrimaryImageWrite : nil,
                                   testBeforePrimaryJSONWrite: testHooksEnabled ? testBeforePrimaryJSONWrite : nil,
-                                  testAfterPrimaryWrite: testHooksEnabled ? testAfterPrimaryWrite : nil)
+                                  testAfterPrimaryWrite: testHooksEnabled ? testAfterPrimaryWrite : nil,
+                                  testAfterPrimaryCommitBeforeImageCleanup: testAfterPrimaryCommitBeforeImageCleanup)
     }
 
     @discardableResult
@@ -191,7 +194,6 @@ final class DraftPersistence {
                               testWriteDelay: CommandLine.arguments.contains("--state-dir") ? Self.testLargeWriteDelay : 0)
             return false // 背景寫入尚未完成，不冒稱已落盤。
         }
-        largeWriteState.invalidate()
         let text = KeyScan.redact(rawText, strongOnly: true)      // 還沒送出的草稿也不把明確的 API 金鑰寫進檔案（只遮有前綴的，KeyVault.swift）
         guard !text.isEmpty || !quotes.isEmpty || !filePaths.isEmpty || !images.isEmpty else {
             remove()
@@ -199,21 +201,23 @@ final class DraftPersistence {
             return true
         }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            var records: [ImageRecord] = []
-            for image in images {
-                guard let file = imageFile(no: image.no, mediaType: image.mediaType) else { throw CocoaError(.fileWriteInvalidFileName) }
-                let url = directory.appendingPathComponent(file)
-                // 打字不改圖片時，不必每秒重寫整張圖。
-                if (try? Data(contentsOf: url)) != image.data { try atomicWrite(image.data, to: url) }
-                records.append(ImageRecord(no: image.no, mediaType: image.mediaType, file: file, edited: image.edited))
+            try largeWriteState.withInvalidatedLock {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                var records: [ImageRecord] = []
+                for image in images {
+                    guard let file = imageFile(no: image.no, mediaType: image.mediaType) else { throw CocoaError(.fileWriteInvalidFileName) }
+                    let url = directory.appendingPathComponent(file)
+                    // 打字不改圖片時，不必每秒重寫整張圖。
+                    if (try? Data(contentsOf: url)) != image.data { try atomicWrite(image.data, to: url) }
+                    records.append(ImageRecord(no: image.no, mediaType: image.mediaType, file: file, edited: image.edited))
+                }
+                let data = try JSONEncoder().encode(Record(text: text, quotes: quotes, filePaths: filePaths, images: records))
+                try atomicWrite(data, to: fileURL)
+                clearRecoverySnapshot()
+                // 圖片和 JSON 都成功落盤後，才刪掉這段對話不再使用的舊圖。
+                do { try removeImages(except: Set(records.map(\.file))) }
+                catch { NSLog("codenv 草稿舊圖清除失敗：%@", String(describing: error)) }
             }
-            let data = try JSONEncoder().encode(Record(text: text, quotes: quotes, filePaths: filePaths, images: records))
-            try atomicWrite(data, to: fileURL)
-            clearRecoverySnapshot()
-            // 圖片和 JSON 都成功落盤後，才刪掉這段對話不再使用的舊圖。
-            do { try removeImages(except: Set(records.map(\.file))) }
-            catch { NSLog("codenv 草稿舊圖清除失敗：%@", String(describing: error)) }
             completion?(true)
             return true
         } catch {
@@ -330,13 +334,14 @@ final class DraftPersistence {
     func remove() {
         work?.cancel(); work = nil
         scheduledCompletion = nil
-        largeWriteState.invalidate()
-        do {
-            if FileManager.default.fileExists(atPath: fileURL.path) { try FileManager.default.removeItem(at: fileURL) }
-            try removeImages(except: [])
-            if FileManager.default.fileExists(atPath: recoveryURL.path) { try FileManager.default.removeItem(at: recoveryURL) }
-            try removeRecoveryImages(except: [])
-        } catch { NSLog("codenv 草稿刪除失敗：%@", String(describing: error)) }
+        largeWriteState.withInvalidatedLock {
+            do {
+                if FileManager.default.fileExists(atPath: fileURL.path) { try FileManager.default.removeItem(at: fileURL) }
+                try removeImages(except: [])
+                if FileManager.default.fileExists(atPath: recoveryURL.path) { try FileManager.default.removeItem(at: recoveryURL) }
+                try removeRecoveryImages(except: [])
+            } catch { NSLog("codenv 草稿刪除失敗：%@", String(describing: error)) }
+        }
     }
 
     private func isAllowedImageFile(_ file: String, no: Int, mediaType: String) -> Bool {
@@ -357,9 +362,17 @@ final class DraftPersistence {
 
     private func removeRecoveryImages(except kept: Set<String>) throws {
         guard FileManager.default.fileExists(atPath: recoveryDirectory.path) else { return }
+        var protected = kept
+        if FileManager.default.fileExists(atPath: recoveryURL.path) {
+            guard let data = try? Data(contentsOf: recoveryURL),
+                  let current = try? JSONDecoder().decode(Record.self, from: data) else {
+                return
+            }
+            protected.formUnion(current.images.map(\.file))
+        }
         for url in try FileManager.default.contentsOfDirectory(at: recoveryDirectory, includingPropertiesForKeys: nil) {
             let name = ".recovery/\(url.lastPathComponent)"
-            guard url.lastPathComponent.hasPrefix(imagePrefix), ["png", "jpg"].contains(url.pathExtension), !kept.contains(name) else { continue }
+            guard url.lastPathComponent.hasPrefix(imagePrefix), ["png", "jpg"].contains(url.pathExtension), !protected.contains(name) else { continue }
             try FileManager.default.removeItem(at: url)
         }
     }
@@ -375,9 +388,17 @@ final class DraftPersistence {
 
     private func removeImages(except kept: Set<String>) throws {
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        var protected = kept
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            guard let data = try? Data(contentsOf: fileURL),
+                  let current = try? JSONDecoder().decode(Record.self, from: data) else {
+                return
+            }
+            protected.formUnion(current.images.map(\.file))
+        }
         for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             let name = url.lastPathComponent
-            guard name.hasPrefix(imagePrefix), ["png", "jpg"].contains(url.pathExtension), !kept.contains(name),
+            guard name.hasPrefix(imagePrefix), ["png", "jpg"].contains(url.pathExtension), !protected.contains(name),
                   isOwnedImageName(name) else { continue }
             try FileManager.default.removeItem(at: url)
         }

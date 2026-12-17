@@ -38,6 +38,29 @@ final class AppleBridge {
     }
 
     private var history: [(user: Bool, text: String)] = []   // 前面的對話（接進提示用）
+    /// 只撤回還在排隊的訊息。出列後由引擎接手。
+    func removeQueuedMessage(id: String) -> Bool {
+        let id = id.lowercased()
+        guard let index = queue.firstIndex(where: { $0.uuid == id }) else { return false }
+        queue.remove(at: index)
+        return true
+    }
+
+    #if DEBUG
+    private var sendForTest: ((String) -> Void)?
+    var queuedMessageIDsForTest: [String] { queue.map(\.uuid) }
+
+    func beginBusyTurnForTest(_ send: @escaping (String) -> Void) {
+        busy = true
+        sendForTest = send
+    }
+
+    func finishBusyTurnForTest() {
+        busy = false
+        next()
+    }
+    #endif
+
     private var queue: [(uuid: String, text: String, msg: [String: Any])] = []   // msg：輪到它時才記進紀錄（排隊時記會插在上一則回覆前面）
     private var busy = false
     private var turn = 0                                       // 每輪加一：停止之後晚到的串流看這個丟掉
@@ -96,6 +119,9 @@ final class AppleBridge {
     private func next() {
         guard !busy, !queue.isEmpty else { return }
         let q = queue.removeFirst()
+        #if DEBUG
+        if let sendForTest { sendForTest(q.uuid); return }
+        #endif
         busy = true
         started = Date()
         // 紀錄寫不進去（磁碟滿了、權限）就不送：不然這段對話看起來正常，重開 App 後卻整段不見

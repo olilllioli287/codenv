@@ -261,6 +261,96 @@ final class LocalModelDiscoveryTests: XCTestCase {
         XCTAssertTrue(refreshed.candidates.contains { $0.id == downloadingID })
     }
 
+    func testFingerprintDetectsOmlxExecutableInstallAndRemovalAfterStartup() throws {
+        let inklingID = "example.test/inkling-late-omlx"
+        _ = try makeModel(id: inklingID, modelType: "inkling2_loop", chatTemplate: true)
+        let lateOmlxURL = temporaryRoot.appendingPathComponent("late-omlx/bin/python")
+        var reads = 0
+        let scanner = makeScanner(knownIDs: [], omlxModelTypes: ["inkling2_loop"],
+                                  omlxPythonPath: lateOmlxURL.path, onConfigRead: { reads += 1 })
+
+        let initial = scanner.current(now: Date(timeIntervalSince1970: 100))
+        XCTAssertFalse(initial.candidates.contains { $0.id == inklingID })
+        XCTAssertEqual(initial.unsupported.first(where: { $0.id == inklingID })?.reason,
+                       "需要 oMLX 環境但找不到（model_type=inkling2_loop）")
+
+        let readsAfterInitial = reads
+        _ = scanner.current(now: Date(timeIntervalSince1970: 103))
+        XCTAssertEqual(reads, readsAfterInitial, "指紋未變時不應重讀 config.json")
+
+        _ = try makeExecutable(at: lateOmlxURL)
+        let afterInstall = scanner.current(now: Date(timeIntervalSince1970: 106))
+        XCTAssertEqual(afterInstall.candidates.first(where: { $0.id == inklingID })?.engine, .omlx)
+        XCTAssertFalse(afterInstall.unsupported.contains { $0.id == inklingID })
+
+        let readsAfterInstall = reads
+        _ = scanner.current(now: Date(timeIntervalSince1970: 109))
+        XCTAssertEqual(reads, readsAfterInstall, "安裝後未再變動時不應重讀 config.json")
+
+        try FileManager.default.removeItem(at: lateOmlxURL)
+        let afterRemoval = scanner.current(now: Date(timeIntervalSince1970: 112))
+        XCTAssertFalse(afterRemoval.candidates.contains { $0.id == inklingID })
+        XCTAssertEqual(afterRemoval.unsupported.first(where: { $0.id == inklingID })?.reason,
+                       "需要 oMLX 環境但找不到（model_type=inkling2_loop）")
+    }
+
+    func testFingerprintUsesInjectedPythonFilesystemQueryForExistenceAndMtime() throws {
+        let mlxPath = try XCTUnwrap(mlxPython)
+        let inklingID = "example.test/inkling-injected"
+        _ = try makeModel(id: inklingID, modelType: "inkling2_loop", chatTemplate: true)
+
+        let virtualOmlxPython = "/virtual/omlx/bin/python"
+        var executablePaths: Set<String> = [mlxPath]
+        var modificationDates: [String: Date] = [mlxPath: Date(timeIntervalSince1970: 10)]
+        var reads = 0
+
+        let scanner = LocalModelDiscovery(
+            cacheRoot: cacheRoot,
+            mlxPythonPath: mlxPath,
+            omlxPythonPath: virtualOmlxPython,
+            knownModelIDs: [],
+            omlxModelTypes: ["inkling2_loop"],
+            isExecutable: { executablePaths.contains($0) },
+            fileModificationDate: { modificationDates[$0] },
+            onConfigRead: { reads += 1 },
+            logError: { _ in }
+        )
+
+        let initial = scanner.current(now: Date(timeIntervalSince1970: 100))
+        XCTAssertFalse(initial.candidates.contains { $0.id == inklingID })
+        XCTAssertEqual(initial.unsupported.first(where: { $0.id == inklingID })?.reason,
+                       "需要 oMLX 環境但找不到（model_type=inkling2_loop）")
+
+        modificationDates[virtualOmlxPython] = Date(timeIntervalSince1970: 50)
+        let afterNonExecutableAppears = scanner.current(now: Date(timeIntervalSince1970: 103))
+        XCTAssertFalse(afterNonExecutableAppears.candidates.contains { $0.id == inklingID })
+
+        executablePaths.insert(virtualOmlxPython)
+        let afterChmodX = scanner.current(now: Date(timeIntervalSince1970: 106))
+        XCTAssertEqual(afterChmodX.candidates.first(where: { $0.id == inklingID })?.engine, .omlx)
+        XCTAssertFalse(afterChmodX.unsupported.contains { $0.id == inklingID })
+
+        let readsStable = reads
+        _ = scanner.current(now: Date(timeIntervalSince1970: 109))
+        XCTAssertEqual(reads, readsStable, "狀態未變時不應重讀 config.json")
+
+        modificationDates[virtualOmlxPython] = Date(timeIntervalSince1970: 60)
+        _ = scanner.current(now: Date(timeIntervalSince1970: 112))
+        XCTAssertGreaterThan(reads, readsStable, "omlx python mtime 改變應觸發重掃")
+
+        let readsBeforeMlxMtime = reads
+        modificationDates[mlxPath] = Date(timeIntervalSince1970: 20)
+        _ = scanner.current(now: Date(timeIntervalSince1970: 115))
+        XCTAssertGreaterThan(reads, readsBeforeMlxMtime, "mlx python mtime 改變應觸發重掃")
+
+        executablePaths.remove(virtualOmlxPython)
+        modificationDates.removeValue(forKey: virtualOmlxPython)
+        let afterRemoval = scanner.current(now: Date(timeIntervalSince1970: 118))
+        XCTAssertFalse(afterRemoval.candidates.contains { $0.id == inklingID })
+        XCTAssertEqual(afterRemoval.unsupported.first(where: { $0.id == inklingID })?.reason,
+                       "需要 oMLX 環境但找不到（model_type=inkling2_loop）")
+    }
+
     func testThrottleDefersCacheChangesUntilTwoSecondsPass() throws {
         let scanner = makeScanner(knownIDs: [])
         let initial = scanner.current(now: Date(timeIntervalSince1970: 100))

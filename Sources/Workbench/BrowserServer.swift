@@ -20,6 +20,8 @@ final class BrowserServer {
     var wake: ((String, String?, @escaping ([String: Any]) -> Void) -> Void)?
     /// codenv-todo wake --commander：只依呼叫者 conv 喚醒其所屬 team 的上層總指揮（不收對象名；MainWindow 設定）
     var wakeCommander: ((String?, @escaping ([String: Any]) -> Void) -> Void)?
+    /// codenv-todo touch：送訊息前叫醒並重置閒置計時（不新掛監看、不撤銷既有監看；MainWindow 設定）
+    var touch: ((String, String?, @escaping ([String: Any]) -> Void) -> Void)?
     /// codenv-todo show <目標>：打開協作看板並捲到那個目標（第二個參數＝要不要把 codenv 叫到前面）
     var showGoal: ((String, Bool, @escaping ([String: Any]) -> Void) -> Void)?
     /// codenv-todo team：這個總指揮底下有誰（參數：呼叫者的聊天室 id、或名稱）
@@ -32,6 +34,8 @@ final class BrowserServer {
     var setTopicChat: ((String?, String, String, @escaping ([String: Any]) -> Void) -> Void)?
     var archiveChat: ((String?, String, @escaping ([String: Any]) -> Void) -> Void)?
     var archiveOrphanChat: ((String?, String, @escaping ([String: Any]) -> Void) -> Void)?
+    var archiveQuietChat: ((String?, String, @escaping ([String: Any]) -> Void) -> Void)?
+    var unarchiveChat: ((String, @escaping ([String: Any]) -> Void) -> Void)?
     var handoffInfo: ((String?, String, @escaping ([String: Any]) -> Void) -> Void)?
     var handoffCreate: ((String?, String, String, String, @escaping ([String: Any]) -> Void) -> Void)?
     var handoffSend: ((String?, String, String, @escaping ([String: Any]) -> Void) -> Void)?
@@ -59,9 +63,13 @@ final class BrowserServer {
     let watchTokens = WatchTokenStore()
     var unattendedCmd: (([String: Any], @escaping ([String: Any]) -> Void) -> Void)?
     var inboxWake: (([String], @escaping ([String: Any]) -> Void) -> Void)?
+    /// 單聊天室模式閘門（MainWindow 設定；單元測試可注入）：回傳非 nil 錯誤字串時直接拒絕 new／new_engine／send／wake
+    var soloModeGate: ((_ cmd: String, _ caller: String?, _ target: String?, _ wakeCommander: Bool) -> String?)?
 
     /// commander_new 成功建立後核發的一次性簡介送訊權杖表（綁定建立者與新總指揮、預設 120 秒過期、成功一次即失效）
     var commanderBriefTokens = CommanderBriefTokenStore(ttl: 120)
+    /// 無人看管模式下限制用指令開新聊天室的記憶體滾動視窗閘門（時間／模式／入隊函式可由測試注入）
+    var unattendedChatCreationGate = UnattendedChatCreationGate()
 
     private var fd: Int32 = -1
     private var source: DispatchSourceRead?
@@ -206,7 +214,7 @@ final class BrowserServer {
             if first { DispatchQueue.global().async { self.reply(c, r) } }
         }
         let cmd = req["cmd"] as? String
-        let isWake = cmd == "wake" || cmd == "new", isExport = cmd == "export", isMergeCheck = cmd == "merge_check"
+        let isWake = cmd == "wake" || cmd == "touch" || cmd == "new", isExport = cmd == "export", isMergeCheck = cmd == "merge_check"
         // send 要等到引擎確認讀入訊息；--wait 再等回答。兩者都比 App 端等待多留 8 秒，避免客戶端先逾時後重送造成重複訊息。
         let isSend = cmd == "send"
         let isDispatchResume = cmd == "dispatch_resume" && (req["discard"] as? Bool != true)
@@ -244,7 +252,7 @@ final class BrowserServer {
             return !(v is NSNull)
         }
         if hasAnyOption { return true }
-        if let rawMode = req["watchMode"], !(rawMode is NSNull), mode != "default", mode != "off" {
+        if let rawMode = req["watchMode"], !(rawMode is NSNull), mode != "default", mode != "off", mode != "keep" {
             return true
         }
         return false
@@ -256,7 +264,7 @@ final class BrowserServer {
         if cmd == "watch_notify" || cmd == "watch_revoke" || cmd == "watch_ls" || cmd == "watch_cancel" || cmd.hasPrefix("watch_") {
             return "沙盒聊天室不能建立或操作派工監看"
         }
-        let allowed: Set<String> = ["ls", "url", "text", "shot", "wake", "show", "team", "last", "send", "new", "topic", "rename", "model", "mcp", "area", "sprint", "board_read", "board_write"]
+        let allowed: Set<String> = ["ls", "url", "text", "shot", "wake", "touch", "show", "team", "last", "send", "new", "topic", "rename", "model", "mcp", "area", "sprint", "board_read", "board_write"]
         guard allowed.contains(cmd) else { return "沙盒聊天室不能用 \(cmd)（export、new_engine 這類會碰沙盒外的東西）" }
         let conv = ((req["conv"] as? String) ?? "").lowercased()
         // 只能改自己：target 是空白、self、自己 id 的開頭（至少 4 碼）、或自己的名字
@@ -304,8 +312,8 @@ final class BrowserServer {
 
     /// 網頁外掛功能關閉時仍放行的非網頁指令（看板、總指揮控制與交接）。
     static let allowedCommandsWhenWebDisabled: Set<String> = [
-        "wake", "show", "team", "rename", "new", "model", "mcp", "topic",
-        "archive", "area", "send", "stop", "last", "new_engine", "merge_check",
+        "wake", "touch", "show", "team", "rename", "new", "model", "mcp", "topic",
+        "archive", "archive_quiet", "unarchive", "area", "send", "stop", "last", "new_engine", "merge_check",
         "sprint", "board_read", "board_write",
         "handoff_info", "handoff_create", "handoff_send", "handoff_finish",
         "commander_new",
@@ -338,6 +346,7 @@ final class BrowserServer {
         "new_engine": ["token", "cmd", "conv", "name", "engine", "dir", "project", "model", "effort", "mcp", "topic", "area", "worktree"],
         "handoff_create": ["token", "cmd", "conv", "target", "name", "model"],
         "wake": ["token", "cmd", "conv", "name", "commander"],
+        "touch": ["token", "cmd", "conv", "name"],
         "send": [
             "token", "cmd", "conv", "target", "text", "wait", "timeout", "interrupt", "steer", "worktree", "dispatchID",
             "watchMode", "watchFile", "watchTTL", "watchGrace", "watchStartGrace", "watchInterval", "watchDoneRegex", "watchPendingRegex",
@@ -431,9 +440,15 @@ final class BrowserServer {
             case .invalid(let error):
                 return done(["ok": false, "error": error])
             case .commander(let conv):
+                if let err = soloModeGate?("wake", conv, nil, true) {
+                    return done(["ok": false, "error": err])
+                }
                 guard let wakeCommander else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
                 wakeCommander(conv, done)
             case .named(let name, let conv):
+                if let err = soloModeGate?("wake", conv, name, false) {
+                    return done(["ok": false, "error": err])
+                }
                 let watchReq: AutoWatchRequest
                 switch AutoWatchPolicy.parseRequest(req, isWake: true, isWait: false) {
                 case .success(let parsed): watchReq = parsed
@@ -448,6 +463,22 @@ final class BrowserServer {
                 } else {
                     return done(["ok": false, "error": "codenv 還沒準備好"])
                 }
+            }
+        case "touch":
+            if let rawName = req["name"], !(rawName is NSNull), !(rawName is String) {
+                return done(["ok": false, "error": "touch 的 name 參數必須是字串"])
+            }
+            let name = (req["name"] as? String) ?? ""
+            let conv = req["conv"] as? String
+            if let err = soloModeGate?("touch", conv, name, false) {
+                return done(["ok": false, "error": err])
+            }
+            if let touch {
+                touch(name, conv, done)
+            } else if let main = (NSApp?.delegate as? AppDelegate)?.main {
+                main.touch(name: name, caller: conv, done: done)
+            } else {
+                return done(["ok": false, "error": "codenv 還沒準備好"])
             }
         case "show":
             guard let showGoal else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
@@ -465,12 +496,25 @@ final class BrowserServer {
             guard let renameChat else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
             renameChat(req["conv"] as? String, (req["target"] as? String) ?? "", (req["name"] as? String) ?? "", done)
         case "new":
+            if let err = soloModeGate?("new", req["conv"] as? String, nil, false) {
+                return done(["ok": false, "error": err])
+            }
             guard let newChat else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
-            newChat(req["conv"] as? String, (req["name"] as? String) ?? "", req["dir"] as? String, req["project"] as? String, req["model"] as? String, req["effort"] as? String, req["mcp"] as? String, req["topic"] as? String, req["area"] as? String, req["worktree"] as? String, scoped, done)
+            gatedChatCreation(req, cmd: "new", done: done) { guardedDone in
+                newChat(req["conv"] as? String, (req["name"] as? String) ?? "", req["dir"] as? String, req["project"] as? String, req["model"] as? String, req["effort"] as? String, req["mcp"] as? String, req["topic"] as? String, req["area"] as? String, req["worktree"] as? String, scoped, guardedDone)
+            }
         case "new_engine":
+            if let err = soloModeGate?("new_engine", req["conv"] as? String, nil, false) {
+                return done(["ok": false, "error": err])
+            }
             guard let newEngineChat else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
-            newEngineChat(req["conv"] as? String, (req["name"] as? String) ?? "", (req["engine"] as? String) ?? "claude", req["dir"] as? String, req["project"] as? String, req["model"] as? String, req["effort"] as? String, req["topic"] as? String, req["area"] as? String, req["worktree"] as? String, done)
+            gatedChatCreation(req, cmd: "new_engine", done: done) { guardedDone in
+                newEngineChat(req["conv"] as? String, (req["name"] as? String) ?? "", (req["engine"] as? String) ?? "claude", req["dir"] as? String, req["project"] as? String, req["model"] as? String, req["effort"] as? String, req["topic"] as? String, req["area"] as? String, req["worktree"] as? String, guardedDone)
+            }
         case "send":
+            if let err = soloModeGate?("send", req["conv"] as? String, req["target"] as? String, false) {
+                return done(["ok": false, "error": err])
+            }
             let waitFlag = (req["wait"] as? Bool) ?? false
             let watchReq: AutoWatchRequest
             switch AutoWatchPolicy.parseRequest(req, isWake: false, isWait: waitFlag) {
@@ -574,6 +618,9 @@ final class BrowserServer {
             }
             dispatchList(req["conv"] as? String, req["target"] as? String, teamFlag, done)
         case "dispatch_resume":
+            if let err = soloModeGate?("dispatch_resume", req["conv"] as? String, nil, false) {
+                return done(["ok": false, "error": err])
+            }
             guard let dispatchResume else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
             guard let rawID = req["id"] as? String, !rawID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return done(["ok": false, "error": "dispatch_resume 要指定派工 id"])
@@ -619,16 +666,34 @@ final class BrowserServer {
                 guard let archiveChat else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
                 archiveChat(req["conv"] as? String, (req["target"] as? String) ?? "", done)
             }
+        case "archive_quiet":
+            // 獨立指令名：舊版 App 會直接拒絕，不會退化成會產生摘要的一般封存
+            guard let archiveQuietChat else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
+            archiveQuietChat(req["conv"] as? String, (req["target"] as? String) ?? "", done)
+        case "unarchive":
+            guard let unarchiveChat else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
+            unarchiveChat((req["target"] as? String) ?? "", done)
         case "handoff_info":
             guard let handoffInfo else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
             handoffInfo(req["conv"] as? String, (req["target"] as? String) ?? "", done)
         case "handoff_create":
+            if let err = soloModeGate?("handoff_create", req["conv"] as? String, req["target"] as? String, false) {
+                return done(["ok": false, "error": err])
+            }
             guard let handoffCreate else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
-            handoffCreate(req["conv"] as? String, (req["target"] as? String) ?? "", (req["name"] as? String) ?? "", (req["model"] as? String) ?? "sonnet", done)
+            gatedChatCreation(req, cmd: "handoff_create", done: done) { guardedDone in
+                handoffCreate(req["conv"] as? String, (req["target"] as? String) ?? "", (req["name"] as? String) ?? "", (req["model"] as? String) ?? "sonnet", guardedDone)
+            }
         case "handoff_send":
+            if let err = soloModeGate?("handoff_send", req["conv"] as? String, req["target"] as? String, false) {
+                return done(["ok": false, "error": err])
+            }
             guard let handoffSend else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
             handoffSend(req["conv"] as? String, (req["target"] as? String) ?? "", (req["text"] as? String) ?? "", done)
         case "handoff_finish":
+            if let err = soloModeGate?("handoff_finish", req["conv"] as? String, nil, false) {
+                return done(["ok": false, "error": err])
+            }
             guard let handoffFinish else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
             handoffFinish(req["conv"] as? String, (req["oldID"] as? String) ?? "", (req["newID"] as? String) ?? "", done)
         case "area":
@@ -664,7 +729,15 @@ final class BrowserServer {
             guard let setMcpChat else { return done(["ok": false, "error": "codenv 還沒準備好"]) }
             setMcpChat(req["conv"] as? String, (req["target"] as? String) ?? "", (req["mode"] as? String) ?? "", done)
         case "commander_new":
-            if let commanderNew {
+            if Self.parseCommanderNewOp(req) == .create {
+                gatedChatCreation(req, cmd: "commander_new", done: done) { guardedDone in
+                    if let commanderNew {
+                        commanderNew(req, guardedDone)
+                    } else {
+                        handleCommanderNewDefault(req, done: guardedDone)
+                    }
+                }
+            } else if let commanderNew {
                 commanderNew(req, done)
             } else {
                 handleCommanderNewDefault(req, done: done)
@@ -709,6 +782,42 @@ final class BrowserServer {
             }
         default:
             done(["ok": false, "error": "不認得的指令（只能 ls、url、text、shot、export）"])
+        }
+    }
+
+    /// 無人看管模式開新聊天室節流入口：超限時不執行建立，改送進「等你決定」佇列；失敗的請求退回額度不計數。
+    private func gatedChatCreation(
+        _ req: [String: Any],
+        cmd: String,
+        done: @escaping ([String: Any]) -> Void,
+        execute: (@escaping ([String: Any]) -> Void) -> Void
+    ) {
+        let nameField = (req["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetField = (req["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let requestedName = nameField.isEmpty ? targetField : nameField
+        let callerName: String? = {
+            guard let rawConv = req["conv"] as? String,
+                  let uuid = UUID(uuidString: rawConv),
+                  let title = titleOf?(uuid),
+                  !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            return title
+        }()
+        switch unattendedChatCreationGate.evaluate(cmd: cmd, requestedName: requestedName, callerName: callerName) {
+        case .allow(let reservationID):
+            guard let reservationID else {
+                execute(done)
+                return
+            }
+            execute { [weak self] reply in
+                if reply["ok"] as? Bool != true {
+                    self?.unattendedChatCreationGate.release(reservationID: reservationID)
+                }
+                done(reply)
+            }
+        case .deny(let error, _):
+            done(["ok": false, "error": error])
         }
     }
 
@@ -1258,8 +1367,14 @@ final class WatchTokenStore {
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    (obj["state"] as? String) == "running",
                    let pidNum = obj["pid"] as? Int, pidNum > 0 {
+                    // 超出 Int32 範圍的 PID 當作失效（Int32(_:) 會直接 trap 讓 App 閃退）
+                    guard let pid = Int32(exactly: pidNum) else {
+                        entries.removeValue(forKey: key)
+                        prunedDeadIDs.append(entry.watchID)
+                        continue
+                    }
                     if Self.isWatcherProcessAlive(
-                        pid: Int32(pidNum),
+                        pid: pid,
                         expectedLstart: obj["lstart"] as? String,
                         createdAt: entry.createdAt,
                         targetID: entry.targetID
@@ -1296,5 +1411,124 @@ final class WatchTokenStore {
     func reset() {
         lock.lock(); defer { lock.unlock() }
         entries.removeAll()
+    }
+}
+
+/// 無人看管模式下限制用指令開新聊天室的記憶體滾動視窗閘門：
+/// - 只在無人看管模式（.unattended）生效；人在模式（.present）完全不限制、也不計數。
+/// - 滾動一小時內最多成功受理 10 個開新請求；第 11 個起拒絕執行並送進「等你決定」佇列。
+/// - 防洗版：同一個一小時視窗內同名聊天室只入隊一次，且最多入隊 10 筆；超過或入隊失敗仍一律拒絕。
+final class UnattendedChatCreationGate {
+    enum Decision: Equatable {
+        case allow(reservationID: UUID?)
+        case deny(error: String, enqueued: Bool)
+    }
+
+    let windowSeconds: TimeInterval
+    let maxCreationsPerWindow: Int
+    let maxProposalsPerWindow: Int
+    var nowProvider: () -> Date
+    var modeProvider: () -> PresenceMode
+    var enqueueProposal: (_ title: String, _ reason: String?, _ by: String?) -> String?
+
+    private let lock = NSLock()
+    private var acceptedCreations: [(id: UUID, at: Date)] = []
+    private var queuedProposals: [(dedupeKey: String, at: Date)] = []
+
+    init(
+        windowSeconds: TimeInterval = 3600,
+        maxCreationsPerWindow: Int = 10,
+        maxProposalsPerWindow: Int = 10,
+        nowProvider: @escaping () -> Date = Date.init,
+        modeProvider: @escaping () -> PresenceMode = { UnattendedModeController.shared.mode },
+        enqueueProposal: @escaping (_ title: String, _ reason: String?, _ by: String?) -> String? = { title, reason, by in
+            CollabBoardModel.addUnattendedDecisionProposal(title: title, reason: reason, by: by)
+        }
+    ) {
+        self.windowSeconds = windowSeconds
+        self.maxCreationsPerWindow = maxCreationsPerWindow
+        self.maxProposalsPerWindow = maxProposalsPerWindow
+        self.nowProvider = nowProvider
+        self.modeProvider = modeProvider
+        self.enqueueProposal = enqueueProposal
+    }
+
+    private func pruneLocked(now: Date) {
+        acceptedCreations.removeAll { now.timeIntervalSince($0.at) >= windowSeconds }
+        queuedProposals.removeAll { now.timeIntervalSince($0.at) >= windowSeconds }
+    }
+
+    func evaluate(cmd: String, requestedName: String, callerName: String?) -> Decision {
+        guard modeProvider() == .unattended else {
+            return .allow(reservationID: nil)
+        }
+        let now = nowProvider()
+        let cleanName = requestedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = cleanName.isEmpty ? cmd : cleanName
+        let dedupeKey = cleanName.isEmpty ? "\(cmd):__unnamed__" : cleanName.lowercased()
+
+        enum LockedCheck {
+            case allowed(UUID)
+            case shouldEnqueue
+            case skipEnqueue
+        }
+
+        let check: LockedCheck = {
+            lock.lock(); defer { lock.unlock() }
+            pruneLocked(now: now)
+            if acceptedCreations.count < maxCreationsPerWindow {
+                let id = UUID()
+                acceptedCreations.append((id: id, at: now))
+                return .allowed(id)
+            }
+            if queuedProposals.count >= maxProposalsPerWindow
+                || queuedProposals.contains(where: { $0.dedupeKey == dedupeKey }) {
+                return .skipEnqueue
+            }
+            return .shouldEnqueue
+        }()
+
+        switch check {
+        case .allowed(let id):
+            return .allow(reservationID: id)
+        case .skipEnqueue:
+            return .deny(
+                error: "無人看管模式下每小時最多開啟 \(maxCreationsPerWindow) 個新聊天室，本次請求（\(displayName)）已被拒絕（同小時內已達「等你決定」佇列上限或已有同名請求）",
+                enqueued: false
+            )
+        case .shouldEnqueue:
+            let title = cleanName.isEmpty
+                ? "允許無人看管模式下透過 \(cmd) 開啟新聊天室"
+                : "允許無人看管模式下開啟新聊天室「\(cleanName)」"
+            let reason = "無人看管模式下過去一小時內已開啟 \(maxCreationsPerWindow) 個新聊天室（指令：\(cmd)），超出上限改由使用者決定。"
+            let proposalID = enqueueProposal(title, reason, callerName)
+            if proposalID != nil {
+                lock.lock()
+                pruneLocked(now: now)
+                if !queuedProposals.contains(where: { $0.dedupeKey == dedupeKey }) {
+                    queuedProposals.append((dedupeKey: dedupeKey, at: now))
+                }
+                lock.unlock()
+                return .deny(
+                    error: "無人看管模式下每小時最多開啟 \(maxCreationsPerWindow) 個新聊天室，本次請求（\(displayName)）已送進「等你決定」佇列，請等使用者決定",
+                    enqueued: true
+                )
+            }
+            return .deny(
+                error: "無人看管模式下每小時最多開啟 \(maxCreationsPerWindow) 個新聊天室，本次請求（\(displayName)）已被拒絕（送進「等你決定」佇列失敗）",
+                enqueued: false
+            )
+        }
+    }
+
+    func release(reservationID: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        acceptedCreations.removeAll { $0.id == reservationID }
+    }
+
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        acceptedCreations.removeAll()
+        queuedProposals.removeAll()
     }
 }

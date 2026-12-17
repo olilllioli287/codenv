@@ -132,6 +132,10 @@ final class PrefixKeys {
             repeatUntil = Date().timeIntervalSince1970 + 1
             return true
         }
+        // ⌃ Tab（往上）／⌃ ⇧ Tab（往下）：左欄總指揮清單切換（頭尾循環，跟滑鼠點那一列一樣）。
+        // 上面兩條 Tab 的處理都要求沒有 ⌃ ⌘ ⌥，所以不會碰到這裡；輸入框（原本 ⌃ Tab 是插入 Tab 字元）和終端機（原本等於 Tab）裡也一律改成切總指揮。
+        // 不攔：⌃ A 前綴等待中、輸入法還在組字、有 sheet 開著、左欄不是總指揮模式。
+        if !armed, e.keyCode == 48, mods == .control, controller?.switchCommanderByKey(offset: Store.commanderKeyOffset(shift: e.modifierFlags.contains(.shift)), event: e) == true { return true }
         // ⇧ Tab：聊天格換權限模式（跟 Claude Code 一樣）。在這裡攔，焦點在對話內容上也能換；終端機格照常送給 claude
         if !armed, e.keyCode == 44, mods.isEmpty, !e.modifierFlags.contains(.shift), controller?.slashFocus() == true { return true }
         if !armed, e.keyCode == 48, mods.isEmpty, e.modifierFlags.contains(.shift), controller?.cycleChatMode() == true { return true }

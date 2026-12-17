@@ -6,7 +6,7 @@ import Foundation
 // 硬規定：
 // 1. 全欄位（描述、聊天室名、署名、事件紀錄）皆經獨立無狀態 BugReportSanitizer 強制遮罩，
 //    絕不依賴受使用者 allowlist／學習抑制影響的 KeyScan.redact。
-// 2. 帶 --state-dir 時強制鎖定於 --state-dir 內，忽略指向正式 Edition.supportDir 的 CODENV_COLLAB_FILE。
+// 2. 帶 --state-dir 時強制鎖定於 --state-dir 內，忽略指向正式 Edition.formalSupportDir 的 CODENV_COLLAB_FILE。
 // 3. EventLog.enabled == false 時嚴禁讀取磁碟既有舊事件檔；啟用時讀檔錯誤顯式回傳、不用 try? 吞錯。
 // 4. 寫入 collab.json 採無損追加（不清理舊完成項目），.lock 取得採 LOCK_NB 輪詢、上限 5 秒不卡死。
 // 5. 截圖預設不勾選、只截目前 codenv 視窗、不動剪貼簿、只存本機 <state-dir>/bug-reports/<id>.png。
@@ -256,6 +256,85 @@ enum BugReportSanitizer {
                 s = s.replacingOccurrences(of: "/private" + normalizedHome, with: "~")
             }
         }
+        s = redactSupplement(s, normalizedHome: normalizedHome, selfUsers: selfUsers)
+        return s
+    }
+
+    private static func isSensitiveKey(_ rawKey: String) -> Bool {
+        // 拆成幾個小步驟：整行一次寫完會讓 CI 的編譯器型別檢查逾時（macos-26 runner，12/14 起）。判斷規則不變。
+        let parts: [Substring] = rawKey.lowercased().split { $0 == "_" || $0 == "-" || $0 == " " }
+        let words: Set<Substring> = ["password", "passwd", "pwd", "secret", "token", "authorization", "cookie", "apikey", "accesstoken", "refreshtoken", "authtoken", "secretkey", "clientsecret", "privatekey", "sessiontoken", "accesskey"]
+        let keyPrefixes: Set<Substring> = ["api", "access", "private", "secret"]
+        // 1. 任一詞本身就是敏感詞
+        for part in parts where words.contains(part) { return true }
+        // 2. 相鄰兩詞是「api／access／private／secret」接「key」
+        for index in parts.indices.dropFirst() {
+            if parts[index] == "key" && keyPrefixes.contains(parts[index - 1]) { return true }
+        }
+        return false
+    }
+
+    /// 追加遮罩（接在既有 redact 流程之後，嚴格為舊版超集，無保護／略過區段且線性時間）
+    private static func redactSupplement(_ input: String, normalizedHome: String, selfUsers: Set<String>) -> String {
+        var s = input
+        func hits(_ pat: String) -> [NSTextCheckingResult] {
+            regex(pat).map { Array($0.matches(in: s, options: [], range: NSRange(s.startIndex..<s.endIndex, in: s)).reversed()) } ?? []
+        }
+        // A1. 既有步驟 1 的 Authorization / Cookie [REDACTED] 續行一併遮蔽
+        s = replace(in: s, pattern: #"(?im)\b(authorization|proxy-authorization|cookie|set-cookie)[ \t]*+([:=])[ \t]*+\[REDACTED\](?:(?:\r?\n)[ \t]++\S[^\r\n]*+)++"#, with: "$1$2 [REDACTED]")
+        let valPat = ##"(?:\[REDACTED\]|"(?:\\.|[^"\\\r\n])*+"|'(?:\\.|[^'\\\r\n])*+'|[^\s,;}\]"']++)"##
+        // A2. JSON／引號鍵值敏感欄位（支援單行與跨行值）
+        for m in hits(##"(["'])([A-Za-z0-9_ -]++)\1([ \t]*+:[ \t]*+(?:\r?\n[ \t]*+)?)\##(valPat)"##) {
+            guard let full = Range(m.range, in: s), let qr = Range(m.range(at: 1), in: s), let kr = Range(m.range(at: 2), in: s), let sr = Range(m.range(at: 3), in: s), isSensitiveKey(String(s[kr])) else { continue }
+            let q = String(s[qr]), key = String(s[kr]), sep = String(s[sr])
+            s.replaceSubrange(full, with: "\(q)\(key)\(q)\(sep)\(q)[REDACTED]\(q)")
+        }
+        // A3. 連線字串 scheme://帳號:密碼@...（同一詞 authority 內從 :// 到最後一個 @ 整段遮蔽）
+        for m in hits(#"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*+://[^\s"'<>]++"#) {
+            guard let r = Range(m.range, in: s), let schemeEnd = s[r].range(of: "://")?.upperBound else { continue }
+            let rest = s[schemeEnd..<r.upperBound]
+            let auth = rest[..<(rest.firstIndex(of: "/") ?? rest.endIndex)]
+            guard let lastAt = auth.lastIndex(of: "@"), let firstColon = auth.firstIndex(of: ":"), firstColon < lastAt, !auth[..<firstColon].contains(where: { $0 == "?" || $0 == "#" || $0 == "@" }) else { continue }
+            s.replaceSubrange(schemeEnd..<lastAt, with: "[REDACTED]")
+        }
+        // A4. 帶前綴／複合鍵名的單行鍵值敏感欄位（不跨換行）
+        for m in hits(##"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]++)([ \t]*+[:=][ \t]*+)\##(valPat)"##) {
+            guard let full = Range(m.range, in: s), let kr = Range(m.range(at: 1), in: s), let sr = Range(m.range(at: 2), in: s), isSensitiveKey(String(s[kr])) else { continue }
+            let key = String(s[kr]), sep = String(s[sr])
+            s.replaceSubrange(full, with: "\(key)\(sep)[REDACTED]")
+        }
+        // A5. 補漏憑證前綴（ya29.、Stripe、SendGrid、npm、PyPI、Supabase、Slack xoxs）與三段式 JWT
+        s = replace(in: s, pattern: #"(?<![A-Za-z0-9_-])(?:ya29\.|(?:sk|rk)_(?:live|test)_|SG\.|npm_|pypi-|sbp_|xoxs-)[A-Za-z0-9._-]{4,}+"#, with: "[REDACTED]")
+        s = replace(in: s, pattern: #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}+\.[A-Za-z0-9_-]{4,}+\.[A-Za-z0-9_-]*+"#, with: "[REDACTED]")
+        // A6. 不分大小寫 /volumes/、/var/folders/ 與 APFS /System<private-path> 合併
+        let pathBody = #"(?:[^\s"'<>()\[\]{},;，。；（）]++|[ \t]++(?![A-Za-z0-9_.-]++[=:]|-[A-Za-z]/))"#
+        for pat in [#"(?i)/volumes/++\#(pathBody)++"#, #"(?i)/(?:private/++)?var/++folders/++\#(pathBody)++"#] {
+            for m in hits(pat) {
+                guard let r = Range(m.range, in: s) else { continue }
+                let tr = trimTrailingHorizontalSpaces(s, in: r)
+                if tr.lowerBound < tr.upperBound { s.replaceSubrange(tr, with: "<private-path>") }
+            }
+        }
+        s = replace(in: s, pattern: #"(?i)/system/*+<private-path>"#, with: "<private-path>")
+        // A7. 不分大小寫、雙斜線與 .. 折返的 /Users/ 路徑，以及不分大小寫自訂家目錄前綴
+        for m in hits(#"(?i)/(?:private/++)?users/++([^/\s"'<>()\[\]{}]++)(?:/++\#(pathBody)*+)?"#) {
+            guard let full = Range(m.range, in: s) else { continue }
+            let tr = trimTrailingHorizontalSpaces(s, in: full)
+            guard tr.lowerBound < tr.upperBound else { continue }
+            let rawPath = String(s[tr])
+            var stack: [Substring] = []
+            for p in rawPath.split(separator: "/", omittingEmptySubsequences: true) where p != "." {
+                if p == ".." { if !stack.isEmpty { stack.removeLast() } } else { stack.append(p) }
+            }
+            let selfTail: ArraySlice<Substring>? =
+                (stack.count >= 2 && stack[0].lowercased() == "users" && selfUsers.contains(stack[1].lowercased())) ? stack.dropFirst(2) :
+                (stack.count >= 3 && stack[0].lowercased() == "private" && stack[1].lowercased() == "users" && selfUsers.contains(stack[2].lowercased())) ? stack.dropFirst(3) : nil
+            let slash = rawPath.hasSuffix("/") ? "/" : ""
+            s.replaceSubrange(tr, with: selfTail.map { $0.isEmpty ? "~\(slash)" : "~/\($0.joined(separator: "/"))\(slash)" } ?? "<private-path>")
+        }
+        if !normalizedHome.isEmpty && normalizedHome != "/" {
+            s = s.replacingOccurrences(of: normalizedHome, with: "~", options: .caseInsensitive)
+        }
         return s
     }
 
@@ -377,7 +456,7 @@ enum BugReportLogCollector {
         }
         guard !allLines.isEmpty else { return .empty }
         let sanitized = BugReportSanitizer.sanitizeLogLines(
-            allLines.suffix(maxLines).joined(separator: "\n"),
+            allLines.joined(separator: "\n"),
             maxLines: maxLines,
             homeDir: homeDir,
             currentUser: currentUser
@@ -499,7 +578,7 @@ enum BugReportStore {
     static func validateIsolatedTarget(
         _ targetFile: URL,
         arguments: [String] = CommandLine.arguments,
-        formalSupportDir: URL = Edition.supportDir
+        formalSupportDir: URL = Edition.formalSupportDir
     ) -> Result<Void, BugReportError> {
         guard let stateURL = stateDirFromArguments(arguments) else {
             return .success(())
@@ -517,19 +596,21 @@ enum BugReportStore {
     }
 
     /// 嚴格隔離路徑解析：
-    /// 帶 `--state-dir <tmp>` 時強制優先鎖定 `<tmp>/collab.json`，僅允許落在 `<tmp>` 內且不落在正式 `Edition.supportDir` 的 `CODENV_COLLAB_FILE`；
+    /// 帶 `--state-dir <tmp>` 時強制優先鎖定 `<tmp>/collab.json`，僅允許落在 `<tmp>` 內且不落在正式 `Edition.formalSupportDir` 的 `CODENV_COLLAB_FILE`；
     /// 任何指向正式目錄的繼承環境變數一律忽略；若 `--state-dir` 本身為指向正式目錄的 symlink，寫入端會額外以 validateIsolatedTarget 拒絕。
     static func resolvedCollabFile(
         arguments: [String] = CommandLine.arguments,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        formalSupportDir: URL = Edition.supportDir
+        environment: [String: String] = ClaudeTestRoots.pathEnvironment,
+        formalSupportDir: URL? = nil
     ) -> URL {
+        // 比對用正式目錄，落點用目前資料目錄；呼叫端明確傳入時兩者都用傳入值。
+        let formal = formalSupportDir ?? Edition.formalSupportDir
         if let stateURL = stateDirFromArguments(arguments) {
             if let envCollab = environment["CODENV_COLLAB_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                !envCollab.isEmpty {
                 let candidate = URL(fileURLWithPath: (envCollab as NSString).expandingTildeInPath)
                 if isInsideDirectory(candidate, root: stateURL),
-                   !UsageSnapshotWriter.isInsideFormalSupportDir(candidate, formalSupportDir: formalSupportDir) {
+                   !UsageSnapshotWriter.isInsideFormalSupportDir(candidate, formalSupportDir: formal) {
                     return candidate
                 }
             }
@@ -539,7 +620,7 @@ enum BugReportStore {
            !envCollab.isEmpty {
             return URL(fileURLWithPath: (envCollab as NSString).expandingTildeInPath)
         }
-        return formalSupportDir.appendingPathComponent("collab.json")
+        return (formalSupportDir ?? Edition.supportDir).appendingPathComponent("collab.json")
     }
 
     static func resolvedScreenshotDir(collabFile: URL) -> URL {
@@ -912,14 +993,14 @@ enum BugReport {
         let fm = FileManager.default
         // 紅線：拒絕 symlink stateDir、拒絕落入正式支援目錄、拒絕把輸出 JSON 寫到 stateDir 之外
         if BugReportStore.isSymlinkPath(stateDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(stateDir.appendingPathComponent("collab.json"), formalSupportDir: Edition.supportDir) {
+            || UsageSnapshotWriter.isInsideFormalSupportDir(stateDir.appendingPathComponent("collab.json"), formalSupportDir: Edition.formalSupportDir) {
             FileHandle.standardError.write(Data("codenv：--bug-report-probe 拒絕指向正式支援目錄或符號連結的 --state-dir\n".utf8))
             return false
         }
         let outURL = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath)
         if BugReportStore.isSymlinkPath(outURL)
             || !BugReportStore.isInsideDirectory(outURL, root: stateDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(outURL, formalSupportDir: Edition.supportDir) {
+            || UsageSnapshotWriter.isInsideFormalSupportDir(outURL, formalSupportDir: Edition.formalSupportDir) {
             FileHandle.standardError.write(Data("codenv：--bug-report-probe 輸出路徑必須位於 --state-dir 內且不得為符號連結\n".utf8))
             return false
         }
@@ -938,7 +1019,7 @@ enum BugReport {
             let resolved = BugReportStore.resolvedCollabFile(formalSupportDir: formalSupportDir)
             let insideState = BugReportStore.isInsideDirectory(resolved, root: stateDir)
             let insideFormal = UsageSnapshotWriter.isInsideFormalSupportDir(resolved, formalSupportDir: formalSupportDir)
-                || UsageSnapshotWriter.isInsideFormalSupportDir(resolved, formalSupportDir: Edition.supportDir)
+                || UsageSnapshotWriter.isInsideFormalSupportDir(resolved, formalSupportDir: Edition.formalSupportDir)
             report["resolvedCollabFile"] = resolved.path
             report["insideStateDir"] = insideState
             report["insideFormalSupportDir"] = insideFormal

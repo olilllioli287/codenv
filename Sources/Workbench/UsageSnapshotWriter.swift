@@ -103,7 +103,7 @@ final class UsageSnapshotWriter {
 
     /// 測試隔離防線：
     /// 1) XCTest 一律回 nil 拒寫（僅由單測顯式注入暫存 URL）；
-    /// 2) 帶 `--state-dir` 但缺少有效路徑、或解析後（含 symlink／子目錄）落在正式 `Edition.supportDir` 底下時一律回 nil，絕不碰正式目錄；
+    /// 2) 帶 `--state-dir` 但缺少有效路徑、或解析後（含 symlink／子目錄）落在正式 `Edition.formalSupportDir` 底下時一律回 nil，絕不碰正式目錄；
     /// 3) `CODENV_USAGE_FAKE=1` 或其他 `--` 測試旗標未帶 `--state-dir` 時一律回 nil。
     static func defaultIsXCTest(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         if environment["XCTestConfigurationFilePath"] != nil { return true }
@@ -206,7 +206,7 @@ final class UsageSnapshotWriter {
         return stripTrailingSlash(lexicallyNormalizePath(url.standardizedFileURL.resolvingSymlinksInPath().path))
     }
 
-    /// 判斷候選目錄在解析 symlink 與 `..` 後，是否等於或落在正式 `Edition.supportDir` 底下。
+    /// 判斷候選目錄在解析 symlink 與 `..` 後，是否等於或落在正式 `Edition.formalSupportDir` 底下。
     /// 比較一律採大小寫不敏感＋Unicode 正規化（NFC／NFD 視為相同），防止 macOS 預設磁碟別名繞過。
     static func isInsideFormalSupportDir(_ candidate: URL, formalSupportDir: URL) -> Bool {
         func matchesOrInside(path: String, root: String) -> Bool {
@@ -236,10 +236,12 @@ final class UsageSnapshotWriter {
     static func defaultFileURL(
         arguments: [String] = CommandLine.arguments,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        formalSupportDir: URL = Edition.supportDir,
+        formalSupportDir: URL? = nil,
         isXCTest: Bool = UsageSnapshotWriter.defaultIsXCTest()
     ) -> URL? {
         guard !isXCTest else { return nil }
+        // 比對用正式目錄，落點用目前資料目錄；呼叫端明確傳入時兩者都用傳入值。
+        let formal = formalSupportDir ?? Edition.formalSupportDir
 
         if let idx = arguments.firstIndex(of: "--state-dir") {
             guard idx + 1 < arguments.count else { return nil }
@@ -247,7 +249,7 @@ final class UsageSnapshotWriter {
             guard !raw.isEmpty, !raw.hasPrefix("-") else { return nil }
             let expanded = (raw as NSString).expandingTildeInPath
             let stateDirURL = URL(fileURLWithPath: expanded, isDirectory: true)
-            guard !isInsideFormalSupportDir(stateDirURL, formalSupportDir: formalSupportDir) else {
+            guard !isInsideFormalSupportDir(stateDirURL, formalSupportDir: formal) else {
                 return nil
             }
             return stateDirURL
@@ -262,7 +264,7 @@ final class UsageSnapshotWriter {
             return nil
         }
 
-        return formalSupportDir.standardizedFileURL.appendingPathComponent(fileName)
+        return (formalSupportDir ?? Edition.supportDir).standardizedFileURL.appendingPathComponent(fileName)
     }
 
     /// 確保快照目錄與 `agy-swap` 快取目錄不同，避免 `scanDiskCache` 的 `usage-*.json` 誤認快照檔為帳號。
@@ -649,16 +651,22 @@ final class UsageSnapshotWriter {
         return sanitizeLabel(raw)
     }
 
-    private static func serializeBucket(_ bucket: UsageBucket, labelOverride: String? = nil) -> [String: Any] {
+    private static func serializeBucket(_ bucket: UsageBucket, now: Date, labelOverride: String? = nil) -> [String: Any] {
         let used = clampedUsedPercent(bucket.used)
         let remaining = 100 - used
         let cleanLabel = sanitizeLabel(labelOverride ?? bucket.label)
-        return [
+        var out: [String: Any] = [
             "label": cleanLabel,
             "used_pct": used,
             "remaining_pct": remaining,
             "reset_at": UsageMonitor.validResetDate(bucket.resetAt).map(AgySwapUsageCache.formatISO8601UTC) ?? NSNull(),
         ]
+        if bucket.isNotStarted {
+            out["status"] = "not_started"
+        } else if bucket.isResetExpired(now: now) {
+            out["status"] = "expired_reset"
+        }
+        return out
     }
 
     private static func normalizedPoolErrorCode(_ raw: String?) -> String? {
@@ -745,7 +753,7 @@ final class UsageSnapshotWriter {
     private static func buildClaudePool(monitor: UsageMonitor, now: Date) -> [String: Any] {
         let readAt = monitor.claudeReadAt
         let stale = isStale(readAt: readAt, now: now, threshold: defaultStaleInterval)
-        let buckets = monitor.buckets.map { serializeBucket($0) }
+        let buckets = UsageMonitor.ensuringFiveHourBucket(monitor.buckets).map { serializeBucket($0, now: now) }
         var metrics: [String: Any] = [:]
         if let expiry = monitor.claudeLoginExpiry {
             metrics["login_expires_at"] = AgySwapUsageCache.formatISO8601UTC(expiry.expiresAt)
@@ -788,14 +796,14 @@ final class UsageSnapshotWriter {
             source = "unknown"
         }
 
-        let buckets = monitor.codexBuckets.map { serializeBucket($0) }
+        let buckets = monitor.codexBuckets.map { serializeBucket($0, now: now) }
         // 絕不輸出 user／id／alias／plan 原字串
         let accounts: [[String: Any]] = monitor.codexAccounts.enumerated().map { index, account in
             [
                 "index": index,
                 "plan": mapCodexPlan(account.plan),
                 "active": account.active,
-                "buckets": account.buckets.map { serializeBucket($0) },
+                "buckets": account.buckets.map { serializeBucket($0, now: now) },
                 "reset_credits": max(0, account.resetCredits),
                 "reset_expiries": account.resetExpiries.compactMap(UsageMonitor.validResetDate).map(AgySwapUsageCache.formatISO8601UTC),
             ]
@@ -835,7 +843,7 @@ final class UsageSnapshotWriter {
     private static func buildCopilotPool(monitor: UsageMonitor, now: Date) -> [String: Any] {
         let readAt = monitor.copilotReadAt
         let stale = isStale(readAt: readAt, now: now, threshold: defaultStaleInterval)
-        let buckets = monitor.copilotBuckets.map { serializeBucket($0) }
+        let buckets = monitor.copilotBuckets.map { serializeBucket($0, now: now) }
         var metrics: [String: Any] = [:]
         if let rem = monitor.copilotRemaining { metrics["remaining"] = max(0, rem) }
         if let tot = monitor.copilotTotal { metrics["total"] = max(0, tot) }
@@ -932,7 +940,7 @@ final class UsageSnapshotWriter {
                 }
                 let cleanBuckets = account.buckets
                     .filter { !$0.label.lowercased().contains("argon") }
-                    .map { serializeBucket($0) }
+                    .map { serializeBucket($0, now: now) }
                 if !cleanBuckets.isEmpty {
                     hasAnyAccountBuckets = true
                     if account.state == .live { hasLiveAccount = true }
@@ -956,7 +964,7 @@ final class UsageSnapshotWriter {
             }
             let cleanBuckets = monitor.agyBuckets
                 .filter { !$0.label.lowercased().contains("argon") }
-                .map { serializeBucket($0) }
+                .map { serializeBucket($0, now: now) }
             let state: AgySwapAccountState
             let acctReadAt: Date?
             let acctSource: Any
@@ -1040,6 +1048,7 @@ final class UsageSnapshotWriter {
         if monitor.usesSwapAccountDisplay {
             let multipliers = AgyPlanMultipliers.load(from: defaults)
             let syrtisStale = monitor.syrtisReadResult.stale
+            let syrtisUnreadable = monitor.syrtisReadResult.unreadable
             let pickAccounts = legacyPickAccounts(
                 from: monitor.agySwapAccounts,
                 syrtisStale: syrtisStale
@@ -1047,6 +1056,7 @@ final class UsageSnapshotWriter {
             summary = AgyTotalSummary.computeTotalSummary(
                 accounts: pickAccounts,
                 syrtisStale: syrtisStale,
+                syrtisUnreadable: syrtisUnreadable,
                 planMultipliers: multipliers
             )
         } else {
@@ -1163,7 +1173,7 @@ final class UsageSnapshotWriter {
 
             let buckets: [[String: Any]] = pool.buckets.map { bucket in
                 let label = normalizedExtraBucketLabel(poolID: spec.id, raw: bucket.label)
-                return serializeBucket(bucket, labelOverride: label)
+                return serializeBucket(bucket, now: now, labelOverride: label)
             }
 
             var metrics: [String: Any] = [:]

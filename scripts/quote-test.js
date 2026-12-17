@@ -64,11 +64,20 @@ class Element {
   get innerHTML() { return this._text; }
   get firstChild() { return this.children[0] || null; }
   get lastElementChild() { return this.children.at(-1) || null; }
+  get nextSibling() {
+    if (!this.parentElement) return null;
+    const i = this.parentElement.children.indexOf(this);
+    return i >= 0 ? this.parentElement.children[i + 1] || null : null;
+  }
   get isConnected() { return this === document.body || !!this.parentElement?.isConnected; }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return this.attrs[k] ?? null; }
   addEventListener(k, fn) { (this.listeners[k] ||= []).push(fn); }
-  click() { for (const fn of this.listeners.click || []) fn({ target: this }); }
+  click() {
+    const e = { target: this, preventDefault() {}, stopPropagation() {} };
+    for (const fn of this.listeners.click || []) fn(e);
+    for (const fn of document.listeners.click || []) fn(e);
+  }
   matches(part) {
     if (part === '*') return true;
     const tag = part.match(/^[a-z]+/i);
@@ -77,6 +86,19 @@ class Element {
     for (const a of part.matchAll(/\[([\w-]+)\]/g)) if (a[1] === 'data-qid' && !this.dataset.qid) return false;
     return true;
   }
+  matchesSelector(selector) {
+    return selector.split(',').some((sel) => {
+      const parts = sel.trim().split(/\s+/); let cur = this;
+      if (!cur.matches(parts.pop())) return false;
+      while (parts.length) {
+        const p = parts.pop();
+        if (p === '>') { cur = cur.parentElement; const parent = parts.pop(); if (!cur?.matches(parent)) return false; }
+        else { cur = cur.parentElement; while (cur && !cur.matches(p)) cur = cur.parentElement; if (!cur) return false; }
+      }
+      return true;
+    });
+  }
+  closest(selector) { for (let cur = this; cur; cur = cur.parentElement) if (cur.matchesSelector(selector)) return cur; return null; }
   querySelectorAll(selector) {
     const all = [];
     const visit = (e) => { for (const c of e.children) { all.push(c); visit(c); } };
@@ -96,19 +118,22 @@ class Element {
   contains(e) { return e === this || this.children.some((c) => c.contains(e)); }
   scrollIntoView() { this.scrolled = true; }
 }
-const document = { body: new Element('body'), documentElement: new Element('html'), readyState: 'complete', addEventListener() {},
+const document = { body: new Element('body'), documentElement: new Element('html'), readyState: 'complete',
+  activeElement: null, visibilityState: 'visible', listeners: {}, hasFocus() { return false; },
+  addEventListener(k, fn) { (this.listeners[k] ||= []).push(fn); },
   createElement: (tag) => new Element(tag), createTextNode: (t) => { const e = new Element('text'); e.textContent = t; return e; },
   querySelectorAll(s) { return this.body.querySelectorAll(s); }, getElementById() { return null; }, createTreeWalker() { return { nextNode() { return null; } }; }
 };
 const messages = [];
+const copied = [];
 const rafQueue = [];
 const flushRaf = () => { while (rafQueue.length) rafQueue.shift()(); };
-const window = { cdvQuote: Q, requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length; }, addEventListener() {}, innerHeight: 500, matchMedia: () => ({ matches: true }),
+const window = { cdvQuote: Q, requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length; }, addEventListener() {}, innerHeight: 500, isSecureContext: true, matchMedia: () => ({ matches: true }),
   webkit: { messageHandlers: { wb: { postMessage: (m) => messages.push(m) } } }
 };
-const context = { addEventListener() {}, window, document, console, setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
-  IntersectionObserver: class { observe() {} unobserve() {} }, ResizeObserver: class { observe() {} }, NodeFilter: { SHOW_TEXT: 4, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
-  marked: require(path.join(base, 'vendor/marked.umd.js')), performance: { now: () => 0 }, navigator: {} };
+const context = { addEventListener() {}, window, document, console, queueMicrotask, setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
+  IntersectionObserver: class { observe() {} unobserve() {} }, ResizeObserver: class { observe() {} }, MutationObserver: class { observe() {} disconnect() {} }, NodeFilter: { SHOW_TEXT: 4, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+  marked: require(path.join(base, 'vendor/marked.umd.js')), performance: { now: () => 0 }, navigator: { clipboard: { writeText: (t) => { copied.push(t); return Promise.resolve(); } } } };
 vm.runInNewContext(fs.readFileSync(path.join(base, 'chat.js'), 'utf8'), context);
 const wb = window.wb;
 const quotes = () => messages.filter((m) => m.type === 'quotes').at(-1).items;
@@ -227,4 +252,36 @@ assert.equal(document.documentElement.scrollTop, 125);   // 4 則裡倒數第 3 
 assert.equal(wb.restoreAnchor({ bottom: false, qid: '', index: 0, tail: 9, offset: -25 }), false);
 flushRaf();
 assert.equal(document.documentElement.scrollTop, 500);
+// 使用者訊息複製鈕與 agent 回覆複製行為驗證。
+const longUser = '第一行\n  第二行縮排\n' + '長'.repeat(920) + '\n最後一行';
+wb.history([
+  { type: 'user', uuid: 'u-long', message: { content: [{ type: 'text', text: longUser }] } },
+  { type: 'user', uuid: 'u-quoted', message: { content: [{ type: 'text', text: sample }] } },
+  { type: 'user', uuid: 'u-img', message: { content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }] } },
+  { type: 'assistant', uuid: 'a-copy', message: { id: 'msg_copy', content: [{ type: 'text', text: '**第一段**' }, { type: 'text', text: '第二段' }] } }
+]);
+const longTurn = turn('u-long');
+assert.ok(longTurn.querySelector('.bubble-t.clamp'));
+const longActions = longTurn.querySelector('.user-actions');
+const longCopy = longActions.querySelector('.turn-copy');
+assert.ok(longCopy);
+assert.equal(longActions.children[0], longCopy);
+assert.equal(longActions.children[1], longActions.querySelector('.quote-toggle'));
+assert.equal(longCopy.getAttribute('aria-label'), '複製');
+assert.equal(longCopy.title, '複製');
+longCopy.click();
+assert.equal(copied.at(-1), longUser);
+
+turn('u-quoted').querySelector('.user-actions .turn-copy').click();
+assert.equal(copied.at(-1), '我的問題');
+
+wb.localUser({ uuid: 'u-raw', text: '  前導與尾端空白\n第二行  ' });
+turn('u-raw').querySelector('.user-actions .turn-copy').click();
+assert.equal(copied.at(-1), '  前導與尾端空白\n第二行  ');
+
+assert.equal(turn('u-img').querySelector('.turn-copy'), null);
+assert.ok(turn('u-img').querySelector('.quote-toggle'));
+
+turn('msg_copy').querySelector('.turn-copy').click();
+assert.equal(copied.at(-1), '**第一段**\n\n第二段');
 console.log('quote-test: PASS (parser + minimal DOM; no WebKit/layout)');

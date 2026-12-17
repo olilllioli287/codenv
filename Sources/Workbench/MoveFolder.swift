@@ -11,18 +11,25 @@ enum ConversationMover {
         if let i = a.firstIndex(of: "--state-dir"), i + 1 < a.count {
             return URL(fileURLWithPath: a[i + 1]).appendingPathComponent("projects")
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
+        return Edition.home.appendingPathComponent(".claude/projects")
     }()
 
-    static func slug(_ path: String) -> String { String(path.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" }) }
+    static func slug(_ path: String) -> String { ClaudeEnvironment.projectSlug(path) }
 
     enum Failure: Error { case exists(String), copy(String) }
 
     /// 把一段 Claude 對話的紀錄（jsonl＋同名的子資料夾：子代理、工具結果）從 from 資料夾搬到 to 資料夾
-    static func move(session: UUID, from: String, to: String) throws {
+    static func move(
+        session: UUID,
+        from: String,
+        to: String,
+        projectsRoot: URL? = nil,
+        trashOldItems: Bool? = nil
+    ) throws {
         let fm = FileManager.default
         let id = session.uuidString.lowercased()
-        let oldDir = root.appendingPathComponent(slug(from)), newDir = root.appendingPathComponent(slug(to))
+        let baseRoot = projectsRoot ?? root
+        let oldDir = baseRoot.appendingPathComponent(slug(from)), newDir = baseRoot.appendingPathComponent(slug(to))
         // 兩個資料夾的 slug 一樣（非英數字都變成 -，例如字數相同的中文資料夾）：Claude 本來就把它們的紀錄放在同一個資料夾，沒有東西要搬
         if oldDir.standardizedFileURL == newDir.standardizedFileURL { return }
         let items = [id + ".jsonl", id].map { (oldDir.appendingPathComponent($0), newDir.appendingPathComponent($0)) }
@@ -33,17 +40,32 @@ enum ConversationMover {
         var copied: [URL] = []
         do {
             for (a, b) in items {
-                try fm.copyItem(at: a, to: b)
+                do {
+                    try fm.copyItem(at: a, to: b)
+                } catch {
+                    // 進迴圈前已確認目的地 b 原本不存在；除非是競態撞上已存在，否則將本次建出一半的 b 納入回滾清理
+                    let ns = error as NSError
+                    let alreadyExisted = (error as? CocoaError)?.code == .fileWriteFileExists
+                        || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(POSIXErrorCode.EEXIST.rawValue))
+                    if !alreadyExisted { copied.append(b) }
+                    throw error
+                }
                 copied.append(b)
                 guard let sa = size(a), let sb = size(b), sa == sb else { throw Failure.copy(b.path) }   // 讀不到大小＝無法確認，一律當失敗（不能讓兩邊都讀不到被當成一樣）
             }
         } catch {
-            for b in copied { try? fm.removeItem(at: b) }     // 複製到一半：新的那份拿掉，舊的沒動
+            for b in copied { try? fm.removeItem(at: b) }     // 複製到一半：這次建出的新項目全部拿掉，舊的沒動
             throw error
         }
         // 測試模式的是暫存的假紀錄：直接刪，不要丟進使用者的垃圾桶
-        let testing = CommandLine.arguments.contains("--state-dir")
-        for (a, _) in items { testing ? try? fm.removeItem(at: a) : try? fm.trashItem(at: a, resultingItemURL: nil) }
+        let shouldTrash = trashOldItems ?? !CommandLine.arguments.contains("--state-dir")
+        for (a, _) in items {
+            if shouldTrash {
+                try? fm.trashItem(at: a, resultingItemURL: nil)
+            } else {
+                try? fm.removeItem(at: a)
+            }
+        }
     }
 
     /// 正在搬的對話（等 Claude 結束的幾秒裡，同一段對話不能再搬一次）
@@ -105,6 +127,44 @@ extension MainWindowController {
         confirm(L("輸入框裡還有沒送出的內容"), L("換資料夾會關掉這一格，沒送出的字和圖會不見。先送出、或清掉再換。"), button: L("好")) {}
     }
 
+    /// 換工作資料夾（成功或失敗）後要刷新哪些視窗的 WindowHost：主視窗加上包含該對話的獨立視窗。
+    static func hostsToInvalidateAfterMove(
+        conversationID: UUID,
+        mainHost: WindowHost,
+        detachedHosts: [WindowHost]
+    ) -> [WindowHost] {
+        let matchingDetached = detachedHosts.filter { detached in
+            guard let wid = detached.boundWindow else { return true }
+            return detached.store.sessions
+                .flatMap(\.windows)
+                .first { $0.id == wid }?
+                .root?.contains(conversationID) == true
+        }
+        return [mainHost] + matchingDetached
+    }
+
+    private func invalidateHostsAfterMove(_ id: UUID) {
+        for target in Self.hostsToInvalidateAfterMove(
+            conversationID: id,
+            mainHost: host,
+            detachedHosts: detachedWindows.values.map(\.host)
+        ) {
+            target.invalidate(id)
+        }
+    }
+
+    /// 換工作資料夾關格前的前置存檔步驟：沿用刪除對話路徑，CodeLab 有未存修改時先存檔，存好才繼續關格搬移，失敗或取消則中止。
+    static func prepareMoveBeforeClose(
+        hasUnsavedCodeLab: Bool,
+        saveCodeLab: (@escaping (Bool) -> Void) -> Void,
+        proceed: @escaping () -> Void
+    ) {
+        guard hasUnsavedCodeLab else { proceed(); return }
+        saveCodeLab { ok in
+            if ok { proceed() }
+        }
+    }
+
     /// 不問、直接搬（測試的 --move-folder 也叫這個）
     func moveConversation(_ id: UUID, to new: String) {
         guard let c = store.conversation(id) else { return }
@@ -112,6 +172,28 @@ extension MainWindowController {
         guard new != old else { return }
         if hasUnsentInput(id) { return warnUnsentInput() }
         // 按下確認之後才開始跑（問的時候它可能又動起來了）：再確認一次，還在做事就不搬
+        if store.status[id] != nil {
+            confirm(L("這段對話還在跑"), L("等它停下來（或按停止）再換資料夾。"), button: L("好")) {}
+            return
+        }
+        let lab = (workspace.panes[id] as? ChatPane)?.codeLab
+        Self.prepareMoveBeforeClose(
+            hasUnsavedCodeLab: lab?.hasUnsaved == true,
+            saveCodeLab: { done in
+                guard let lab else { done(true); return }
+                lab.saveForClose(interactive: true, done)
+            },
+            proceed: { [weak self] in
+                self?.beginMoveAfterPrepare(id, to: new)
+            }
+        )
+    }
+
+    private func beginMoveAfterPrepare(_ id: UUID, to new: String) {
+        guard let c = store.conversation(id) else { return }
+        let old = store.workingDirectory(for: c)
+        guard new != old else { return }
+        if hasUnsentInput(id) { return warnUnsentInput() }
         if store.status[id] != nil {
             confirm(L("這段對話還在跑"), L("等它停下來（或按停止）再換資料夾。"), button: L("好")) {}
             return
@@ -125,7 +207,7 @@ extension MainWindowController {
             guard stopped else {
                 ConversationMover.moving.remove(id)
                 self.confirm(L("沒有搬"), L("Claude 還沒結束，為了不弄丟最後幾則，先不搬。過幾秒再試一次。"), button: L("好")) {}
-                self.host.invalidate(id)
+                self.invalidateHostsAfterMove(id)
                 return
             }
             self.finishMove(id, c, old, new, group)
@@ -146,10 +228,10 @@ extension MainWindowController {
             try ConversationMover.move(session: c.claudeSession, from: old, to: new)
         } catch ConversationMover.Failure.exists(let p) {
             confirm(L("沒有搬"), L("新資料夾那邊已經有同一段對話的紀錄（\(ClaudeEnvs.tilde(p))），怕蓋掉就先不動。"), button: L("好")) {}
-            host.invalidate(id); return
+            invalidateHostsAfterMove(id); return
         } catch {
             confirm(L("沒有搬"), L("複製紀錄失敗，原本的紀錄沒動：\(error.localizedDescription)"), button: L("好")) {}
-            host.invalidate(id); return
+            invalidateHostsAfterMove(id); return
         }
         let pid = store.projects.first(where: { $0.path == new })?.id ?? store.addProject(path: new).id
         if let i = store.conversations.firstIndex(where: { $0.id == id }) {
@@ -163,6 +245,6 @@ extension MainWindowController {
             EventLog.log(L("檔案"), L("換工作資料夾後 state.json 沒寫成"))
             confirm(L("設定還沒存好"), L("對話紀錄已經搬到新資料夾，但 codenv 的設定檔暫時寫不進去。先不要關掉 codenv；之後會自動再試，若一直失敗請回報。"), button: L("好")) {}
         }
-        host.invalidate(id)
+        invalidateHostsAfterMove(id)
     }
 }

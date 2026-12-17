@@ -4,11 +4,14 @@ import AppKit
 // ⌘ , 設定視窗的其他頁：對話、桌寵與用量、按鍵、本機模型、資料。（視窗、外觀在 Settings.swift）
 
 struct ChatPrefsPage: View {
+    var store: Store? = nil
     @ObservedObject var p = Prefs.shared
     @ObservedObject var board = CollabBoardModel.shared
     @ObservedObject private var sourceUpdate = SourceUpdate.shared
     @State private var eventLogOn = EventLog.enabled
     @State private var commanderPermissionResetToken = 0
+
+    private var resolvedStore: Store? { store ?? (NSApp.delegate as? AppDelegate)?.store }
 
     /// 依引擎與選項套用總指揮新聊天室預設權限（抽成靜態純流程供設定頁與單測共用）：
     /// 選到放行一切的值（Claude／Codex：bypassPermissions；Copilot／agy：auto 或 bypassPermissions）時必須先確認；
@@ -69,7 +72,10 @@ struct ChatPrefsPage: View {
                 }
             }
         )) {
-            Text(L("跟一般新聊天室一樣（＝目前：\(generalDefaultLabel(for: engine))）")).tag("")
+            Text(L(engine == .claude
+                ? "跟建立者相同（不超過一般預設：\(generalDefaultLabel(for: engine))）"
+                : "跟一般新聊天室一樣（不超過建立者，目前：\(generalDefaultLabel(for: engine))）"
+            )).tag("")
             Text(L("每次都問（default）")).tag("default")
             Text(autoLabel).tag("auto")
             Text(L("全部不問（bypassPermissions）")).tag("bypassPermissions")
@@ -110,7 +116,15 @@ struct ChatPrefsPage: View {
                 .pickerStyle(.radioGroup)
                 Text(L("ctrl+x ctrl+s 兩種都可以送出；⌃ C 停止（Esc 不會停止）；Claude 還在做的時候 ⌃ Enter 馬上插話（停下目前這一步，先讀你的訊息）。")).font(.caption).foregroundStyle(.secondary)
                 Toggle(L("回答完用灰字猜下一句（Tab 採用）"), isOn: $p.promptSuggestions)
+                Toggle(L("顯示思考中的說明"), isOn: $p.showThinking)
+                Text(L("關閉時隱藏聊天室裡的灰色思考區塊，只保留正式回覆與工具步驟；已開著的聊天室會立即更新，不會刪除對話紀錄。"))
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle(L("模型清單列出全部（關著只列 Opus／Sonnet／Haiku 5.5、Gemini 4 Hydrogen 和全部本機模型）"), isOn: $p.allModels)
+                HStack {
+                    Text(L("自動偵測 Codex／agy 可用模型（啟動時與每 24 小時一次）"))
+                    Spacer()
+                    Button(L("重新偵測")) { ModelCatalog.shared.refreshNow() }
+                }
                 Toggle(L("讓 Claude 能操作 Chrome（Claude in Chrome，新開的對話生效）"), isOn: $p.claudeInChrome)
                 Toggle(L("讓 Claude 能發布網頁（Artifact，claude.ai/artifact 網址，新開的對話生效）"), isOn: $p.artifacts)
                 Toggle(L("記錄 Claude 的除錯紀錄（查 MCP 斷線等問題用；存在 ~/Library/Logs/codenv，3 天前的自動刪；新開的對話生效）"), isOn: $p.claudeDebugLog)
@@ -128,6 +142,33 @@ struct ChatPrefsPage: View {
                 Toggle(L("用模型摘要背景工作進度（預設關閉）"), isOn: $p.runningProgressSummaryEnabled)
                 Text(L("目前只留介面開關，不會呼叫模型，背景進度仍只讀本機紀錄檔。"))
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section(L("外部本機模型伺服器")) {
+                HStack {
+                    TextField(L("伺服器位址"), text: $p.externalModelServerURL, prompt: Text(Prefs.defaultExternalModelServerURL))
+                        .onSubmit { ExternalModelServer.shared.refreshNow() }
+                    Button(L("重新偵測")) { ExternalModelServer.shared.refreshNow() }
+                }
+                if let why = ExternalModelServer.addressProblem(p.externalModelServerURL) {
+                    Text(why).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Text(L("自動啟動等待上限（秒）"))
+                    Spacer()
+                    TextField("", value: $p.externalServerStartTimeoutSeconds, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 72)
+                    Stepper("", value: $p.externalServerStartTimeoutSeconds, in: Prefs.externalServerStartTimeoutRange, step: 10)
+                        .labelsHidden()
+                }
+                Text(L("Strata 沒開時，送出訊息會自動啟動（qwenlocal up），等待上限秒數（30～900 秒，預設 180 秒）。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(L("預設 \(Prefs.defaultExternalModelServerURL)（例如 Strata）。只允許本機 loopback 位址（http://127.0.0.1、localhost 或 ::1）；啟動時與每 24 小時偵測一次，只用於聊天、不帶工具。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let resolvedStore {
+                ClaudeAccountSettingsContent(manager: resolvedStore.claudeAccountManager)
             }
             Section(L("agy（Google Antigravity CLI）")) {
                 Toggle(L("使用 agy：Gemini 聊天室、灰字建議、用量查詢、看板 @agy 自動做事"), isOn: Binding(
@@ -147,7 +188,10 @@ struct ChatPrefsPage: View {
                 ForEach(PermissionMode.Engine.settingOrder, id: \.self) { engine in
                     commanderPermissionPicker(for: engine)
                 }
-                Text(L("選了之後，總指揮用 codenv-todo new／handoff 開的聊天室一開始就是這個模式，等於把放寬權限交給總指揮。總指揮聊天室和你自己開的聊天室不受影響；已存在的聊天室不會改。"))
+                Text(L("總指揮用 codenv-todo new／handoff 開的聊天室，能沿用同引擎舊格時沿用，否則套用這裡的預設。兩種情況都不會比建立者的權限更寬。總指揮聊天室和你自己開的聊天室不受影響；已存在的聊天室不會改。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Stepper(L("其他 Session 總指揮閒置回收 \(p.chiefIdleMinutes) 分鐘"), value: $p.chiefIdleMinutes, in: 1...240)
+                Text(L("不在目前 Session 且未拉出成獨立視窗的總指揮，待命超過此時間才收掉程序（預設 45 分鐘）；目前 Session 的總指揮與獨立視窗不因閒置回收，其他格（含區長）維持 15 分鐘。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section(L("額度衝刺")) {
@@ -193,11 +237,6 @@ struct ChatPrefsPage: View {
                 Section(L("桌寵")) {
                     PetEmbedSettings()
                 }
-            }
-            Section(L("闔蓋")) {
-                Toggle(L("闔蓋時中斷聊天室（保持醒著，30 分鐘後睡眠）"), isOn: $p.lidInterruptOnClose)
-                Text(LidIndicatorSettingsText.explanation)
-                    .font(.caption).foregroundStyle(.secondary)
             }
             Section(L("瀏覽器格子")) {
                 Toggle(L("網頁外掛功能"), isOn: $p.webFeaturesEnabled)
@@ -261,7 +300,8 @@ struct ChatPrefsPage: View {
                 Text(L("每個練習也可以在程式碼區上面的「版面」臨時換。執行完按任意鍵回到程式碼，按著 ⌘、⌥、⌃ 的不算（可以先 ⌘ C 複製）；換畫面和視窗版面會同時收起執行畫面。")).font(.caption).foregroundStyle(.secondary)
             }
             Section(L("對話清單")) {
-                Stepper(value: $p.archiveDays, in: 1...60) { Text(L("幾天沒碰收進封存：\(p.archiveDays) 天")) }
+                Toggle(L("自動封存久沒碰的聊天室"), isOn: $p.autoArchive)
+                Stepper(value: $p.archiveDays, in: 1...60) { Text(L("幾天沒碰收進封存：\(p.archiveDays) 天")) }.disabled(!p.autoArchive)
                 Stepper(value: $p.historyLimit, in: 100...2000, step: 100) { Text(L("打開時先載入：\(p.historyLimit) 則（往上捲再載入更早的）")) }
                 Toggle(L("自動加入正在 tmux／iTerm 裡進行的對話（每 30 秒檢查）"), isOn: $p.autoImportLive)
             }
@@ -512,9 +552,4 @@ struct InterfacePrefs: View {
             Text(L("對話內容、輸入框、側欄、用量欄都跟著這個大小（⌘ = 放大、⌘ - 縮小、⌘ 0 回預設）。下面是終端機（用終端機打開的對話）的字。")).font(.caption).foregroundStyle(.secondary)
         }
     }
-}
-
-/// 設定頁與隔離探針使用同一段說明。
-enum LidIndicatorSettingsText {
-    static let explanation = L("闔上螢幕時，結束 Claude、Codex、Copilot、agy 聊天室的模型程序，並歸還風扇控制、讓 Mac 保持醒著最多 30 分鐘（需要 Battery 小幫手；接外接螢幕也會中斷；本機模型、看板 agy-runs 與脫離的背景程序不會主動停止）。30 分鐘內開蓋且未曾睡眠，會自動送出繼續訊息並附帶排隊訊息（草稿中除外；總指揮成員改彙總一則給總指揮）；若期間偵測到已建立的 SSH／螢幕共享／遠端管理連線（即使連線閒置未操作也算），會暫停 30 分鐘計時，全部斷線後重新計時 30 分鐘。電量低於 20%（未插電）、過熱或逾時（遠端連線期間電量與過熱保護仍生效）會讓 Mac 睡眠，睡過後開蓋改送未完成通知。舊版「做完這一段」與外接閒置選項已移除並由本模式取代；關掉即交回系統預設闔蓋睡眠且不會預擋（關掉時不會有休眠後未完成燈號）。被中斷時沒送出的訊息會暫存在 codenv 的資料夾，送達後刪除。紀錄在 ~/Library/Logs/codenv-lid.log。")
 }

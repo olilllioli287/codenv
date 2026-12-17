@@ -8,7 +8,7 @@ import AppKit
 enum ClaudeEnvs {
     /// 使用者的清單；測試 App 在 --state-dir 裡建立空清單，不讀取真實設定
     static let file: URL = {
-        let real = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/envs")
+        let real = Edition.home.appendingPathComponent(".claude/envs")
         let a = CommandLine.arguments
         guard let i = a.firstIndex(of: "--state-dir"), i + 1 < a.count else { return real }
         let test = URL(fileURLWithPath: a[i + 1]).appendingPathComponent("envs")

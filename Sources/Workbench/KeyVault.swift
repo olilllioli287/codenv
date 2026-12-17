@@ -52,9 +52,16 @@ struct KeyService: Equatable {
 /// 「金鑰」面板的無 UI 流程：便於用假儲存考卷驗證，正式 UI 只把結果佔位字插入輸入框。
 enum KeyVaultPaste {
     static func clean(_ raw: String) -> String { raw.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.map(String.init).joined() }
-    static func save(_ raw: String, service: String, writer: (String, String) -> String? = KeyVault.set) -> (placeholder: String?, error: String?) {
+    static func save(
+        _ raw: String,
+        service: String,
+        exists: (String) -> Bool = { KeyVault.status(service: $0).exists },
+        confirmOverwrite: (String) -> Bool = { _ in false },
+        writer: (String, String) -> String? = KeyVault.set
+    ) -> (placeholder: String?, error: String?) {
         let key = clean(raw)
         guard !key.isEmpty else { return (nil, "金鑰是空的") }
+        if exists(service), !confirmOverwrite(service) { return (nil, nil) }
         if let error = writer(service, key) { return (nil, error) }
         let name = KeyService.find(service)?.name ?? service
         return ("〔金鑰：\(name)，已存〕", nil)
@@ -68,8 +75,9 @@ enum KeyVault {
     /// Only isolated probes may substitute the write sink so synthetic credentials never touch Keychain.
     static var testSetOverride: ((String, String) -> String?)?
     /// state-dir 與其他測試旗標一律使用測試 service；沒有指定安全前綴時每個程序自動產生唯一值。
-    static var prefix: String = prefix(arguments: CommandLine.arguments)
-    static var isTestInstance: Bool { isTestInstance(CommandLine.arguments) }
+    static var prefix: String = ClaudeTestRoots.unitRoot == nil
+        ? prefix(arguments: CommandLine.arguments) : "codenv-test-\(UUID().uuidString.lowercased())-"
+    static var isTestInstance: Bool { ClaudeTestRoots.unitRoot != nil || isTestInstance(CommandLine.arguments) }
 
     static func isTestInstance(_ arguments: [String]) -> Bool {
         if arguments.contains("--state-dir") { return true }
@@ -100,6 +108,7 @@ enum KeyVault {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return "金鑰是空的" }
         if isTestInstance, let testSetOverride { return testSetOverride(service, key) }
+        if ClaudeTestRoots.unitRoot != nil { return "單元測試需提供假寫入器" }
         let data = Data(key.utf8)
         let last4 = String(key.suffix(4))
         var st = SecItemUpdate(base(service) as CFDictionary, [kSecValueData as String: data, kSecAttrComment as String: last4] as CFDictionary)
@@ -115,6 +124,7 @@ enum KeyVault {
 
     /// 讀金鑰本體（鑰匙圈鎖住或要授權時可能跳視窗；項目不在回 nil）
     static func read(service: String) -> String? {
+        if ClaudeTestRoots.unitRoot != nil { return nil }
         var q = base(service)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -144,6 +154,7 @@ enum KeyVault {
     }
     /// 讀金鑰的實作（測試可以換成假的，模擬拒絕、卡住，不用真的跳授權框）
     static var reader: (String) -> (status: Int32, value: String?) = { service in
+        if ClaudeTestRoots.unitRoot != nil { return (errSecItemNotFound, nil) }
         var q = base(service)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -202,6 +213,7 @@ enum KeyVault {
 
     @discardableResult
     static func delete(service: String) -> Bool {
+        if ClaudeTestRoots.unitRoot != nil { return false }
         forget(service)                    // 使刪除前已啟動的讀取失效
         defer { forget(service) }
         let st = SecItemDelete(base(service) as CFDictionary)
@@ -210,6 +222,7 @@ enum KeyVault {
 
     /// 只讀屬性、不讀本體（不會跳授權視窗）：有沒有這個項目、末四碼（註解欄；不是 codenv 寫的項目沒有）
     static func status(service: String) -> (exists: Bool, last4: String?) {
+        if ClaudeTestRoots.unitRoot != nil { return (false, nil) }
         var q = base(service)
         q[kSecReturnAttributes as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -222,6 +235,7 @@ enum KeyVault {
 
     /// 列出所有 <前綴>… 的 api-key 項目的 service（只讀屬性）
     static func allServices() -> [String] {
+        if ClaudeTestRoots.unitRoot != nil { return [] }
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: account,
                                 kSecReturnAttributes as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
         var out: CFTypeRef?

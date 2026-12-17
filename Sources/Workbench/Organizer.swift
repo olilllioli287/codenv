@@ -24,7 +24,7 @@ final class OrganizerModel: ObservableObject {
         sizeScan += 1
         let scan = sizeScan
         // 別家模型（Gemini、ChatGPT、Copilot、本機、Apple）的紀錄不在 Claude 的資料夾：一起量，不然那些聊天室會被當成「空的」，選「空的」全選刪除就刪到有內容的對話
-        let list = store.conversations.map { c in
+        let list = store.conversations.filter { $0.claudeAccountID == nil }.map { c in
             (c.id, [Store.claudeTranscript(c.claudeSession, path: store.workingDirectory(for: c)),
                     AgyBridge.transcript(for: c.claudeSession), CodexBridge.transcript(for: c.claudeSession), CopilotBridge.transcript(for: c.claudeSession),
                     LocalBridge.transcript(for: c.claudeSession), AppleBridge.transcript(for: c.claudeSession)])
@@ -77,7 +77,7 @@ struct OrganizerView: View {
             case "archived": return r.archived
             case "active": return !r.archived
             case "empty":   // 還沒量到的（新開的、剛開視窗）不算空的；瀏覽器格、終端機沒有紀錄檔（大小一定是 0），不是「空對話」，全選刪除會被刪掉
-                return model.sizes[r.id] == 0 && !r.busy && (store.conversation(r.id).map { !$0.isBrowser && $0.terminal != true } ?? false)
+                return model.sizes[r.id] == 0 && !r.busy && (store.conversation(r.id).map { $0.claudeAccountID == nil && !$0.isBrowser && $0.terminal != true } ?? false)
             default:
                 guard let selected = UUID(uuidString: filter), let conversation = store.conversation(r.id),
                       let group = store.groupOf(conversation) else { return false }

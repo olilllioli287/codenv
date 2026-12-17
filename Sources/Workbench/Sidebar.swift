@@ -14,6 +14,9 @@ struct SidebarActions {
     var toggleSidebar: () -> Void = {}
     /// 程式碼學習專區的「新的練習」：選資料夾、在這一組開新聊天室
     var newCodeLab: () -> Void = {}
+    /// 單字學習專區的「新的單字對話」與切進單字區
+    var newVocab: () -> Void = {}
+    var openVocabArea: () -> Void = {}
     var newBrowser: () -> Void = {}
     /// 對話右鍵「換工作資料夾…」（MoveFolder.swift）
     var changeFolder: (UUID) -> Void = { _ in }
@@ -55,25 +58,31 @@ struct SidebarView: View {
     @State private var creatingCommander = false
     @State private var deletingCommander: SessionLayout?
     @State private var commanderRenameText = ""
-    /// 最左邊圖示列選的是哪一區：home＝首頁（各組）、codelab＝程式碼學習專區
-    /// （跟著 store.area：兩區各有自己的 Session／Window，換區由 Store.switchArea 做）
+    @State private var soloModeBlockedAlert: (commander: String, busyTitles: [String])?
+    /// 最左邊圖示列選的是哪一區：home＝首頁（各組）、codelab＝程式碼學習專區、vocab＝單字學習專區
+    /// （跟著 store.area：各區各有自己的 Session／Window，換區由 Store.switchArea 做）
     private var mode: String { store.area }
 
     var body: some View {
         HStack(spacing: 0) {
-            IconRail(mode: Binding(get: { store.area }, set: { store.switchArea($0) }), openSettings: actions.openSettings, toggleCollab: actions.toggleCollab, reportBug: actions.reportBug)
+            IconRail(
+                mode: Binding(
+                    get: { store.area },
+                    set: { target in
+                        if target == Store.vocabArea { actions.openVocabArea() }
+                        else { store.switchArea(target) }
+                    }
+                ),
+                openSettings: actions.openSettings,
+                toggleCollab: actions.toggleCollab,
+                reportBug: actions.reportBug
+            )
             Divider().opacity(0.4)
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    // 兩區標題同一種寫法：短英文、同字級（codelab＝程式碼學習專區；組名本身照舊是「程式碼學習專區」）
-                    Text(mode == "codelab" ? "codelab" : "codenv").font(InterfaceFont.swiftUIFont(size: 20 * s, weight: .semibold))
-                        .lineLimit(1).minimumScaleFactor(0.7)
-                    Spacer()
-                    if mode != "codelab" {
-                        UnattendedModePill()
-                    }
-                    // 收起側欄的按鈕拿掉了：只靠 F3（或選單的 ⌃ ⌘ S）
-                }
+                // 各區標題同一種寫法：短英文、同字級
+                // 收起側欄的按鈕拿掉了：只靠 F3（或選單的 ⌃ ⌘ S）
+                SidebarTitleBar(title: mode == Store.codeLabArea ? "codelab" : mode == Store.vocabArea ? "vocab" : "codenv",
+                                showsPills: mode == "home")
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
                 .padding(.bottom, 10)
@@ -91,11 +100,18 @@ struct SidebarView: View {
                     .help(L("看這版的說明、下載或略過"))
                 }
 
-                if mode == "codelab" {
+                if mode == Store.codeLabArea {
                     SidebarButton(icon: "chevron.left.forwardslash.chevron.right", title: L("新的練習"), action: actions.newCodeLab)
                         .padding(.horizontal, 8)
                         .help(L("開一個新的練習聊天室（程式放 \(Edition.display(Edition.practiceFolder))）：左邊 AI、右邊寫程式和執行"))
                     codeLabList
+                } else if mode == Store.vocabArea {
+                    SidebarButton(icon: "character.book.closed", title: L("新的單字對話"), action: actions.newVocab)
+                        .padding(.horizontal, 8)
+                        .disabled(store.isVocabSaveProtected)
+                        .opacity(store.isVocabSaveProtected ? 0.45 : 1)
+                        .help(store.vocabSaveProtectionMessage ?? L("開一個新的單字學習聊天室：左邊 AI、右邊單字卡"))
+                    vocabList
                 } else if prefs.sidebarMode == "commander" {
                     commanderList
                 } else {
@@ -134,14 +150,13 @@ struct SidebarView: View {
                         if store.projects.isEmpty {
                             Text(L("按 ＋ 選一個資料夾當專案")).font(.callout).foregroundStyle(Color(nsColor: Theme.secondaryTextColor)).padding(.horizontal, 16).padding(.vertical, 4)
                         }
-                        // 程式碼學習專區不算（它放在最左邊的圖示列）：除了它之外沒有別的組時，首頁照樣直接列專案；
-                        // 不然只建了學習專區的人，首頁會整個空掉（專案和對話都看不到）
-                        let labID = store.groups.first(where: { $0.name == Store.codeLabGroupName })?.id
-                        if store.groups.allSatisfy({ $0.id == labID }) {
-                            ForEach(store.projects.filter { $0.groupID == nil || $0.groupID != labID }) { p in projectBlock(p) }
+                        // 獨立圖示列專區（程式碼學習專區、我們建立的單字專區）不算：除了它們之外沒有別的組時，首頁照樣直接列專案
+                        let specialIDs = Set(store.groups.filter { store.isSpecialAreaGroup($0) }.map(\.id))
+                        if store.groups.allSatisfy({ specialIDs.contains($0.id) }) {
+                            ForEach(store.projects.filter { p in p.groupID.map { !specialIDs.contains($0) } ?? true }) { p in projectBlock(p) }
                         } else {
-                            // 程式碼學習專區放在最左邊的圖示列，首頁不列
-                            ForEach(store.topGroups.filter { $0.name != Store.codeLabGroupName }) { g in groupBlock(g, depth: 0) }
+                            // 獨立圖示列專區放在最左邊的圖示列，首頁不列
+                            ForEach(store.topGroups.filter { !store.isSpecialAreaGroup($0) }) { g in groupBlock(g, depth: 0) }
                         }
 
                         let recent = store.recent.filter { prefs.webFeaturesEnabled || !$0.isBrowser }
@@ -209,6 +224,14 @@ struct SidebarView: View {
             }
             Button(L("取消"), role: .cancel) { renamingCommander = nil }
         }
+        .alert(L("目前無法開啟單聊天室模式"), isPresented: Binding(get: { soloModeBlockedAlert != nil }, set: { if !$0 { soloModeBlockedAlert = nil } })) {
+            Button(L("好"), role: .cancel) { soloModeBlockedAlert = nil }
+        } message: {
+            if let info = soloModeBlockedAlert {
+                let list = info.busyTitles.map { "・\($0)" }.joined(separator: "\n")
+                Text(L("底下還有聊天室正在工作中，請等它們結束後再開啟：\n\(list)"))
+            }
+        }
     }
 
     /// 首頁總指揮是 Session，點選時只切版面；讀程序狀態絕不呼叫 pane(for:)。
@@ -222,7 +245,7 @@ struct SidebarView: View {
                             .buttonStyle(.plain).foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
                             .help(L("新增總指揮"))
                             .accessibilityIdentifier("commander-add")))
-                    let commanders = store.sessions.filter { $0.area == nil && $0.groups != nil }
+                    let commanders = store.commanderListSessions
                     if commanders.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(L("尚未建立總指揮")).font(InterfaceFont.swiftUIFont(size: 12 * s)).foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
@@ -232,22 +255,23 @@ struct SidebarView: View {
                             Text(L("想用原本的樹狀清單：設定 → 外觀 → 左欄。")).font(InterfaceFont.swiftUIFont(size: 11 * s)).foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
                         }.padding(12)
                     }
-                    let topGroups = store.topGroups.filter { $0.name != Store.codeLabGroupName }
+                    let topGroups = store.topGroups.filter { !store.isSpecialAreaGroup($0) }
                     let activeIDs = activity.activeIDs
                     ForEach(commanders) { session in
                         let covered = store.conversations(inCommander: session)
                         let chiefInterrupted = session.chief.flatMap { store.conversation($0) }.map { !store.isArchived($0) && $0.interruptedAt != nil } ?? false
                         let interrupted = chiefInterrupted || InterruptedIndicatorPresentation.aggregate(covered, archived: store.isArchived)
+                        let hiddenCount = session.isSoloMode ? store.soloModeHiddenCount(for: session) : 0
                         CommanderRow(name: session.name,
                                      chief: session.chief.flatMap { store.conversation($0)?.title } ?? L("尚未指定總指揮聊天室"),
-                                     count: covered.count, running: commanderIsRunning(covered, activeIDs: activeIDs), working: covered.contains { store.status[$0.id] == .working }, interrupted: interrupted, nameColor: session.nameColor, probeSessionID: session.id, selected: store.currentSession == session.id) {
+                                     count: covered.count, running: commanderIsRunning(covered, activeIDs: activeIDs), working: covered.contains { store.status[$0.id] == .working }, interrupted: interrupted, nameColor: session.nameColor, soloMode: session.isSoloMode, probeSessionID: session.id, selected: store.currentSession == session.id) {
                             store.scope = nil
                             store.selectSession(session.id)
                             if let shown = store.selected { store.clearInterrupted(shown) }
                         }
                         .onDrag { Self.commanderDragItem(session.id) }
                         .modifier(CommanderReorderDrop(target: session.id, store: store))
-                        .help(L("涵蓋 \(covered.count) 段聊天室（含子組與封存）"))
+                        .help(session.isSoloMode ? L("單聊天室模式（實驗中）：已收起 \(hiddenCount) 個聊天室") : L("涵蓋 \(covered.count) 段聊天室（含子組與封存）"))
                         .contextMenu { commanderMenu(session, covered: covered, topGroups: topGroups) }
                     }
                     let others = store.sessions.filter { $0.area == nil && $0.groups == nil }
@@ -297,6 +321,9 @@ struct SidebarView: View {
             Button((session.commanderKind == "single" ? "✓ " : "") + L("單一專案（整個總指揮是一個專案）")) { store.setCommanderKind(session.id, "single") }
             Button((session.commanderKind == "multi" ? "✓ " : "") + L("多個子專案（底下的子群組各是一個專案）")) { store.setCommanderKind(session.id, "multi") }
         }
+        Button((session.isSoloMode ? "✓ " : "") + L("單聊天室模式（實驗）")) {
+            toggleSoloMode(session)
+        }
         Menu(L("換總指揮聊天室")) {
             let chats = covered.filter { Store.isChat($0) }
             if chats.isEmpty { Text(L("沒有對話")) }
@@ -315,6 +342,27 @@ struct SidebarView: View {
                     store.setCommanderGroup(session.id, group: g.id, included: included)
                 }))
             }
+        }
+    }
+
+    private func toggleSoloMode(_ session: SessionLayout) {
+        let wantOn = !session.isSoloMode
+        let result = store.setCommanderSoloMode(session.id, enabled: wantOn, extraBusy: { id in
+            if let pane = workspace.panes[id] as? ChatPane {
+                if pane.session.status != .idle || pane.session.hasUnacknowledgedInput || pane.isBangRunning { return true }
+            }
+            return !SessionActivity.shared.running(id).filter(\.background).isEmpty
+        })
+        switch result {
+        case .blocked(let busyTitles):
+            soloModeBlockedAlert = (session.name, busyTitles)
+        case .changed(_, let chiefID):
+            if let chiefID,
+               let pane = workspace.panes[chiefID] as? ChatPane {
+                pane.session.restartForSettingChangeIfIdle()
+            }
+        case .unchanged, .notCommander:
+            break
         }
     }
 
@@ -371,6 +419,55 @@ struct SidebarView: View {
                     }
                 } else {
                     Button(L("建立程式碼學習專區")) { store.addGroup(named: Store.codeLabGroupName) }
+                        .padding(12)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 16)
+        }
+    }
+
+    /// 單字學習專區：只列這一組的聊天室（比照程式碼學習專區）
+    @ViewBuilder
+    private var vocabList: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                if let notice = store.vocabSaveProtectionMessage {
+                    VocabSaveProtectionNoticeView(message: notice, compact: true)
+                        .padding(.horizontal, 4)
+                        .padding(.top, 6)
+                        .padding(.bottom, 8)
+                }
+                if store.vocabGroup != nil || !store.vocabConversations.isEmpty {
+                    let all = store.vocabConversations.filter { prefs.webFeaturesEnabled || !$0.isBrowser }
+                    let active = all.filter { !store.isArchived($0) }
+                    let archived = showArchived ? all.filter { store.isArchived($0) } : []
+                    sectionHeader(L("單字"), trailing: AnyView(
+                        Button(action: { showArchived.toggle(); appDefaults.set(showArchived, forKey: "sidebarShowArchived") }) {
+                            Image(systemName: showArchived ? "archivebox.fill" : "archivebox")
+                        }
+                        .buttonStyle(.plain).foregroundStyle(showArchived ? Color.accentColor : Color(nsColor: Theme.secondaryTextColor))
+                        .help(showArchived ? L("收起封存的單字對話") : L("顯示封存的單字對話"))))
+                    if active.isEmpty && archived.isEmpty {
+                        Text(L("還沒有單字對話。按上面的「新的單字對話」開一個。"))
+                            .font(InterfaceFont.swiftUIFont(size: 13 * s)).foregroundStyle(Color(nsColor: Theme.secondaryTextColor)).padding(.horizontal, 12).padding(.vertical, 6)
+                    }
+                    ForEach(active) { c in
+                        ConversationRow(title: c.title, selected: store.selected == c.id, indent: false,
+                                        status: store.status[c.id], unread: store.unread.contains(c.id), scheduled: schedules.has(c.id), interruptedAt: c.interruptedAt, compact: true) { store.open(c.id) }
+                            .help(folderHint(c))
+                            .onDrag { Self.dragItem(c.id) }
+                            .modifier(ReorderDrop(target: c.id, store: store))
+                            .contextMenu { conversationMenu(c) }
+                    }
+                    ForEach(archived) { c in
+                        ConversationRow(title: c.title, selected: store.selected == c.id, indent: false, interruptedAt: c.interruptedAt, dimmed: true, compact: true) { store.open(c.id) }
+                            .help(folderHint(c))
+                            .onDrag { Self.dragItem(c.id) }
+                            .contextMenu { conversationMenu(c) }
+                    }
+                } else if !store.isVocabSaveProtected {
+                    Button(L("建立單字學習專區")) { _ = store.ensureVocabGroup() }
                         .padding(12)
                 }
             }
@@ -472,9 +569,10 @@ struct SidebarView: View {
         if !c.isBrowser { Button(L("關於…")) { actions.about(c.id) } }
         if c.terminal != true && !c.isBrowser { Button(schedules.has(c.id) ? L("排程…（有）") : L("排程…")) { actions.schedule(c.id) } }
         if c.terminal != true && !c.isBrowser && NonoSandbox.available { Button((c.sandbox == true ? "✓ " : "") + L("Claude 在沙盒裡跑（nono；! 指令不含）")) { actions.toggleSandbox(c.id) } }
-        if !store.groups.isEmpty {
+        let movableGroups = store.groupTree().filter { !store.isVocabGroup($0.group) }
+        if !movableGroups.isEmpty {
             Menu(L("移到…")) {
-                ForEach(store.groupTree(), id: \.group.id) { t in
+                ForEach(movableGroups, id: \.group.id) { t in
                     Button((store.groupOf(c) == t.group.id ? "✓ " : "") + String(repeating: "　", count: t.depth) + t.group.name) { store.move(c.id, toGroup: t.group.id) }
                 }
             }
@@ -499,7 +597,7 @@ struct SidebarView: View {
 
     @ViewBuilder
     private func groupBlock(_ g: ConvGroup, depth: Int) -> some View {
-        let children = store.childGroups(of: g.id).filter { $0.name != Store.codeLabGroupName }
+        let children = store.childGroups(of: g.id).filter { !store.isSpecialAreaGroup($0) }
         let all = store.conversations(inGroup: g.id).filter { $0.draft != true && (prefs.webFeaturesEnabled || !$0.isBrowser) }   // 草稿只列在「最近項目」
         let active = all.filter { !store.isArchived($0) }
         let allArchived = all.filter { store.isArchived($0) }
@@ -535,7 +633,7 @@ struct SidebarView: View {
                 Button(L("新增一組…")) { groupRenameText = ""; addingParent = nil; addingGroup = true }
                 Button(L("在這一組底下新增子組…")) { groupRenameText = ""; addingParent = g.id; addingGroup = true }
                 Menu(L("放進…")) {
-                    ForEach(store.groupTree().filter { !store.isGroup($0.group.id, within: g.id) && $0.group.name != Store.codeLabGroupName }, id: \.group.id) { t in
+                    ForEach(store.groupTree().filter { !store.isGroup($0.group.id, within: g.id) && !store.isSpecialAreaGroup($0.group) }, id: \.group.id) { t in
                         Button((g.parentID == t.group.id ? "✓ " : "") + String(repeating: "　", count: t.depth) + t.group.name) { store.setGroupParent(g.id, to: t.group.id) }
                     }
                 }
@@ -668,7 +766,7 @@ struct SidebarView: View {
         Button(L("在這個資料夾開新對話")) { store.newConversation(in: p.id) }
         Button(L("在 Finder 中顯示")) { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: p.path) }
         Menu(L("這個資料夾的新對話預設放在…")) {
-            ForEach(store.groupTree(), id: \.group.id) { t in Button((p.groupID == t.group.id ? "✓ " : "") + String(repeating: "　", count: t.depth) + t.group.name) { store.setDefaultGroup(p.id, to: t.group.id) } }
+            ForEach(store.groupTree().filter { !store.isVocabGroup($0.group) }, id: \.group.id) { t in Button((p.groupID == t.group.id ? "✓ " : "") + String(repeating: "　", count: t.depth) + t.group.name) { store.setDefaultGroup(p.id, to: t.group.id) } }
         }
         Divider()
         Button(L("從側欄和 claude 選單清單移除（不會刪資料夾）"), role: .destructive) { actions.removeProject(p.id) }
@@ -759,6 +857,7 @@ struct CommanderRow: View {
     var working = false       // 涵蓋的聊天室有在工作中：綠點呼吸閃爍
     var interrupted = false   // 總指揮自己或任一未封存子聊天室在休眠時被中斷
     var nameColor: String? = nil
+    var soloMode = false
     var probeSessionID: UUID? = nil
     let selected: Bool
     var action: () -> Void
@@ -786,6 +885,21 @@ struct CommanderRow: View {
             Circle()
                 .fill(running ? Color.green : Color(nsColor: Theme.secondaryTextColor).opacity(0.35))
                 .frame(width: 6 * s, height: 6 * s)
+        }
+    }
+
+    @ViewBuilder
+    private var soloBadge: some View {
+        if soloMode {
+            Text(L("單聊"))
+                .font(InterfaceFont.swiftUIFont(size: 9.5 * s, weight: .semibold))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 4.5 * s)
+                .padding(.vertical, 1 * s)
+                .background(Capsule().fill(Color.orange.opacity(0.16)))
+                .lineLimit(1)
+                .fixedSize()
+                .accessibilityIdentifier("commander-solo-badge")
         }
     }
 
@@ -835,6 +949,7 @@ struct CommanderRow: View {
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                                 .background(probeReader { frame in CommanderRowLayoutMetrics(layoutMode: "single-line", nameFrame: frame) })
+                            soloBadge
                             Text(chief)
                                 .font(InterfaceFont.swiftUIFont(size: 11 * s))
                                 .foregroundStyle(Color(nsColor: Theme.secondaryTextColor))
@@ -853,6 +968,7 @@ struct CommanderRow: View {
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                     .background(probeReader { frame in CommanderRowLayoutMetrics(layoutMode: "two-line", nameFrame: frame) })
+                                soloBadge
                                 Spacer(minLength: 4)
                                 if let count { countLabel(count) }
                             }
@@ -968,8 +1084,9 @@ struct IconRail: View {
     var body: some View {
         let boardOn = collab.open || rightPanel.boardShown
         VStack(spacing: 14) {
-            RailIcon(name: "house.fill", help: L("首頁"), active: mode != "codelab") { mode = "home" }
-            RailIcon(name: "chevron.left.forwardslash.chevron.right", help: L("程式碼學習專區：左邊 Claude、右邊寫程式和執行"), active: mode == "codelab") { mode = "codelab" }
+            RailIcon(name: "house.fill", help: L("首頁"), active: mode != Store.codeLabArea && mode != Store.vocabArea) { mode = "home" }
+            RailIcon(name: "chevron.left.forwardslash.chevron.right", help: L("程式碼學習專區：左邊 Claude、右邊寫程式和執行"), active: mode == Store.codeLabArea) { mode = Store.codeLabArea }
+            RailIcon(name: "character.book.closed", help: L("單字學習：左邊 Claude、右邊單字卡"), active: mode == Store.vocabArea) { mode = Store.vocabArea }
             Spacer()
             // 點協作圖示彈出「待你處理」收件匣（完整看板從收件匣右上角進）；有東西時右上角亮數字，0 就不顯示
             RailIcon(name: "bubble.left.and.bubble.right", help: L("待你處理（收件匣）；完整看板在裡面"), active: boardOn || collab.inboxOpen) { collab.inboxOpen.toggle() }
@@ -1288,6 +1405,62 @@ struct ReorderDrop: ViewModifier {
                 if after { store.reorder(id, after: target) } else { store.reorder(id, before: target) }
             }
             return true
+        }
+    }
+}
+
+/// 側欄標題列：標題在左，「人在」與「收工」膠囊在右。
+/// 寬度不夠時依序退讓：標題縮小 → 待機的收工膠囊退成圓點 → 膠囊折到第二行 → 兩顆各佔一行。
+/// 膠囊固定單行，不被壓成直排或「…」。
+struct SidebarTitleBar: View {
+    let title: String
+    let showsPills: Bool
+    /// 預設用全程式共用的；測試放隔離的控制器，不碰正式的人在／無人看管狀態
+    var unattended: UnattendedModeController = .shared
+    @Environment(\.uiScale) private var s
+
+    private func titleText(_ factor: CGFloat = 1) -> some View {
+        Text(title).font(InterfaceFont.swiftUIFont(size: 20 * s * factor, weight: .semibold))
+            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func pills(compact: Bool) -> some View {
+        HStack(spacing: 4) {
+            UnattendedModePill(controller: unattended)
+            ShutdownCapsulePill(compact: compact)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func inline(titleFactor: CGFloat, compact: Bool) -> some View {
+        HStack(spacing: 6) {
+            titleText(titleFactor)
+            Spacer(minLength: 0)
+            pills(compact: compact)
+        }
+    }
+
+    var body: some View {
+        if showsPills {
+            // 由上往下挑第一個放得下的
+            ViewThatFits(in: .horizontal) {
+                inline(titleFactor: 1, compact: false)
+                inline(titleFactor: 0.75, compact: false)
+                inline(titleFactor: 1, compact: true)
+                VStack(alignment: .leading, spacing: 6) { titleText(); pills(compact: false) }
+                VStack(alignment: .leading, spacing: 6) {
+                    titleText()
+                    UnattendedModePill(controller: unattended)
+                    ShutdownCapsulePill()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack {
+                Text(title).font(InterfaceFont.swiftUIFont(size: 20 * s, weight: .semibold))
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                Spacer(minLength: 0)
+            }
         }
     }
 }

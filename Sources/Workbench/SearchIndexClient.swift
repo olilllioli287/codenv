@@ -10,7 +10,7 @@ enum SearchIndexClient {
 
     /// 平常用 codenv 出版時裝的 ~/.local/bin/codenv-todo；測試 App（有 --state-dir）可以用環境變數 CODENV_SEARCH_SCRIPT 指到還沒安裝的新版
     static var script: URL {
-        if CommandLine.arguments.contains("--state-dir"), let o = ProcessInfo.processInfo.environment["CODENV_SEARCH_SCRIPT"] { return URL(fileURLWithPath: o) }
+        if let state = ClaudeTestRoots.state { return state.appendingPathComponent("codenv-todo") }
         return URL(fileURLWithPath: CLITools.path("codenv-todo") ?? Edition.home.appendingPathComponent(".local/bin/codenv-todo").path)
     }
     static var available: Bool { FileManager.default.isExecutableFile(atPath: script.path) && FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") }
@@ -19,7 +19,7 @@ enum SearchIndexClient {
         let a = CommandLine.arguments
         let testMode = a.contains("--state-dir")
         let state = Transcripts.dir.deletingLastPathComponent()
-        var env = ProcessInfo.processInfo.environment
+        var env = testMode ? ["PATH": "/usr/bin:/bin", "CLAUDE_CONFIG_DIR": ClaudeSessions.home.path] : ProcessInfo.processInfo.environment
         env["CODENV_STATE_DIR"] = state.path
         env["CODENV_CLAUDE_HOME"] = testMode && !a.contains("--claude-home") ? state.appendingPathComponent("no-claude-home").path : ClaudeSessions.home.path
         env.removeValue(forKey: "CODENV_COLLAB_FILE")

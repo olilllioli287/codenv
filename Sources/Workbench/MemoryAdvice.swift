@@ -62,29 +62,42 @@ enum MemoryAdvice {
         return text.count > 900 ? String(text.prefix(900)) + "…" : text + "\n詳細：memory-check（指令）"
     }
 
+    private static func sanitize(_ text: String) -> String {
+        // 只遮明確的金鑰與 JWT：交接提議常有 commit 雜湊、長路徑，用預設的高熵遮罩會把要記的內容遮壞
+        OutboxPersistence.scrubbed(PrivateSegments.redact(text))
+    }
+
     /// 交接時模型提議的記憶：只進看板「提議中」。標題短、原話放完成條件，使用者同意前不會有人寫進記憶
-    static func submit(_ proposals: [Handoff.MemoryProposal], from conversationTitle: String) {
-        guard !proposals.isEmpty else { return EventLog.log("記憶整理", "交接：\(conversationTitle) 沒有新的記憶提議") }
+    static func submit(_ proposals: [Handoff.MemoryProposal], from conversationTitle: String, board: CollabBoardModel = .shared) {
+        let room = sanitize(conversationTitle)
+        guard !proposals.isEmpty else { return EventLog.log("記憶整理", "交接：\(room) 沒有新的記憶提議") }
         for p in proposals {
-            var done = "要記的內容：\(p.content)"
-            if !p.source.isEmpty { done += "\n／出處：\(p.source)" }
-            done += "\n來源聊天室：\(conversationTitle)（交接時由模型提議，沒有人驗證過；同意後才寫進記憶檔，不同意就刪掉）"
+            let title = sanitize(p.title)
+            let content = sanitize(p.content)
+            let source = sanitize(p.source)
+            var done = "要記的內容：\(content)"
+            if !source.isEmpty { done += "\n／出處：\(source)" }
+            done += "\n來源聊天室：\(room)（交接時由模型提議，沒有人驗證過；同意後才寫進記憶檔，不同意就刪掉）"
             DispatchQueue.main.async {
-                CollabBoardModel.shared.addMemoryProposal(
-                    title: "記憶：" + p.title, done: done,
+                board.addMemoryProposal(
+                    title: "記憶：" + title, done: done,
                     step: "讀過內容，同意就請 Claude 寫進記憶", by: boardBy, limit: 10)
             }
         }
-        EventLog.log("記憶整理", "交接：\(conversationTitle) 提議 \(proposals.count) 條記憶，已放看板待審")
+        EventLog.log("記憶整理", "交接：\(room) 提議 \(proposals.count) 條記憶，已放看板待審")
     }
 
     /// E4B 額外提出的技能建議一樣只建立看板提議；不提供檔案寫入入口。
-    static func submitReview(_ proposals: [Handoff.MemoryProposal], from conversationTitle: String, category: String) {
+    static func submitReview(_ proposals: [Handoff.MemoryProposal], from conversationTitle: String, category: String, board: CollabBoardModel = .shared) {
+        let room = sanitize(conversationTitle)
         for p in proposals {
-            let title = category == "skill" ? "技能提議：" + p.title : "記憶：" + p.title
+            let cleanTitle = sanitize(p.title)
+            let content = sanitize(p.content)
+            let source = sanitize(p.source)
+            let title = category == "skill" ? "技能提議：" + cleanTitle : "記憶：" + cleanTitle
             let step = category == "skill" ? "審閱技能提議，決定是否採納" : "審閱記憶提議，決定是否採納"
-            CollabBoardModel.shared.addMemoryProposal(title: title,
-                done: "建議內容：\(p.content)\n出處：\(p.source)\n來源聊天室：\(conversationTitle)（E4B 提議，未驗證；請先審閱）",
+            board.addMemoryProposal(title: title,
+                done: "建議內容：\(content)\n出處：\(source)\n來源聊天室：\(room)（E4B 提議，未驗證；請先審閱）",
                 step: step, by: boardBy, limit: 10)
         }
     }

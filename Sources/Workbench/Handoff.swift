@@ -112,7 +112,7 @@ enum Handoff {
     }
 
     /// 寫交接（背景跑，最多 5 分鐘）；回傳交接文字，或失敗的原因
-    static func write(session: UUID, directory: String, model: String?, effort: String?, proposals: (([MemoryProposal]) -> Void)? = nil, _ done: @escaping (Result<String, HandoffError>) -> Void) {
+    static func write(session: UUID, directory: String, model: String?, effort: String?, account: ClaudeEnvironment? = nil, proposals: (([MemoryProposal]) -> Void)? = nil, _ done: @escaping (Result<String, HandoffError>) -> Void) {
         // 交接文字最後可能附「記憶提議」：先拆開，交接內容照舊往下走，提議只交給 proposals（進看板待審），絕不直接寫記憶
         let done: (Result<String, HandoffError>) -> Void = { r in
             if case .success(let raw) = r {
@@ -137,7 +137,15 @@ enum Handoff {
                     "--tools", "", "--output-format", "json"]
         if let model { args += ["--model", model] }
         if let effort { args += ["--effort", effort] }
+        if let account {
+            guard let settings = try? account.protectedSettings(ChatSession.accountSettings()) else {
+                done(.failure(HandoffError("無法驗證交接設定")))
+                return
+            }
+            args += ["--settings", settings]
+        }
         args.append(prompt)
+        let directArgs = args
         let quoted = args.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
         var finished = false
         let finish = { (r: Result<String, HandoffError>) in
@@ -145,7 +153,7 @@ enum Handoff {
         }
         DispatchQueue.global(qos: .userInitiated).async {
             let r: GroupRun
-            do { r = try runGrouped(script: "exec claude \(quoted)", directory: directory, timeout: 300, grace: 3) }
+            do { r = try runGrouped(script: "exec claude \(quoted)", directory: directory, timeout: 300, grace: 3, account: account, arguments: directArgs) }
             catch { return finish(.failure(HandoffError(L("開不了 claude：\(error.localizedDescription)")))) }
             guard let o = try? JSONSerialization.jsonObject(with: r.stdout) as? [String: Any] else {
                 let why = r.timedOut ? L("超過 5 分鐘還沒寫完") : r.stderr.split(separator: "\n").last.map(String.init) ?? L("沒有回應")
@@ -161,14 +169,22 @@ enum Handoff {
 
     /// 跑 `zsh -l -c script`（阻塞，呼叫端放背景）：自己的程序群組（perl setsid，跟 Bang 一樣），逾時先對整群送 SIGTERM，
     /// 過 grace 秒還在就整群 SIGKILL——只殺單一 pid 的話，握著 stdout 的孫程序會讓 readDataToEndOfFile 永遠不結束
-    static func runGrouped(script: String, directory: String, timeout: TimeInterval, grace: TimeInterval) throws -> GroupRun {
+    static func runGrouped(script: String, directory: String, timeout: TimeInterval, grace: TimeInterval, account: ClaudeEnvironment? = nil, arguments: [String] = []) throws -> GroupRun {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        p.arguments = ["-e", "use POSIX (); POSIX::setsid(); exec {$ARGV[0]} @ARGV or die \"exec: $!\"", "/bin/zsh", "-l", "-c", script]
+        let group = ["-e", "use POSIX (); POSIX::setsid(); exec {$ARGV[0]} @ARGV or die \"exec: $!\""]
+        p.arguments = group + ["/bin/zsh", "-l", "-c", script]
         p.currentDirectoryURL = URL(fileURLWithPath: directory)
         var env: [String: String] = [:]
         for kv in Workspace.environment() {
             if let i = kv.firstIndex(of: "=") { env[String(kv[..<i])] = String(kv[kv.index(after: i)...]) }
+        }
+        if let account {
+            p.arguments = group + [account.executable] + arguments
+            env = account.variables
+        } else if ClaudeEnvironment.testing && !arguments.isEmpty {
+            guard let cli = ClaudeEnvironment.cli else { throw ClaudeBlock("缺少測試 CLI") }
+            p.arguments = group + [cli] + arguments
         }
         p.environment = env
         let out = Pipe(), err = Pipe()

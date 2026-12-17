@@ -442,7 +442,20 @@ final class LocalBridge {
     }
 
     static func info(_ model: String, in candidates: [Model]) -> Model {
-        models.first(where: { $0.id == model })
+        if ExternalModelServer.isExternalModelID(model) {
+            return Model(
+                id: model,
+                name: ExternalModelServer.shortDisplayName(rawID: ExternalModelServer.rawModelID(from: model)),
+                gb: 0,
+                think: .qwen,
+                temperature: 0.7,
+                tools: true,
+                vision: false,
+                engine: .mlxLM,
+                maxTokens: nil
+            )
+        }
+        return models.first(where: { $0.id == model })
             ?? candidates.first(where: { $0.id == model })
             ?? defaultInfo(for: model)
     }
@@ -559,49 +572,378 @@ final class LocalBridge {
     let directory: String
     let transcriptURL: URL
     let model: String
+    var isExternal: Bool { ExternalModelServer.isExternalModelID(model) }
     var mode: String?
     var effort: String?
     /// 交給畫面的事件（Claude 格式）
     var emit: (([String: Any]) -> Void)?
     /// 聊天室現在的名字（每次組系統提示時問，改名下一輪就生效）
     var chatName: (() -> String?)?
+    /// 可注入（供單元測試驗證外部模型不呼叫 mlx 的 LocalServer.ensure）
+    var ensureLocalServer: (String, @escaping (String?) -> Void) -> Void = { LocalServer.shared.ensure($0, $1) }
+    /// 可注入（供單元測試驗證外部伺服器自動啟動與取消等待）
+    var ensureExternalServer: (@escaping () -> Void, @escaping (String?) -> Void) -> ExternalServerLauncher.WaiterToken = { onStarting, done in
+        ExternalServerLauncher.shared.ensureRunning(onStarting: onStarting, done: done)
+    }
+    var cancelExternalServerWaiter: (ExternalServerLauncher.WaiterToken) -> Void = { token in
+        ExternalServerLauncher.shared.cancelWaiter(token)
+    }
+    /// 可注入（供單元測試提供外部伺服器位址）
+    var externalBaseURLProvider: () -> URL? = { ExternalModelServer.shared.validatedBaseURL }
+    /// 可注入（供單元測試不開真實網路直接餵 SSE 事件）
+    var sseFactory: ((URLRequest, Bool, @escaping ([String: Any]) -> Void, @escaping (String?) -> Void) -> SSE?)?
+    /// 可注入（供單元測試指定假使用者層 settings.json，不讀真實 ~/.claude/settings.json）
+    var toolGateUserSettingsPath: String?
+    /// 可注入（預設 true；是否合併專案層 <cwd>/.claude/settings*.json 的 permissions.deny）
+    var toolGateIncludeProjectSettings: Bool = true
+    /// 可注入（供單元測試覆寫 hook 環境變數）
+    var toolGateEnvironmentProvider: (() -> [String: String])?
+    /// 可注入（供單元測試縮短 SIGTERM→SIGKILL 寬限時間）
+    var toolGateKillGraceForTest: TimeInterval?
+    /// 可注入（供單元測試強制走非同步背景閘門路徑）
+    var forceAsyncToolGateForTest: Bool = false
+    var storedMessagesForTest: [[String: Any]] { messages }
+    var alwaysAllowedToolsForTest: Set<String> { always }
     private func nameLine() -> String {
         guard let n = chatName?()?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty else { return "" }
         return "\n這段對話的聊天室名稱目前是「\(n)」（使用者在側欄看到的名字）。被問到聊天室名稱就直接回這個，不要依對話內容編。"
     }
 
     private var messages: [[String: Any]] = []          // 送給模型的整段對話（OpenAI 格式，不含系統提示）
+    /// 只撤回還在排隊的訊息。出列後由引擎接手。
+    func removeQueuedMessage(id: String) -> Bool {
+        let id = id.lowercased()
+        guard let index = queue.firstIndex(where: { $0.uuid == id }) else { return false }
+        queue.remove(at: index)
+        steeringIDs.removeAll { $0 == id }
+        return true
+    }
+
+    #if DEBUG
+    private var sendForTest: ((String) -> Void)?
+    var queuedMessageIDsForTest: [String] { queue.map(\.uuid) }
+
+    func beginBusyTurnForTest(_ send: @escaping (String) -> Void) {
+        busy = true
+        sendForTest = send
+    }
+
+    func finishBusyTurnForTest() {
+        busy = false
+        next()
+    }
+    #endif
+
     private var queue: [(uuid: String, text: String, msg: [String: Any])] = []   // msg：輪到它時才記進紀錄（排隊時記會插在上一則回覆前面）
     private var steeringIDs: [String] = []              // ⌃ Enter 訊息在工具批次結束時優先插入
     private var busy = false
     private var turn = 0                                // 每輪加一：停止之後晚到的回呼看這個丟掉
     private var rounds = 0
+    private var toolLoop = LocalToolLoop()
+    private var toolNotes: [Int: String] = [:]
     private var sse: SSE?
     private var shell: Process?
+    private var activeGateHandle: LocalToolGate.CancellationHandle?
     private var calls: [(id: String, name: String, args: String)] = []   // 這次回覆要的工具，一個一個做
-    private var approvals: [String: (id: String, name: String, input: [String: Any])] = [:]
+    private var approvals: [String: (id: String, name: String, input: [String: Any], initialResolvedPath: String?, identity: FileIdentity?, hooks: [LocalToolGate.HookSpec])] = [:]
     private var always: Set<String> = []                // 選了「永遠允許」的工具
     private var open: (id: String, kind: String, text: String)?
+    private var openParagraphBuffer = ""
     private var usage: [String: Any]?
     private var started = Date()
     private var lastTokens = 0                          // 上一輪結束時上下文多大（超過門檻就先壓縮，LocalCompact.swift）
+    private var originalPromptTokens = 0
+    var summarizeForCompact = LocalCompact.summarize
     private var compacting = false
     private var retryAttempts = 0
     private var retryWorkItem: DispatchWorkItem?
     private var retryGeneration = 0
+    private var externalWaiterToken: ExternalServerLauncher.WaiterToken?
     private static let truncatedToolError = L("模型輸出被長度上限截斷，為了安全沒有執行這個工具，請重新輸出完整指令")
+
+    /// 外部模型通用思考段解析器：同時支援 delta 的 reasoning_content／reasoning 與 content 開頭的 `<think>…</think>`（含跨 chunk 切斷）。
+    struct ThinkStreamParser {
+        private enum State { case leading, inThink, passthrough }
+        private static let openTag = "<think>"
+        private static let closeTag = "</think>"
+
+        private var state: State = .leading
+        private var buffer = ""
+        private var trimLeadingNewlinesNext = false
+
+        mutating func feedContent(_ s: String, emit: (_ kind: String, _ text: String) -> Void) {
+            guard !s.isEmpty else { return }
+            switch state {
+            case .leading:
+                buffer += s
+                let trimmedStart = buffer.drop(while: { $0.isWhitespace || $0.isNewline })
+                if trimmedStart.isEmpty { return }
+                if trimmedStart.hasPrefix(Self.openTag) {
+                    state = .inThink
+                    let afterOpen = String(trimmedStart.dropFirst(Self.openTag.count))
+                    buffer = ""
+                    if !afterOpen.isEmpty {
+                        feedInThink(afterOpen, emit: emit)
+                    }
+                } else if Self.openTag.hasPrefix(String(trimmedStart)) {
+                    return
+                } else {
+                    state = .passthrough
+                    let out = buffer
+                    buffer = ""
+                    emit("text", out)
+                }
+            case .inThink:
+                feedInThink(s, emit: emit)
+            case .passthrough:
+                if trimLeadingNewlinesNext {
+                    let trimmed = String(s.drop(while: { $0 == "\n" || $0 == "\r" }))
+                    if !trimmed.isEmpty {
+                        trimLeadingNewlinesNext = false
+                        emit("text", trimmed)
+                    }
+                } else {
+                    emit("text", s)
+                }
+            }
+        }
+
+        private mutating func feedInThink(_ s: String, emit: (_ kind: String, _ text: String) -> Void) {
+            buffer += s
+            if let range = buffer.range(of: Self.closeTag) {
+                let thought = String(buffer[..<range.lowerBound])
+                let rest = String(buffer[range.upperBound...])
+                buffer = ""
+                state = .passthrough
+                if !thought.isEmpty {
+                    emit("thinking", thought)
+                }
+                let trimmedRest = String(rest.drop(while: { $0 == "\n" || $0 == "\r" }))
+                if !trimmedRest.isEmpty {
+                    trimLeadingNewlinesNext = false
+                    emit("text", trimmedRest)
+                } else {
+                    trimLeadingNewlinesNext = true
+                }
+            } else {
+                let keep = Self.closeTag.count - 1
+                if buffer.count > keep {
+                    let flushCount = buffer.count - keep
+                    let idx = buffer.index(buffer.startIndex, offsetBy: flushCount)
+                    let flush = String(buffer[..<idx])
+                    buffer = String(buffer[idx...])
+                    emit("thinking", flush)
+                }
+            }
+        }
+
+        mutating func finish(emit: (_ kind: String, _ text: String) -> Void) {
+            guard !buffer.isEmpty else { return }
+            let remaining = buffer
+            buffer = ""
+            switch state {
+            case .leading, .passthrough:
+                emit("text", remaining)
+            case .inThink:
+                emit("thinking", remaining)
+            }
+        }
+    }
+
+    /// 外部模型思考段重複偵測：每累積 checkInterval 字檢查一次，在尾端 maxTailLength 字內找最後 windowLength 字的不重疊出現次數。
+    struct ThinkRepetitionGuard {
+        static let checkInterval = 100
+        static let maxTailLength = 6000
+        static let windowLength = 80
+        static let minUniqueCharacters = 20
+        static let repeatThreshold = 3
+        static let fencedRepeatThreshold = 6
+        /// 短週期循環：4～20 字的片段連續重複這麼多次就中止（不受 minUniqueCharacters 排除；程式碼圍欄內放寬）
+        static let shortPeriodRange = 4...20
+        static let shortPeriodRepeats = 8
+        static let fencedShortPeriodRepeats = 30
+
+        private var tail = ""
+        private var tailCount = 0
+        private var sinceLastCheck = 0
+        private var inCodeFence = false
+        private var trailingBackticks = 0
+        private var atLineStart = true
+        private(set) var triggered = false
+
+        @discardableResult
+        mutating func feed(_ piece: String) -> Bool {
+            if triggered { return true }
+            guard !piece.isEmpty else { return false }
+
+            updateCodeFenceState(with: piece)
+            tail += piece
+            tailCount += piece.count
+            if tailCount > Self.maxTailLength {
+                tail.removeFirst(tailCount - Self.maxTailLength)
+                tailCount = Self.maxTailLength
+            }
+
+            sinceLastCheck += piece.count
+            guard sinceLastCheck >= Self.checkInterval else { return false }
+            sinceLastCheck %= Self.checkInterval
+
+            // 程式碼圍欄內本來就可能有重複行：門檻拉高到 6 次（仍擋得住真正的無限迴圈）
+            if isRepeating(threshold: inCodeFence ? Self.fencedRepeatThreshold : Self.repeatThreshold)
+                || isShortPeriodLoop(repeats: inCodeFence ? Self.fencedShortPeriodRepeats : Self.shortPeriodRepeats) {
+                triggered = true
+                return true
+            }
+            return false
+        }
+
+        /// 尾端是不是「同一個 4～20 字片段連續重複 repeats 次」（例如「後告訴我後確認後繼續」一直接下去）。
+        /// 片段本身至少要有 3 種不同的字，且最小週期不得小於 4（單一字元的長條，如 ------、====、空白，不算循環）。
+        private func isShortPeriodLoop(repeats: Int) -> Bool {
+            let chars = Array(tail.suffix(Self.shortPeriodRange.upperBound * repeats))
+            for period in Self.shortPeriodRange {
+                let need = period * repeats
+                guard chars.count >= need else { break }
+                let region = chars[(chars.count - need)...]
+                let unit = Array(region.suffix(period))
+                // 片段要有至少 3 種不同的「字母／漢字」：純標點、數字、空白的重複（0.0, 0.0, … 或表格 | --- | --- |）是正常內容
+                guard Set(unit.filter { $0.isLetter }).count >= 3 else { continue }
+                var matches = true
+                var i = region.startIndex
+                while i < region.endIndex {
+                    if chars[i] != unit[(i - region.startIndex) % period] { matches = false; break }
+                    i += 1
+                }
+                guard matches else { continue }
+                // 最小週期 < 4（例如 abababab…）的長串不算：以 1～3 的週期檢查整段
+                var smallPeriod = false
+                for q in 1..<4 where region.count > q {
+                    var allSame = true
+                    var j = region.startIndex + q
+                    while j < region.endIndex {
+                        if chars[j] != chars[j - q] { allSame = false; break }
+                        j += 1
+                    }
+                    if allSame { smallPeriod = true; break }
+                }
+                if !smallPeriod { return true }
+            }
+            return false
+        }
+
+        /// 只有「行首（允許前面有空白）」的連續三個反引號才算圍欄開關；行中提到 ``` 的說明文字不算，
+        /// 避免一個孤立的 ``` 讓圍欄狀態卡在 true 而讓偵測永遠失效。
+        private mutating func updateCodeFenceState(with piece: String) {
+            for ch in piece {
+                if ch == "\n" {
+                    atLineStart = true
+                    trailingBackticks = 0
+                } else if ch == "`" {
+                    if atLineStart || trailingBackticks > 0 {
+                        trailingBackticks += 1
+                        if trailingBackticks == 3 {
+                            inCodeFence.toggle()
+                            atLineStart = false
+                        }
+                    }
+                } else if ch == " " || ch == "\t" {
+                    if trailingBackticks == 0 { /* 行首縮排，維持 atLineStart */ } else { trailingBackticks = 0; atLineStart = false }
+                } else {
+                    trailingBackticks = 0
+                    atLineStart = false
+                }
+            }
+        }
+
+        private func isRepeating(threshold: Int) -> Bool {
+            guard tailCount >= Self.windowLength * threshold else { return false }
+            let window = String(tail.suffix(Self.windowLength))
+            guard Set(window).count >= Self.minUniqueCharacters else { return false }
+
+            var count = 0
+            var searchStart = tail.startIndex
+            while let range = tail.range(of: window, options: .literal, range: searchStart..<tail.endIndex) {
+                count += 1
+                if count >= threshold { return true }
+                searchStart = range.upperBound
+            }
+            return false
+        }
+    }
+
+    /// 外部 Qwen 模型官方建議取樣參數（內建 mlx 模型不套用）。
+    static func externalSamplingParams(thinking: Bool) -> [String: Any] {
+        if thinking {
+            return [
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "top_k": 20,
+                "presence_penalty": 1.5,
+                "frequency_penalty": 0.1,   // 次數越多扣越重，從模型端壓住無限循環（presence 只扣一次）；0.1 實測不影響重複性的程式碼
+            ]
+        } else {
+            return [
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "top_k": 20,
+                "presence_penalty": 1.5,
+                "frequency_penalty": 0.1,   // 次數越多扣越重，從模型端壓住無限循環（presence 只扣一次）；0.1 實測不影響重複性的程式碼
+            ]
+        }
+    }
+
+    /// 外部 Qwen 繁體偏好的 logit_bias（toolchain/qwenlocal/gen-zhtw-bias.py 產生：繁體 token 加分、簡體 token 扣分，key 是 token id 字串）。
+    /// 檔案不存在或壞掉就回 nil（不附 logit_bias，照原樣送）；依檔案修改時間快取，不每次重讀 400KB。
+    static let zhtwLogitBiasDefaultPath = NSHomeDirectory() + "/.local/share/qwenlocal/zhtw-logit-bias.json"
+    private static let zhtwBiasLock = NSLock()
+    private static var zhtwBiasCache: (path: String, mtime: Date, value: [String: Double])?
+    /// 測試掛鉤（僅帶 --state-dir 的實例與單元測試）：改用指定路徑，避免單元測試讀到使用者真的那份。
+    static var testLogitBiasPath: String? = {
+        let a = CommandLine.arguments
+        guard a.contains("--state-dir"), let i = a.firstIndex(of: "--zhtw-bias-file"), i + 1 < a.count else { return nil }
+        return a[i + 1]
+    }()
+    static func externalLogitBias(
+        path: String? = nil,
+        defaultPath: String = zhtwLogitBiasDefaultPath,
+        arguments: [String] = CommandLine.arguments,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isTestProcess: Bool = NSClassFromString("XCTestCase") != nil
+    ) -> [String: Double]? {
+        if path == nil {
+            if arguments.contains("--state-dir") { return nil }
+            if (environment["XCTestConfigurationFilePath"] != nil || isTestProcess), testLogitBiasPath == nil {
+                return nil
+            }
+        }
+        let p = path ?? defaultPath
+        guard let mtime = (try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date else { return nil }
+        zhtwBiasLock.lock()
+        defer { zhtwBiasLock.unlock() }
+        if let c = zhtwBiasCache, c.path == p, c.mtime == mtime { return c.value.isEmpty ? nil : c.value }
+        var result: [String: Double] = [:]
+        if let data = FileManager.default.contents(atPath: p),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (k, v) in obj {
+                guard Int(k) != nil, let n = (v as? NSNumber)?.doubleValue, n.isFinite, abs(n) <= 100 else { continue }
+                result[k] = n
+            }
+        }
+        zhtwBiasCache = (p, mtime, result)
+        return result.isEmpty ? nil : result
+    }
 
     static func shouldRejectToolBatch(finishReason: String?, toolCount: Int) -> Bool {
         guard toolCount > 0, let reason = finishReason?.lowercased() else { return false }
         return ["length", "max_tokens", "max_output_tokens", "max_tokens_reached", "token_limit"].contains(reason)
     }
 
-    init(session: UUID, directory: String, model: String) {
+    init(session: UUID, directory: String, model: String, transcriptURL: URL? = nil) {
         self.session = session
         self.directory = directory
         self.model = model
-        transcriptURL = Self.transcript(for: session)
-        messages = Self.rebuild(transcriptURL, vision: Self.info(model).vision)
+        self.transcriptURL = transcriptURL ?? Self.transcript(for: session)
+        messages = Self.rebuild(self.transcriptURL, vision: Self.info(model).vision)
     }
 
     // MARK: 送進去
@@ -626,8 +968,13 @@ final class LocalBridge {
                   let a = approvals.removeValue(forKey: rid) else { return }
             let ans = r["response"] as? [String: Any] ?? [:]
             if ans["behavior"] as? String == "allow" {
+                // 等待確認期間可能已切換到 plan 模式：核准時立即重檢，plan 不得寫或跑指令
+                if a.name != "Read", mode == "plan" {
+                    finishTool(a.id, "規劃模式不能改東西", error: true, toModel: "Plan mode: you may only read files. Describe the plan instead.")
+                    return
+                }
                 if ans["updatedPermissions"] != nil { always.insert(a.name) }
-                run(a.id, a.name, a.input)
+                recheckGateAndRunApproved(a)
             } else {
                 denied(a.id)
             }
@@ -641,7 +988,13 @@ final class LocalBridge {
         guard busy, !compacting else { return }   // 壓縮中按停止：等 Claude 整理完（最多幾分鐘），不中斷
         cancelRetry()
         retryAttempts = 0
+        if let token = externalWaiterToken {
+            externalWaiterToken = nil
+            cancelExternalServerWaiter(token)
+        }
         turn += 1
+        activeGateHandle?.cancel()
+        activeGateHandle = nil
         sse?.cancel(); sse = nil
         if shell?.isRunning == true { shell?.terminate() }
         shell = nil
@@ -671,7 +1024,14 @@ final class LocalBridge {
 
     /// 格子關掉：停下來，不再送事件
     func close() {
-        if busy { turn += 1; sse?.cancel(); if shell?.isRunning == true { shell?.terminate() }; if !compacting { LocalServer.shared.end() } }      // 壓縮中已經交還過使用名額（done 先 end 才進 compact），再扣一次會把別的聊天室的模型關掉
+        if let token = externalWaiterToken {
+            externalWaiterToken = nil
+            cancelExternalServerWaiter(token)
+        }
+        activeGateHandle?.cancel()
+        activeGateHandle = nil
+        if busy { turn += 1; sse?.cancel(); if shell?.isRunning == true { shell?.terminate() }; if !compacting, !isExternal { LocalServer.shared.end() } }      // 壓縮中已經交還過使用名額（done 先 end 才進 compact），再扣一次會把別的聊天室的模型關掉
+        approvals.removeAll()
         queue.removeAll()
         steeringIDs.removeAll()
         cancelRetry()
@@ -682,12 +1042,16 @@ final class LocalBridge {
         guard !busy, !queue.isEmpty else { return }
         retryAttempts = 0
         let q = queue.removeFirst()
+        #if DEBUG
+        if let sendForTest { sendForTest(q.uuid); return }
+        #endif
         steeringIDs.removeAll { $0 == q.uuid }
         record(["type": "user", "message": q.msg])
         busy = true
         started = Date()
         rounds = 0
-        LocalServer.shared.begin()
+        toolLoop = LocalToolLoop()
+        if !isExternal { LocalServer.shared.begin() }
         emit?(["type": "user", "isReplay": true, "uuid": q.uuid, "message": ["role": "user", "content": []]])
         messages.append(["role": "user", "content": Self.content(q.msg, vision: Self.info(model).vision)])
         ask()
@@ -696,7 +1060,7 @@ final class LocalBridge {
     private func done() {
         busy = false
         cancelRetry()
-        LocalServer.shared.end()
+        if !isExternal { LocalServer.shared.end() }
         if lastTokens >= LocalCompact.threshold(model: model), messages.count > 2 { compact() } else { next() }
     }
 
@@ -709,6 +1073,7 @@ final class LocalBridge {
             let q = queue.remove(at: index)
             record(["type": "user", "message": q.msg])
             emit?(["type": "user", "isReplay": true, "uuid": q.uuid, "message": ["role": "user", "content": []]])
+            toolLoop = LocalToolLoop()
             messages.append(["role": "user", "content": Self.content(q.msg, vision: Self.info(model).vision)])
             return true
         }
@@ -744,13 +1109,14 @@ final class LocalBridge {
         let pre = lastTokens
         let t = turn
         emit?(["type": "system", "subtype": "status", "status": "compacting"])
-        LocalCompact.summarize(messages, model: Self.name(model)) { [weak self] summary, err in
+        summarizeForCompact(messages, Self.name(model)) { [weak self] summary, err in
             guard let self else { return }
             self.compacting = false
             self.busy = false
             guard self.turn == t else { return }      // 壓縮的時候這格被關了（close 會把 turn 加一）：不要再接著做佇列裡的訊息和工具
             if let summary {
                 let note = LocalCompact.summaryMessage(summary)
+                self.toolNotes.removeAll()
                 self.messages = [["role": "user", "content": note], ["role": "assistant", "content": LocalCompact.ack]]
                 let meta: [String: Any] = ["trigger": "auto", "pre_tokens": pre, "post_tokens": LocalCompact.estimateTokens(note), "summarized_by": "claude-" + (LocalCompact.claudeModel(Prefs.shared.localCompactModel) ?? "haiku")]
                 self.record(["type": "system", "subtype": "compact_boundary", "compact_metadata": meta])
@@ -789,8 +1155,34 @@ final class LocalBridge {
     private func ask() {
         rounds += 1
         guard rounds <= 40 else { fail(L("本機模型這一輪叫了太多次工具，先停在這裡")); return }
+        if isExternal {
+            let t = turn
+            var finished = false
+            var assignedToken: ExternalServerLauncher.WaiterToken?
+            let token = ensureExternalServer({ [weak self] in
+                guard let self, self.turn == t else { return }
+                self.emit?(["type": "system", "subtype": "status", "status": "external_starting", "message": L("Qwen 啟動中…")])
+            }, { [weak self] err in
+                finished = true
+                guard let self else { return }
+                if let tok = assignedToken, self.externalWaiterToken == tok {
+                    self.externalWaiterToken = nil
+                }
+                guard self.turn == t else { return }
+                if let err {
+                    self.fail(L("Qwen 啟動失敗：\(err)。訊息已在紀錄裡，請稍後再送一次"))
+                    return
+                }
+                self.request()
+            })
+            assignedToken = token
+            if !finished, self.turn == t, self.busy {
+                externalWaiterToken = token
+            }
+            return
+        }
         let t = turn
-        LocalServer.shared.ensure(model) { [weak self] err in
+        ensureLocalServer(model) { [weak self] err in
             guard let self, self.turn == t else { return }
             if let err { self.fail(err); return }
             self.request()
@@ -799,13 +1191,28 @@ final class LocalBridge {
 
     private func request() {
         let m = Self.info(model)
+        let external = isExternal
+        let endpointURL: URL
+        if external {
+            guard let extBase = externalBaseURLProvider() else {
+                fail(L("外部伺服器位址不合規定（只允許本機 http://127.0.0.1、localhost 或 ::1）"))
+                return
+            }
+            endpointURL = extBase.appendingPathComponent("chat").appendingPathComponent("completions")
+        } else {
+            endpointURL = URL(string: LocalServer.shared.base + "/v1/chat/completions")!
+        }
         // 這個模型認得的強度（從別的模型帶來的 xhigh 之類就用它的預設）
         let level = effort.flatMap { Self.levels(model).contains($0) ? $0 : nil } ?? Self.defaultLevel(model)
+        let wireModel = external
+            ? ExternalModelServer.rawModelID(from: model)
+            : (m.engine == .omlx ? LocalModelDiscovery.modelIDForOmlx(model) : model)
+        let system = ["role": "system", "content": systemPrompt()]
         var body: [String: Any] = [
-            "model": m.engine == .omlx ? LocalModelDiscovery.modelIDForOmlx(model) : model,
+            "model": wireModel,
             "stream": true, "stream_options": ["include_usage": true], "max_tokens": max(8192, m.maxTokens ?? 8192),
             "temperature": m.temperature,
-            "messages": [["role": "system", "content": systemPrompt()]] + messages,
+            "messages": [system],
         ]
         switch m.think {
         case .lfm:
@@ -815,15 +1222,48 @@ final class LocalBridge {
             body["chat_template_kwargs"] = ["enable_thinking": level == "high"]
             // mlx_vlm 的伺服器不看 chat_template_kwargs，要寫在最外層，避免模型忽略關閉思考的設定。
             if m.vision { body["enable_thinking"] = level == "high" }
+            if external {
+                for (key, value) in Self.externalSamplingParams(thinking: level == "high") {
+                    body[key] = value
+                }
+                if ExternalModelServer.rawModelID(from: model).lowercased().hasPrefix("qwen4"),
+                   let bias = Self.externalLogitBias(path: Self.testLogitBiasPath) {
+                    body["logit_bias"] = bias
+                }
+            }
         case .harmony: body["chat_template_kwargs"] = ["reasoning_effort": level ?? "low"]
         default: break
         }
-        if m.tools { body["tools"] = Self.toolSpecs(plan: mode == "plan") }
-        var r = URLRequest(url: URL(string: LocalServer.shared.base + "/v1/chat/completions")!)
+        if m.tools { body["tools"] = Self.toolSpecs(plan: mode == "plan", external: external) }
+        originalPromptTokens = 0
+        var history = messages
+        if m.tools {
+            let window = LocalCompact.contextWindow(model) ?? 32_768
+            // 只有提示與工具規格進入上下文，logit_bias 等取樣選項不計入。
+            let specs = body["tools"] as? [[String: Any]] ?? []
+            let overhead = LocalToolContext.cost([system] + specs)
+            let maxOutput = max(8192, m.maxTokens ?? 8192)
+            let reserve = min(maxOutput, window / 3)
+            let budget = window - reserve - overhead - 64
+            let originalCost = LocalToolContext.cost(messages)
+            guard budget > 0, let fitted = LocalToolContext.fit(messages, budget: budget, notes: toolNotes, originalCost: originalCost) else {
+                fail(L("本機模型的上下文放不下目前需求與最近的工具結果，已停止這一輪。"))
+                return
+            }
+            history = fitted
+            originalPromptTokens = overhead + originalCost
+            if reserve < maxOutput {
+                let used = LocalToolContext.cost(history)
+                body["max_tokens"] = min(maxOutput, window - overhead - 64 - used)
+            }
+        }
+        body["messages"] = [system] + history
+        var r = URLRequest(url: endpointURL)
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        r.timeoutInterval = 600   // 第一次要把模型讀進記憶體
+        // 外部串流改以 180 秒當無資料閒置時限（總時限由 makeStreamingURLSessionConfiguration 放寬至 24 小時）；內建維持 600 秒（首次讀模型進記憶體）
+        r.timeoutInterval = external ? 300 : 600   // 外部：閒置 300 秒（長上下文 prefill 期間不會有任何資料）
         usage = nil
         var pending: [Int: (id: String, name: String, args: String)] = [:]
         var finishReason: String?
@@ -833,6 +1273,28 @@ final class LocalBridge {
         // LFM 放行之後還是可能吐 </think>，而且會被切在兩段之間（"</thi" + "nk>"）：結尾可能是半個標記的先留著，跟下一段接起來再刪
         var carry = ""
         let tag = "</think>"
+        let t = turn
+        var externalThinkParser = ThinkStreamParser()
+        var repetitionGuard = ThinkRepetitionGuard()
+        var textRepetitionGuard = ThinkRepetitionGuard()
+        func abortOnRepetition() {
+            self.turn += 1
+            self.sse?.cancel()
+            self.sse = nil
+            self.fail(L("Qwen 陷入重複，已停止；可以換個說法再問一次"))
+        }
+        func feedText(_ text: String) {
+            self.chunk("text", text)
+            if external, textRepetitionGuard.feed(text) {
+                abortOnRepetition()
+            }
+        }
+        func feedThinking(_ text: String) {
+            self.chunk("thinking", text)
+            if external, repetitionGuard.feed(text) {
+                abortOnRepetition()
+            }
+        }
         func flushCarry() { if !carry.isEmpty { chunk("text", carry); carry = "" } }
         func release() {
             guard !decided else { return }
@@ -840,6 +1302,19 @@ final class LocalBridge {
             chunk("text", held.trimmingCharacters(in: .newlines))
         }
         func content(_ s: String) {
+            if external {
+                externalThinkParser.feedContent(s) { kind, text in
+                    guard self.turn == t else { return }
+                    if kind == "thinking" {
+                        feedThinking(text)
+                    } else if kind == "text" {
+                        feedText(text)
+                    } else {
+                        self.chunk(kind, text)
+                    }
+                }
+                return
+            }
             if decided {
                 guard m.think == .lfm else { chunk("text", s); return }
                 let t = (carry + s).replacingOccurrences(of: tag, with: "")
@@ -856,27 +1331,33 @@ final class LocalBridge {
                 chunk("text", String(held[r.upperBound...]).trimmingCharacters(in: .newlines))
             } else if held.count > 200 { release() }
         }
-        let t = turn
-        sse = SSE(r, onEvent: { [weak self] o in
+        let onEvent: ([String: Any]) -> Void = { [weak self] o in
             guard let self, self.turn == t else { return }
             if let u = o["usage"] as? [String: Any] { self.usage = u }
             for c in o["choices"] as? [[String: Any]] ?? [] {
+                guard self.turn == t else { return }
                 if let reason = c["finish_reason"] as? String { finishReason = reason }
                 let d = c["delta"] as? [String: Any] ?? [:]
                 let parts = LocalModelDiscovery.streamParts(in: d)
-                for reasoning in parts.reasoning { self.chunk("thinking", reasoning) }
+                for reasoning in parts.reasoning {
+                    guard self.turn == t else { return }
+                    feedThinking(reasoning)
+                }
+                guard self.turn == t else { return }
                 if let answer = parts.content { content(answer) }
                 for tc in d["tool_calls"] as? [[String: Any]] ?? [] {
                     release()
                     let i = (tc["index"] as? NSNumber)?.intValue ?? pending.count
                     let f = tc["function"] as? [String: Any] ?? [:]
-                    var cur = pending[i] ?? (tc["id"] as? String ?? "call_" + UUID().uuidString.prefix(8).lowercased(), "", "")
+                    let tcID = (tc["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    var cur = pending[i] ?? (tcID ?? "call_" + UUID().uuidString.prefix(8).lowercased(), "", "")
                     if let n = f["name"] as? String { cur.name += n }
                     if let a = f["arguments"] as? String { cur.args += a }
                     pending[i] = cur
                 }
             }
-        }, onDone: { [weak self] err in
+        }
+        let onDone: (String?) -> Void = { [weak self] err in
             guard let self, self.turn == t else { return }
             self.sse = nil
             if let err {
@@ -885,29 +1366,56 @@ final class LocalBridge {
                 return
             }
             self.retryAttempts = 0
-            release()
-            flushCarry()
+            if external {
+                externalThinkParser.finish { kind, text in
+                    guard self.turn == t else { return }
+                    if kind == "thinking" {
+                        feedThinking(text)
+                    } else {
+                        self.chunk(kind, text)
+                    }
+                }
+                guard self.turn == t else { return }
+            } else {
+                release()
+                flushCarry()
+            }
             let tools = pending.keys.sorted().compactMap { pending[$0] }
             // 想到結束都沒吐 </think>（伺服器整段都當思考送）：沒有正式回答也沒叫工具，不要當成功
             let answered = self.open?.kind == "text" && !(self.open?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if m.think == .lfm, level == "high", tools.isEmpty, !answered {
+            if !external, m.think == .lfm, level == "high", tools.isEmpty, !answered {
                 self.fail(L("本機模型想完之前就結束了，沒有正式回答，請重試"))
                 return
             }
             self.replied(tools, finishReason: finishReason)
-        })
+        }
+        if let factory = sseFactory {
+            let created = factory(r, external, onEvent, onDone)
+            if turn == t {
+                sse = created
+            } else {
+                created?.cancel()
+            }
+        } else {
+            sse = SSE(r, noProxyAndNoRedirect: external, onEvent: onEvent, onDone: onDone)
+        }
     }
 
     /// 模型這次講完了：有要工具就一個一個做，做完再問；沒有就是這一輪結束
     private func replied(_ tools: [(id: String, name: String, args: String)], finishReason: String? = nil, continueAfterTruncation: Bool = true) {
         let text = open?.kind == "text" ? open!.text : ""
         closeOpen()
+        let rejected = Self.shouldRejectToolBatch(finishReason: finishReason, toolCount: tools.count)
+        if !rejected, toolLoop.repeatedOpening(text, tools: tools) {
+            fail(L("本機模型重複相同的開場白，已停止這一輪。"))
+            return
+        }
         var a: [String: Any] = ["role": "assistant", "content": text.trimmingCharacters(in: .whitespacesAndNewlines)]
         if !tools.isEmpty {
             a["tool_calls"] = tools.map { ["id": $0.id, "type": "function", "function": ["name": $0.name, "arguments": $0.args.isEmpty ? "{}" : $0.args]] }
         }
         messages.append(a)
-        if Self.shouldRejectToolBatch(finishReason: finishReason, toolCount: tools.count) {
+        if rejected {
             failTruncatedToolBatch(tools)
             if continueAfterTruncation { ask() }
             return
@@ -915,7 +1423,9 @@ final class LocalBridge {
         guard !tools.isEmpty else {
             var out: [String: Any] = ["type": "result", "subtype": "success", "is_error": false, "duration_ms": ms()]
             if let u = usage { out["usage"] = ["input_tokens": u["prompt_tokens"] ?? 0, "output_tokens": u["completion_tokens"] ?? 0] }
-            if let u = usage { lastTokens = ((u["prompt_tokens"] as? NSNumber)?.intValue ?? 0) + ((u["completion_tokens"] as? NSNumber)?.intValue ?? 0) }
+            let prompt = (usage?["prompt_tokens"] as? NSNumber)?.intValue ?? 0
+            let completion = (usage?["completion_tokens"] as? NSNumber)?.intValue ?? LocalCompact.estimateTokens(text)
+            lastTokens = max(originalPromptTokens, prompt) + completion
             emit?(out)
             done()
             return
@@ -943,6 +1453,10 @@ final class LocalBridge {
             ask()
             return
         }
+        if toolLoop.repeatedCall(c.name, args: c.args) {
+            fail(L("本機模型重複呼叫相同參數的工具，已停止這一輪。") + "（\(c.name)）")
+            return
+        }
         let input = (try? JSONSerialization.jsonObject(with: Data(c.args.utf8))) as? [String: Any] ?? [:]
         let use = toolUse(c.id, c.name, input)
         emit?(use); record(use)
@@ -954,48 +1468,288 @@ final class LocalBridge {
             finishTool(c.id, "規劃模式不能改東西", error: true, toModel: "Plan mode: you may only read files. Describe the plan instead.")
             return
         }
-        let writeInside: Bool = {
-            guard mode == "acceptEdits", c.name == "Write" || c.name == "Edit" else { return false }
-            let root = URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL.path
-            let target = URL(fileURLWithPath: Self.path(input, directory)).resolvingSymlinksInPath().standardizedFileURL.path
-            func contains(_ base: String, _ child: String) -> Bool {
-                let a = (base.hasSuffix("/") ? base : base + "/").lowercased()
-                let b = child.lowercased()
-                return b == String(a.dropLast()) || b.hasPrefix(a)
-            }
-            return contains(root, target) || contains("/private/tmp", target) || contains("/tmp", target)
+        let dir = directory
+        let currentMode = mode
+        let sessionID = session.uuidString.lowercased()
+        let transcriptPath = transcriptURL.path
+        let userSettingsPath = LocalToolGate.resolveUserSettingsPath(overridePath: toolGateUserSettingsPath)
+        let includeProject = toolGateIncludeProjectSettings
+        let envProvider = toolGateEnvironmentProvider
+        let killGrace = toolGateKillGraceForTest
+
+        // 僅在單元測試行程、未指定假使用者設定檔且 <cwd>/.claude 明確 ENOENT 時走同步快路徑（相容既有同步斷言單測）；
+        // 正式行程與任何存在設定檔的情境一律在背景佇列讀設定、跑 realpath 與 PreToolUse hooks，不阻塞主執行緒。
+        let canFastPathInUnitTest: Bool = {
+            guard !forceAsyncToolGateForTest,
+                  LocalToolGate.isXCTestProcess(),
+                  userSettingsPath == nil else { return false }
+            if !includeProject { return true }
+            return LocalToolGate.isDotClaudeDefinitelyAbsent(in: dir)
         }()
-        // 不用問的：讀檔；接受修改＝讀、寫、改檔；自動、全部允許＝都不問；選過「永遠允許」的
-        // 讀檔：在這個工作資料夾裡才不問；資料夾外的絕對路徑（模型被誘導去讀私密檔案）要問
-        let readInside: Bool = c.name == "Read" && Self.isInside(Self.path(input, directory), root: directory)
-        let auto = readInside || writeInside || always.contains(c.name) || mode == "auto" || mode == "bypassPermissions"
-            || (mode == "acceptEdits" && c.name != "Bash" && (c.name != "Write" && c.name != "Edit" || writeInside))
-        if auto { run(c.id, c.name, input); return }
-        let rid = "local-\(UUID().uuidString.prefix(8))"
-        approvals[rid] = (c.id, c.name, input)
-        emit?(["type": "control_request", "request_id": rid,
-               "request": ["subtype": "can_use_tool", "tool_name": c.name, "input": input, "tool_use_id": c.id]])
+        let isFileTool = c.name == "Read" || c.name == "Write" || c.name == "Edit"
+        if canFastPathInUnitTest {
+            let hasFilePath = isFileTool && (input["file_path"] as? String).map { !$0.isEmpty } == true
+            let expanded = hasFilePath ? Self.path(input, dir) : nil
+            let originalLexical = expanded.map { LocalToolGate.lexicalStandardizedPath($0) }
+            let resolvedFilePath = expanded.map { Self.kernelResolvedPath($0) }
+            let readInside = c.name == "Read" && resolvedFilePath.map { Self.isInsideResolved($0, root: dir) } == true
+            let writeInsidePath = (c.name == "Write" || c.name == "Edit")
+                && originalLexical != nil && resolvedFilePath != nil
+                && Self.isWriteInsideResolved(lexical: originalLexical!, resolved: resolvedFilePath!, root: dir)
+            applyGateDecision(.allow, toolID: c.id, toolName: c.name, input: input, resolvedFilePath: resolvedFilePath, identity: resolvedFilePath.map(FileIdentity.capture), hooks: [], readInside: readInside, writeInsidePath: writeInsidePath)
+            return
+        }
+
+        // 檢查點在權限確認卡之前（被擋的工具不會彈卡、按「永遠允許」也繞不過）；
+        // 設定讀取、realpath、PreToolUse hooks 全在背景佇列執行，回主執行緒須驗 turn 與權限模式（00.09.52 v2 #6）。
+        let t = turn
+        let cancelHandle = LocalToolGate.CancellationHandle()
+        activeGateHandle?.cancel()
+        activeGateHandle = cancelHandle
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var gateInput = input
+            var originalLexical: String?
+            var resolvedFilePath: String?
+            var extraCandidates: [String] = []
+            if isFileTool, let rawPath = input["file_path"] as? String, !rawPath.isEmpty {
+                let expanded = Self.path(input, dir)
+                let lexical = LocalToolGate.lexicalStandardizedPath(expanded)
+                let resolved = Self.kernelResolvedPath(expanded)
+                originalLexical = lexical
+                resolvedFilePath = resolved
+                gateInput["file_path"] = resolved
+                extraCandidates = [lexical]
+            }
+            let identity = resolvedFilePath.map(FileIdentity.capture)
+            var hooks: [LocalToolGate.HookSpec] = []
+            let decision = LocalToolGate.evaluate(
+                toolName: c.name,
+                toolInput: gateInput,
+                cwd: dir,
+                sessionID: sessionID,
+                transcriptPath: transcriptPath,
+                permissionMode: currentMode,
+                userSettingsPath: userSettingsPath,
+                includeProjectSettings: includeProject,
+                additionalFilePathCandidates: extraCandidates,
+                environmentProvider: envProvider,
+                killGrace: killGrace,
+                cancellation: cancelHandle,
+                captureHooks: { hooks = $0 }
+            )
+            let readInside: Bool
+            let writeInsidePath: Bool
+            switch decision {
+            case .allow, .ask:
+                readInside = c.name == "Read" && resolvedFilePath.map { Self.isInsideResolved($0, root: dir) } == true
+                writeInsidePath = (c.name == "Write" || c.name == "Edit")
+                    && originalLexical != nil && resolvedFilePath != nil
+                    && Self.isWriteInsideResolved(lexical: originalLexical!, resolved: resolvedFilePath!, root: dir)
+            case .block, .cancelled:
+                readInside = false
+                writeInsidePath = false
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.activeGateHandle === cancelHandle {
+                    self.activeGateHandle = nil
+                }
+                guard self.turn == t else { return }
+                self.applyGateDecision(decision, toolID: c.id, toolName: c.name, input: input, resolvedFilePath: resolvedFilePath, identity: identity, hooks: hooks, readInside: readInside, writeInsidePath: writeInsidePath)
+            }
+        }
+    }
+
+    /// 確認卡核准後、真正執行前，在背景重新解析實際路徑並重查 deny 與 hook 設定，避免重複執行 hook（防 symlink 掉包與設定變更），
+    /// 回主執行緒再次確認 turn 與 plan 模式後才執行工具。
+    private func recheckGateAndRunApproved(_ approved: (id: String, name: String, input: [String: Any], initialResolvedPath: String?, identity: FileIdentity?, hooks: [LocalToolGate.HookSpec])) {
+        let dir = directory
+        let currentMode = mode
+        let sessionID = session.uuidString.lowercased()
+        let transcriptPath = transcriptURL.path
+        let userSettingsPath = LocalToolGate.resolveUserSettingsPath(overridePath: toolGateUserSettingsPath)
+        let includeProject = toolGateIncludeProjectSettings
+        let envProvider = toolGateEnvironmentProvider
+        let killGrace = toolGateKillGraceForTest
+        let isFileTool = approved.name == "Read" || approved.name == "Write" || approved.name == "Edit"
+
+        let t = turn
+        let cancelHandle = LocalToolGate.CancellationHandle()
+        activeGateHandle?.cancel()
+        activeGateHandle = cancelHandle
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var recheckInput = approved.input
+            var recheckResolvedPath: String?
+            var extraCandidates: [String] = []
+            if isFileTool, let rawPath = approved.input["file_path"] as? String, !rawPath.isEmpty {
+                let expanded = Self.path(approved.input, dir)
+                let lexical = LocalToolGate.lexicalStandardizedPath(expanded)
+                let resolved = Self.kernelResolvedPath(expanded)
+                recheckResolvedPath = resolved
+                recheckInput["file_path"] = resolved
+                extraCandidates = [lexical]
+            }
+
+            let decision = LocalToolGate.evaluate(
+                toolName: approved.name,
+                toolInput: recheckInput,
+                cwd: dir,
+                sessionID: sessionID,
+                transcriptPath: transcriptPath,
+                permissionMode: currentMode,
+                userSettingsPath: userSettingsPath,
+                includeProjectSettings: includeProject,
+                additionalFilePathCandidates: extraCandidates,
+                environmentProvider: envProvider,
+                killGrace: killGrace,
+                cancellation: cancelHandle,
+                approvedHooks: approved.hooks
+            )
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.activeGateHandle === cancelHandle {
+                    self.activeGateHandle = nil
+                }
+                guard self.turn == t else { return }
+                // 重跑 gate 期間若切到 plan，仍須立即擋下非 Read 工具
+                if approved.name != "Read", self.mode == "plan" {
+                    self.finishTool(approved.id, "規劃模式不能改東西", error: true, toModel: "Plan mode: you may only read files. Describe the plan instead.")
+                    return
+                }
+                switch decision {
+                case .cancelled:
+                    return
+                case .block(let reason, let stopTurn, let logDetail):
+                    let message = "被 hook／規則擋下：\(reason)"
+                    EventLog.log("本機模型", "工具被擋（\(approved.name)）：\(logDetail)")
+                    self.emit?(["type": "system", "subtype": "permission_denied", "tool_use_id": approved.id, "tool_name": approved.name])
+                    if stopTurn {
+                        self.blockedStopTurn(approved.id, message: message)
+                    } else {
+                        self.finishTool(approved.id, message, error: true, toModel: message)
+                    }
+                case .allow, .ask:
+                    // 若等待確認期間符號連結被換成另一個實際目標（即使未命中 deny），使用者從未核准新目標，採 fail-closed 擋下
+                    if isFileTool,
+                       let initialPath = approved.initialResolvedPath,
+                       let currentPath = recheckResolvedPath,
+                       !Self.sameApprovedPath(initialPath, currentPath) {
+                        let reason = "目標檔案實際路徑在等待確認期間已變更（fail-closed）"
+                        let message = "被 hook／規則擋下：\(reason)"
+                        EventLog.log("本機模型", "工具被擋（\(approved.name)）：\(reason)（原：\(initialPath) → 新：\(currentPath)）")
+                        self.emit?(["type": "system", "subtype": "permission_denied", "tool_use_id": approved.id, "tool_name": approved.name])
+                        self.finishTool(approved.id, message, error: true, toModel: message)
+                        return
+                    }
+                    self.run(approved.id, approved.name, recheckInput, pinnedResolvedPath: recheckResolvedPath, identity: approved.identity)
+                }
+            }
+        }
+    }
+
+    private func applyGateDecision(
+        _ decision: LocalToolGate.Decision,
+        toolID: String,
+        toolName: String,
+        input: [String: Any],
+        resolvedFilePath: String?,
+        identity: FileIdentity?,
+        hooks: [LocalToolGate.HookSpec],
+        readInside: Bool,
+        writeInsidePath: Bool
+    ) {
+        switch decision {
+        case .cancelled:
+            return
+        case .block(let reason, let stopTurn, let logDetail):
+            let message = "被 hook／規則擋下：\(reason)"
+            EventLog.log("本機模型", "工具被擋（\(toolName)）：\(logDetail)")
+            emit?(["type": "system", "subtype": "permission_denied", "tool_use_id": toolID, "tool_name": toolName])
+            if stopTurn {
+                blockedStopTurn(toolID, message: message)
+            } else {
+                finishTool(toolID, message, error: true, toModel: message)
+            }
+        case .ask:
+            // 等待 gate 期間可能已切到 plan：plan 模式下非 Read 一律擋下，不彈確認卡也不執行
+            if toolName != "Read", mode == "plan" {
+                finishTool(toolID, "規劃模式不能改東西", error: true, toModel: "Plan mode: you may only read files. Describe the plan instead.")
+                return
+            }
+            // v2 #5：permissionDecision == "ask" → 強制跳確認框（即使 bypassPermissions／永遠允許／auto）
+            let rid = "local-\(UUID().uuidString.prefix(8))"
+            approvals[rid] = (toolID, toolName, input, resolvedFilePath, identity, hooks)
+            emit?(["type": "control_request", "request_id": rid,
+                   "request": ["subtype": "can_use_tool", "tool_name": toolName, "input": input, "tool_use_id": toolID]])
+        case .allow:
+            // 等待 gate 期間可能已切到 plan：即使該工具曾被設為永遠允許，plan 下也不得執行或彈卡
+            if toolName != "Read", mode == "plan" {
+                finishTool(toolID, "規劃模式不能改東西", error: true, toModel: "Plan mode: you may only read files. Describe the plan instead.")
+                return
+            }
+            let writeInside = mode == "acceptEdits" && writeInsidePath
+            // 不用問的：讀檔；接受修改＝讀、寫、改檔；自動（僅內建模型）、全部允許＝都不問；選過「永遠允許」的
+            // 讀檔：在這個工作資料夾裡才不問；資料夾外的絕對路徑（模型被誘導去讀私密檔案）要問
+            let auto = Self.shouldAutoApproveTool(
+                name: toolName,
+                mode: mode,
+                isExternal: isExternal,
+                readInside: readInside,
+                writeInside: writeInside,
+                alwaysAllowed: always.contains(toolName)
+            )
+            if auto { run(toolID, toolName, input, pinnedResolvedPath: resolvedFilePath, identity: identity); return }
+            let rid = "local-\(UUID().uuidString.prefix(8))"
+            approvals[rid] = (toolID, toolName, input, resolvedFilePath, identity, hooks)
+            emit?(["type": "control_request", "request_id": rid,
+                   "request": ["subtype": "can_use_tool", "tool_name": toolName, "input": input, "tool_use_id": toolID]])
+        }
+    }
+
+    static func shouldAutoApproveTool(
+        name: String,
+        mode: String?,
+        isExternal: Bool,
+        readInside: Bool,
+        writeInside: Bool,
+        alwaysAllowed: Bool
+    ) -> Bool {
+        if mode == "plan", name != "Read" { return false }
+        if isExternal, name == "Read" {
+            // 外部模型在 acceptEdits 與 auto 模式下，工作資料夾外的 Read 仍須確認（僅資料夾內、永遠允許、bypassPermissions 放行）
+            return readInside || alwaysAllowed || mode == "bypassPermissions"
+        }
+        // 使用者要求外部 Qwen 在預設模式下 Write／Edit／Bash 要跳確認（Qwen 比 Claude 弱，mode == "auto" 不算自動放行）
+        let autoModeApplies = mode == "auto" && !isExternal
+        return readInside || writeInside || alwaysAllowed || autoModeApplies || mode == "bypassPermissions"
+            // acceptEdits ＝ 接受「改檔」：不包含讀工作資料夾外的檔（內建與外部模型同規則，00.09.51 起；
+            // 資料夾內的 Read 已由 readInside 放行）
+            || (mode == "acceptEdits" && name != "Bash" && name != "Read" && (name != "Write" && name != "Edit" || writeInside))
     }
 
     /// 做工具（在背景做，做完回主執行緒）
-    private func run(_ id: String, _ name: String, _ input: [String: Any]) {
+    private func run(_ id: String, _ name: String, _ input: [String: Any], pinnedResolvedPath: String? = nil, identity: FileIdentity? = nil) {
         let t = turn
         let dir = directory
+        let external = isExternal
         if name == "Bash" {
             let p = Process()
             shell = p
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let (out, ok) = Self.bash(input["command"] as? String ?? "", dir: dir, process: p)
+                let r = Self.bashDetailed(input["command"] as? String ?? "", dir: dir, process: p, keepTail: external)
                 DispatchQueue.main.async {
                     guard let self, self.turn == t else { return }
                     self.shell = nil
-                    self.finishTool(id, out, error: !ok)
+                    self.finishTool(id, r.shown, error: !r.ok, toModel: r.model)
                 }
             }
             return
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (out, ok) = Self.file(name, input, dir: dir)
+            let (out, ok) = Self.file(name, input, dir: dir, external: external, pinnedResolvedPath: pinnedResolvedPath, identity: identity)
             DispatchQueue.main.async {
                 guard let self, self.turn == t else { return }
                 self.finishTool(id, out, error: !ok)
@@ -1017,16 +1771,66 @@ final class LocalBridge {
         done()
     }
 
+    /// PreToolUse hook 回傳 continue: false：擋下並中止本輪（不跑同批剩餘工具、不再送下一輪），行為比照使用者拒絕（00.09.52 v2 #5）
+    private func blockedStopTurn(_ id: String, message: String) {
+        let res: [String: Any] = ["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": id, "content": message, "is_error": true]]]]
+        emit?(res); record(res)
+        for c in calls {
+            messages.append(["role": "tool", "tool_call_id": c.id,
+                             "content": c.id == id ? message : "Skipped: an earlier tool call was stopped by hook."])
+        }
+        calls.removeAll()
+        emit?(["type": "user", "message": ["role": "user", "content": "[Request interrupted by user for tool use]"]])
+        emit?(["type": "result", "subtype": "error_during_execution", "is_error": true, "result": message, "duration_ms": ms()])
+        done()
+    }
+
+    static let externalToolResultCharLimit = 12_000
+
+    /// 外部模型的工具結果太長時保留頭 60%、尾 40%、中間註明省略幾字（編譯錯誤與執行結果的重點常在尾端）。
+    /// Read 自己已限在上限內並用 offset 續讀，不會走到這裡。
+    static func truncateToolResultForModel(_ text: String, external: Bool) -> String {
+        guard external, text.count > externalToolResultCharLimit else { return text }
+        let headCount = externalToolResultCharLimit * 6 / 10
+        let tailCount = externalToolResultCharLimit - headCount
+        let omitted = text.count - headCount - tailCount
+        return String(text.prefix(headCount)) + "\n…（中間省略 \(omitted) 字）…\n" + String(text.suffix(tailCount))
+    }
+
     /// 一個工具做完：畫面上放結果，對話裡記給模型看的版本，接著做下一個
     private func finishTool(_ id: String, _ shown: String, error: Bool, toModel: String? = nil) {
         let res: [String: Any] = ["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": id, "content": shown, "is_error": error]]]]
         emit?(res); record(res)
-        messages.append(["role": "tool", "tool_call_id": id, "content": toModel ?? shown])
+        let modelContent = Self.truncateToolResultForModel(toModel ?? shown, external: isExternal)
+        if let call = calls.first, call.id == id, !error {
+            toolLoop.succeeded(call.name, args: call.args)
+            if call.name == "Bash" {
+                toolNotes[messages.count] = "結束代碼 0"
+            } else if call.name == "Write",
+                      let args = (try? JSONSerialization.jsonObject(with: Data(call.args.utf8))) as? [String: Any],
+                      let source = args["content"] as? String {
+                let lines = source.reduce(0) { $0 + ($1.isNewline ? 1 : 0) } + (source.last?.isNewline == false ? 1 : 0)
+                toolNotes[messages.count] = "共 \(lines) 行"
+            }
+        }
+        messages.append(["role": "tool", "tool_call_id": id, "content": modelContent])
         calls.removeAll { $0.id == id }
         nextTool()
     }
 
+    static let externalDefaultSystemPrompt = "請一律使用台灣繁體中文回答。"
+
     private func systemPrompt() -> String {
+        if isExternal {
+            var s = Self.externalDefaultSystemPrompt
+            if Self.info(model).tools {
+                s += "\n工作資料夾：" + directory + "。需要看檔案或執行指令時，用提供的工具（路徑用絕對路徑），不要叫使用者貼檔案。"
+                if mode == "plan" {
+                    s += "\n現在是規劃模式：只能讀檔，不能改東西或跑指令。"
+                }
+            }
+            return s
+        }
         let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd EEEE"; df.locale = Locale(identifier: "zh_TW")
         var s = """
         你是在使用者 Mac 上執行的本機 AI 助手（\(Self.name(model))），由 codenv 工作台呼叫。
@@ -1053,15 +1857,21 @@ final class LocalBridge {
 
     static let toolNames = ["Read", "Write", "Edit", "Bash"]
 
-    static func toolSpecs(plan: Bool) -> [[String: Any]] {
+    static func toolSpecs(plan: Bool, external: Bool = false) -> [[String: Any]] {
         func f(_ name: String, _ desc: String, _ props: [String: [String: String]], _ req: [String]) -> [String: Any] {
             ["type": "function", "function": ["name": name, "description": desc,
                                               "parameters": ["type": "object", "properties": props, "required": req]]]
         }
-        let read = f("Read", "Read a text file. Returns lines with line numbers.",
+        let readDesc = external
+            ? "Read a text file. Returns lines with line numbers (default 400 lines)."
+            : "Read a text file. Returns lines with line numbers."
+        let limitDesc = external
+            ? "Number of lines, optional (default 400 lines)"
+            : "Number of lines, optional (default 2000)"
+        let read = f("Read", readDesc,
                      ["file_path": ["type": "string", "description": "Absolute path"],
                       "offset": ["type": "integer", "description": "First line (1-based), optional"],
-                      "limit": ["type": "integer", "description": "Number of lines, optional (default 2000)"]], ["file_path"])
+                      "limit": ["type": "integer", "description": limitDesc]], ["file_path"])
         if plan { return [read] }
         return [read,
                 f("Write", "Create or overwrite a file with the given content.",
@@ -1074,46 +1884,344 @@ final class LocalBridge {
     }
 
     /// target 在 root 裡面嗎：兩邊都解開 symlink 並標準化（去掉 . 和 ..；不存在的子路徑加 .. 也不能繞出去，跟 writeInside 同一套）
-    static func isInside(_ target: String, root: String) -> Bool {
-        // 先去掉 . 和 ..（不存在的路徑 resolvingSymlinksInPath 不會處理 ..），再用 realpath 解開「最深的、存在的那一層」的 symlink，
-        // 剩下不存在的部分接回去；兩邊用同一套，/tmp 和 /private/tmp 這類別名才會一致
-        func norm(_ p: String) -> String {
-            let std = URL(fileURLWithPath: p).standardizedFileURL.path
-            var existing = std, rest: [String] = []
-            while existing != "/", !FileManager.default.fileExists(atPath: existing) {
-                rest.insert((existing as NSString).lastPathComponent, at: 0)
-                existing = (existing as NSString).deletingLastPathComponent
+    /// 照系統實際開檔的順序解析路徑：逐段走，遇到存在的段先解開 symlink（含尚不存在目標的 dangling symlink）、之後的 ".." 再往上一層。
+    /// （直接用 standardizedFileURL 會先把 ".." 消掉，"link/../secret" 會被誤判成在工作資料夾裡，實際卻讀到 symlink 目標的上一層。）
+    static func kernelResolvedPath(_ p: String) -> String {
+        var cur = "/"
+        var hops = 40
+        var parts = (p as NSString).pathComponents
+        var idx = 0
+        while idx < parts.count {
+            let part = parts[idx]
+            idx += 1
+            if part == "/" || part == "." || part.isEmpty { continue }
+            if part == ".." {
+                cur = (cur as NSString).deletingLastPathComponent
+                continue
             }
+            let next = (cur as NSString).appendingPathComponent(part)
             var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-            let real = realpath(existing, &buf) != nil ? String(cString: buf) : existing
-            return rest.isEmpty ? real : (real == "/" ? "" : real) + "/" + rest.joined(separator: "/")
+            if realpath(next, &buf) != nil {
+                cur = String(cString: buf)
+                continue
+            }
+            var st = stat()
+            if hops > 0, Darwin.lstat(next, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+                var linkBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+                let len = Darwin.readlink(next, &linkBuf, linkBuf.count - 1)
+                if len > 0 {
+                    linkBuf[len] = 0
+                    let target = String(cString: linkBuf)
+                    hops -= 1
+                    let remainingTail = Array(parts[idx...])
+                    let expandedTarget = target.hasPrefix("/") ? target : (cur as NSString).appendingPathComponent(target)
+                    cur = "/"
+                    parts = (expandedTarget as NSString).pathComponents + remainingTail
+                    idx = 0
+                    continue
+                }
+            }
+            cur = next
         }
-        let r = norm(root), t = norm(target)
-        let base = r.hasSuffix("/") ? r : r + "/"
-        return t == String(base.dropLast()) || t.hasPrefix(base)
+        return cur
     }
 
-    private static func path(_ input: [String: Any], _ dir: String) -> String {
+    static func isInside(_ target: String, root: String) -> Bool {
+        isInsideResolved(kernelResolvedPath(target), root: root)
+    }
+
+    static func isInsideResolved(_ resolvedTarget: String, root: String) -> Bool {
+        let r = kernelResolvedPath(root)
+        let base = r.hasSuffix("/") ? r : r + "/"
+        return sameApprovedPath(r, resolvedTarget) || resolvedTarget.utf8.starts(with: base.utf8)
+    }
+
+    /// acceptEdits 資料夾內自動放行寫檔判斷（00.09.52 v2 #1：排除原始或解析路徑任一段含 `.claude` 的目標，改成要問）。
+    static func isWriteInside(_ input: [String: Any], root directory: String) -> Bool {
+        let expanded = Self.path(input, directory)
+        let lexical = LocalToolGate.lexicalStandardizedPath(expanded)
+        // 照系統實際開檔的順序解析（先跟 symlink、再處理 ".."）
+        let target = Self.kernelResolvedPath(expanded)
+        return isWriteInsideResolved(lexical: lexical, resolved: target, root: directory)
+    }
+
+    static func isWriteInsideResolved(lexical: String, resolved target: String, root directory: String) -> Bool {
+        if LocalToolGate.pathContainsDotClaude(lexical) || LocalToolGate.pathContainsDotClaude(target) {
+            return false
+        }
+        let root = Self.kernelResolvedPath(directory)
+        func contains(_ base: String, _ child: String) -> Bool {
+            let prefix = base.hasSuffix("/") ? base : base + "/"
+            return sameApprovedPath(base, child) || child.utf8.starts(with: prefix.utf8)
+        }
+        return contains(root, target) || contains("/private/tmp", target) || contains("/tmp", target)
+    }
+
+    static func path(_ input: [String: Any], _ dir: String) -> String {
         let p = (input["file_path"] as? String ?? "") as NSString
         let e = p.expandingTildeInPath
         return e.hasPrefix("/") ? e : (dir as NSString).appendingPathComponent(e)
     }
 
-    /// Read／Write／Edit
-    static func file(_ name: String, _ input: [String: Any], dir: String) -> (String, Bool) {
-        let p = path(input, dir)
-        let fm = FileManager.default
+    enum FileIdentity: Equatable {
+        case missing
+        case existing(dev_t, ino_t)
+        case invalid
+
+        init(_ info: stat) {
+            self = (info.st_mode & S_IFMT) == S_IFREG ? .existing(info.st_dev, info.st_ino) : .invalid
+        }
+
+        static func capture(_ path: String) -> Self {
+            var info = stat()
+            guard Darwin.lstat(path, &info) == 0 else {
+                return errno == ENOENT ? .missing : .invalid
+            }
+            return Self(info)
+        }
+    }
+
+    static func sameApprovedPath(_ original: String, _ current: String) -> Bool {
+        original.utf8.elementsEqual(current.utf8)
+    }
+
+    struct NoFollowFileError: Error {
+        let message: String
+        let code: Int32
+    }
+
+    /// 逐層以 `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` 開啟已解析絕對路徑的父目錄，
+    /// 絕不跟隨任何於檢查後被掉包進來的符號連結。
+    static func openParentDirectoryNoFollow(
+        for resolvedAbsolutePath: String,
+        createMissing: Bool
+    ) -> Result<(dirFd: Int32, fileName: String), NoFollowFileError> {
+        guard resolvedAbsolutePath.hasPrefix("/"), !resolvedAbsolutePath.contains("\0") else {
+            return .failure(NoFollowFileError(message: "路徑無效：\(resolvedAbsolutePath)", code: EINVAL))
+        }
+        let comps = resolvedAbsolutePath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard let fileName = comps.last, !fileName.isEmpty, fileName != ".", fileName != ".." else {
+            return .failure(NoFollowFileError(message: "目標路徑不是檔案：\(resolvedAbsolutePath)", code: EISDIR))
+        }
+        let parentComps = comps.dropLast()
+        for comp in parentComps where comp == "." || comp == ".." {
+            return .failure(NoFollowFileError(message: "路徑含未正規化的相對段：\(resolvedAbsolutePath)", code: EINVAL))
+        }
+
+        var curFd = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard curFd >= 0 else {
+            let err = errno
+            return .failure(NoFollowFileError(message: "無法開啟根目錄（\(String(cString: strerror(err)))）", code: err))
+        }
+
+        for comp in parentComps {
+            var nextFd = Darwin.openat(curFd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFd < 0 {
+                let firstErr = errno
+                if createMissing && firstErr == ENOENT {
+                    let mkRC = Darwin.mkdirat(curFd, comp, 0o755)
+                    if mkRC != 0 && errno != EEXIST {
+                        let mkErr = errno
+                        _ = Darwin.close(curFd)
+                        return .failure(NoFollowFileError(message: "無法建立目錄「\(comp)」（\(String(cString: strerror(mkErr)))）", code: mkErr))
+                    }
+                    nextFd = Darwin.openat(curFd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    if nextFd < 0 {
+                        let retryErr = errno
+                        _ = Darwin.close(curFd)
+                        if retryErr == ELOOP {
+                            return .failure(NoFollowFileError(message: "父目錄含未核准的符號連結（安全拒絕）：\(resolvedAbsolutePath)", code: retryErr))
+                        }
+                        return .failure(NoFollowFileError(message: "無法開啟目錄「\(comp)」（\(String(cString: strerror(retryErr)))）", code: retryErr))
+                    }
+                } else {
+                    _ = Darwin.close(curFd)
+                    if firstErr == ELOOP {
+                        return .failure(NoFollowFileError(message: "父目錄含未核准的符號連結（安全拒絕）：\(resolvedAbsolutePath)", code: firstErr))
+                    }
+                    return .failure(NoFollowFileError(message: "無法存取父目錄（\(String(cString: strerror(firstErr)))）：\(resolvedAbsolutePath)", code: firstErr))
+                }
+            }
+            _ = Darwin.close(curFd)
+            curFd = nextFd
+        }
+        return .success((curFd, fileName))
+    }
+
+    private static func readAllRegularFileNoFollow(parentFd: Int32, fileName: String, identity: FileIdentity, displayPath: String) -> Result<(data: Data, mode: mode_t), NoFollowFileError> {
+        let fd = Darwin.openat(parentFd, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            let err = errno
+            if err == ELOOP {
+                return .failure(NoFollowFileError(message: "目標為符號連結且已變更（安全拒絕）：\(displayPath)", code: err))
+            }
+            if err == ENOENT {
+                return .failure(NoFollowFileError(message: "沒有這個檔案：\(displayPath)", code: err))
+            }
+            return .failure(NoFollowFileError(message: "讀不了（\(String(cString: strerror(err)))）：\(displayPath)", code: err))
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            let err = errno
+            return .failure(NoFollowFileError(message: "讀不了（\(String(cString: strerror(err)))）：\(displayPath)", code: err))
+        }
+        guard FileIdentity(st) == identity, identity != .invalid else {
+            return .failure(NoFollowFileError(message: "目標檔案身分已變更", code: ESTALE))
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            return .failure(NoFollowFileError(message: "讀不了（不是一般檔案）：\(displayPath)", code: EINVAL))
+        }
+
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 32768)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0 {
+                data.append(contentsOf: buf[0..<n])
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                let err = errno
+                return .failure(NoFollowFileError(message: "讀不了（\(String(cString: strerror(err)))）：\(displayPath)", code: err))
+            }
+        }
+        return .success((data, st.st_mode & 0o777))
+    }
+
+    /// 在已驗證的父目錄 fd 內以暫存檔＋`renameat` 原子寫入，避免任何符號連結掉包寫入受保護檔案。
+    private static func writeAtomicallyNoFollow(in parentFd: Int32, fileName: String, data: Data, mode: mode_t, identity: FileIdentity, displayPath: String) -> String? {
+        let tmpName = ".codenv-tmp-\(UUID().uuidString.lowercased())"
+        let tmpFd = Darwin.openat(parentFd, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
+        guard tmpFd >= 0 else {
+            return "寫不進去（\(String(cString: strerror(errno)))）：\(displayPath)"
+        }
+
+        var writeError: String?
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var offset = 0
+            let total = rawBuf.count
+            while offset < total {
+                let n = Darwin.write(tmpFd, base.advanced(by: offset), total - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    writeError = "寫不進去（\(String(cString: strerror(errno)))）：\(displayPath)"
+                    break
+                }
+            }
+        }
+        if writeError == nil, identity != .missing, Darwin.fchmod(tmpFd, mode) != 0 {
+            writeError = "寫不進去（設定權限失敗：\(String(cString: strerror(errno)))）：\(displayPath)"
+        }
+        if Darwin.close(tmpFd) != 0, writeError == nil {
+            writeError = "寫不進去（關閉暫存檔失敗：\(String(cString: strerror(errno)))）：\(displayPath)"
+        }
+        if let writeError {
+            _ = Darwin.unlinkat(parentFd, tmpName, 0)
+            return writeError
+        }
+
+        // 新檔用排他發布，既有檔在替換前再核對一次身分。
+        let rc: Int32
+        if identity == .missing {
+            rc = Darwin.renameatx_np(parentFd, tmpName, parentFd, fileName, UInt32(RENAME_EXCL))
+        } else {
+            var target = stat()
+            guard Darwin.fstatat(parentFd, fileName, &target, AT_SYMLINK_NOFOLLOW) == 0,
+                  FileIdentity(target) == identity else {
+                _ = Darwin.unlinkat(parentFd, tmpName, 0)
+                return "目標檔案身分已變更"
+            }
+            rc = Darwin.renameat(parentFd, tmpName, parentFd, fileName)
+        }
+        guard rc == 0 else {
+            let err = errno
+            _ = Darwin.unlinkat(parentFd, tmpName, 0)
+            return "寫不進去（\(String(cString: strerror(err)))）：\(displayPath)"
+        }
+
+        return nil
+    }
+
+    /// Read／Write／Edit（使用已解析實際路徑並以 `openat`＋`O_NOFOLLOW` 操作，消除檢查與開檔間的符號連結競態）
+    static func file(_ name: String, _ input: [String: Any], dir: String, external: Bool = false, pinnedResolvedPath: String? = nil, identity: FileIdentity? = nil) -> (String, Bool) {
+        guard let rawPath = input["file_path"] as? String, !rawPath.isEmpty else {
+            return ("缺少 file_path", false)
+        }
+        let p = pinnedResolvedPath ?? kernelResolvedPath(path(input, dir))
+        let expected = identity ?? FileIdentity.capture(p)
+        guard expected != .invalid else { return ("目標檔案身分無法確認", false) }
         switch name {
         case "Read":
-            guard let s = try? String(contentsOfFile: p, encoding: .utf8) else {
-                return (fm.fileExists(atPath: p) ? "讀不了（不是文字檔？）：\(p)" : "沒有這個檔案：\(p)", false)
+            let parentFd: Int32
+            let fileName: String
+            switch openParentDirectoryNoFollow(for: p, createMissing: false) {
+            case .success(let opened):
+                parentFd = opened.dirFd
+                fileName = opened.fileName
+            case .failure(let err):
+                return (err.code == ENOENT ? "沒有這個檔案：\(p)" : err.message, false)
             }
+            defer { _ = Darwin.close(parentFd) }
+
+            let s: String
+            switch readAllRegularFileNoFollow(parentFd: parentFd, fileName: fileName, identity: expected, displayPath: p) {
+            case .success(let loaded):
+                guard let decoded = String(data: loaded.data, encoding: .utf8) else {
+                    return ("讀不了（不是文字檔？）：\(p)", false)
+                }
+                s = decoded
+            case .failure(let err):
+                return (err.message, false)
+            }
+
             let lines = s.split(separator: "\n", omittingEmptySubsequences: false)
             let from = max(1, (input["offset"] as? NSNumber)?.intValue ?? 1)
-            let count = max(1, (input["limit"] as? NSNumber)?.intValue ?? 2000)
+            let defaultLimit = external ? 400 : 2000
+            let count = max(1, (input["limit"] as? NSNumber)?.intValue ?? defaultLimit)
             guard from <= lines.count else { return ("檔案只有 \(lines.count) 行", true) }
+            let end = from + min(count, lines.count - from + 1) - 1   // 先夾住再加：limit 給 Int.max 會溢位當掉
+            if external {
+                let charCap = externalToolResultCharLimit
+                var out = ""
+                var outCount = 0
+                var lastShown = from - 1
+                for i in from...end {
+                    let l = lines[i - 1]
+                    let formatted = String(format: "%6d\t", i) + (l.count > 2000 ? String(l.prefix(2000)) + "…" : String(l)) + "\n"
+                    let formattedCount = formatted.count
+                    let remainingAfterThis = lines.count - i
+                    let suffixReserve = remainingAfterThis > 0
+                        ? "…（還有 \(remainingAfterThis) 行沒顯示，用 offset=\(i + 1) 繼續讀）".count
+                        : 0
+                    if !out.isEmpty, outCount + formattedCount + suffixReserve > charCap {
+                        break
+                    }
+                    if out.isEmpty, formattedCount + suffixReserve > charCap {
+                        let avail = max(0, charCap - suffixReserve - 1)
+                        out = String(formatted.prefix(avail)) + "\n"
+                        lastShown = i
+                        break
+                    }
+                    out += formatted
+                    outCount += formattedCount
+                    lastShown = i
+                }
+                let remaining = lines.count - lastShown
+                if remaining > 0 {
+                    out += "…（還有 \(remaining) 行沒顯示，用 offset=\(lastShown + 1) 繼續讀）"
+                }
+                return (out, true)
+            }
             var out = ""
-            for i in from...(from + min(count, lines.count - from + 1) - 1) {   // 先夾住再加：limit 給 Int.max 會溢位當掉
+            for i in from...end {
                 let l = lines[i - 1]
                 out += String(format: "%6d\t", i) + (l.count > 2000 ? String(l.prefix(2000)) + "…" : String(l)) + "\n"
                 if out.count > 100_000 { out += "…（太長，後面截掉）"; break }
@@ -1121,22 +2229,72 @@ final class LocalBridge {
             return (out, true)
         case "Write":
             guard let c = input["content"] as? String else { return ("缺少 content（要寫入的內容，要空檔案就給空字串）；沒有動檔案", false) }      // 缺欄位當成空字串會把既有檔案清空
-            do {
-                try fm.createDirectory(atPath: (p as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-                try c.write(toFile: p, atomically: true, encoding: .utf8)
-                return ("已寫入 \(p)", true)
-            } catch { return ("寫不進去：\(error.localizedDescription)", false) }
+            let parentFd: Int32
+            let fileName: String
+            switch openParentDirectoryNoFollow(for: p, createMissing: true) {
+            case .success(let opened):
+                parentFd = opened.dirFd
+                fileName = opened.fileName
+            case .failure(let err):
+                return (err.message, false)
+            }
+            defer { _ = Darwin.close(parentFd) }
+
+            var fileMode: mode_t = 0o600
+            var existingStat = stat()
+            if Darwin.fstatat(parentFd, fileName, &existingStat, AT_SYMLINK_NOFOLLOW) == 0 {
+                guard FileIdentity(existingStat) == expected else { return ("目標檔案身分已變更", false) }
+                let fmt = existingStat.st_mode & S_IFMT
+                if fmt == S_IFLNK {
+                    return ("目標為符號連結且已變更（安全拒絕）：\(p)", false)
+                }
+                if fmt != S_IFREG {
+                    return ("寫不進去（目標不是一般檔案）：\(p)", false)
+                }
+                fileMode = existingStat.st_mode & 0o777
+            } else if errno != ENOENT {
+                return ("寫不進去（\(String(cString: strerror(errno)))）：\(p)", false)
+            } else if expected != .missing { return ("目標檔案已消失", false) }
+
+            if let writeErr = writeAtomicallyNoFollow(in: parentFd, fileName: fileName, data: Data(c.utf8), mode: fileMode, identity: expected, displayPath: p) {
+                return (writeErr, false)
+            }
+            return ("已寫入 \(p)", true)
         case "Edit":
-            guard let s = try? String(contentsOfFile: p, encoding: .utf8) else { return ("沒有這個檔案：\(p)", false) }
+            let parentFd: Int32
+            let fileName: String
+            switch openParentDirectoryNoFollow(for: p, createMissing: false) {
+            case .success(let opened):
+                parentFd = opened.dirFd
+                fileName = opened.fileName
+            case .failure(let err):
+                return (err.code == ENOENT ? "沒有這個檔案：\(p)" : err.message, false)
+            }
+            defer { _ = Darwin.close(parentFd) }
+
+            let s: String
+            let fileMode: mode_t
+            switch readAllRegularFileNoFollow(parentFd: parentFd, fileName: fileName, identity: expected, displayPath: p) {
+            case .success(let loaded):
+                guard let decoded = String(data: loaded.data, encoding: .utf8) else {
+                    return ("沒有這個檔案：\(p)", false)
+                }
+                s = decoded
+                fileMode = loaded.mode
+            case .failure(let err):
+                return (err.message, false)
+            }
+
             let old = input["old_string"] as? String ?? ""
             guard let new = input["new_string"] as? String else { return ("缺少 new_string（要刪掉就給空字串）；沒有動檔案", false) }      // 缺欄位當成空字串會把 old_string 整段刪掉
             guard !old.isEmpty else { return ("old_string 是空的", false) }
             let n = s.components(separatedBy: old).count - 1
             guard n == 1 else { return (n == 0 ? "檔案裡找不到 old_string" : "old_string 出現 \(n) 次，要剛好一次", false) }
-            do {
-                try s.replacingOccurrences(of: old, with: new).write(toFile: p, atomically: true, encoding: .utf8)
-                return ("已修改 \(p)", true)
-            } catch { return ("寫不進去：\(error.localizedDescription)", false) }
+            let replaced = s.replacingOccurrences(of: old, with: new)
+            if let writeErr = writeAtomicallyNoFollow(in: parentFd, fileName: fileName, data: Data(replaced.utf8), mode: fileMode, identity: expected, displayPath: p) {
+                return (writeErr, false)
+            }
+            return ("已修改 \(p)", true)
         default:
             return ("沒有這個工具", false)
         }
@@ -1144,6 +2302,13 @@ final class LocalBridge {
 
     /// Bash：登入 shell、工作資料夾裡跑，2 分鐘到就停；輸出（含錯誤輸出）最多 3 萬字
     static func bash(_ command: String, dir: String, process p: Process) -> (String, Bool) {
+        let r = bashDetailed(command, dir: dir, process: p, keepTail: false)
+        return (r.shown, r.ok)
+    }
+
+    /// keepTail（外部模型用）：輸出太長時畫面照舊只顯示前 3 萬字，另外回一份給模型看的版本，把最後 4 萬位元組的尾巴也留著
+    /// （編譯錯誤、測試結果的重點常在尾端），之後由 truncateToolResultForModel 取頭 60%／尾 40%。
+    static func bashDetailed(_ command: String, dir: String, process p: Process, keepTail: Bool) -> (shown: String, model: String?, ok: Bool) {
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = ["-l", "-c", command]
         p.currentDirectoryURL = URL(fileURLWithPath: dir)
@@ -1155,7 +2320,7 @@ final class LocalBridge {
         p.standardOutput = pipe
         p.standardError = pipe
         p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return ("開不了 zsh：\(error.localizedDescription)", false) }
+        do { try p.run() } catch { return ("開不了 zsh：\(error.localizedDescription)", nil, false) }
         let timer = DispatchWorkItem {
             guard p.isRunning else { return }
             p.terminate()
@@ -1169,11 +2334,19 @@ final class LocalBridge {
         let lock = NSLock()
         var data = Data()
         var dropped = false
+        var tailData = Data()
+        var totalBytes = 0
+        let tailCap = 40_000
         let cap = 120_000
         pipe.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
             if d.isEmpty { h.readabilityHandler = nil; return }   // 讀到底了
             lock.lock()
+            totalBytes += d.count
+            if keepTail {
+                tailData.append(d)
+                if tailData.count > tailCap { tailData = Data(tailData.suffix(tailCap)) }
+            }
             let room = cap - data.count
             if room > 0 { data.append(d.prefix(room)) }
             if d.count > max(0, room) { dropped = true }
@@ -1183,14 +2356,29 @@ final class LocalBridge {
         timer.cancel()
         Thread.sleep(forTimeInterval: 0.3)
         pipe.fileHandleForReading.readabilityHandler = nil
-        lock.lock(); let got = data; let wasDropped = dropped; lock.unlock()
+        lock.lock(); let got = data; let wasDropped = dropped; let tailGot = tailData; let totalGot = totalBytes; lock.unlock()
         var out = String(decoding: got, as: UTF8.self)
-        if out.count > 30_000 || wasDropped { out = String(out.prefix(30_000)) + "\n…（輸出太長，後面截掉）" }
+        var modelOut: String?
+        if out.count > 30_000 || wasDropped {
+            if keepTail {
+                // 說明放在最前面：之後取頭尾時中間會被挖掉，放中間會看不到
+                modelOut = wasDropped
+                    ? "（輸出共 \(totalGot) 位元組，超過讀取上限，下面只有開頭和結尾，中間已丟棄）\n" + String(out.prefix(30_000)) + "\n…\n" + String(decoding: tailGot, as: UTF8.self)
+                    : out
+            }
+            out = String(out.prefix(30_000)) + "\n…（輸出太長，後面截掉）"
+        }
         out = out.trimmingCharacters(in: .newlines)
+        modelOut = modelOut?.trimmingCharacters(in: .newlines)
         let code = p.terminationStatus
-        if p.terminationReason == .uncaughtSignal { out += (out.isEmpty ? "" : "\n") + "（被停掉了）" }
-        else if code != 0 { out += (out.isEmpty ? "" : "\n") + "（結束代碼 \(code)）" }
-        return (out.isEmpty ? "（沒有輸出）" : out, code == 0)
+        var suffix = ""
+        if p.terminationReason == .uncaughtSignal { suffix = "（被停掉了）" }
+        else if code != 0 { suffix = "（結束代碼 \(code)）" }
+        if !suffix.isEmpty {
+            out += (out.isEmpty ? "" : "\n") + suffix
+            if let m = modelOut { modelOut = m + "\n" + suffix }
+        }
+        return (out.isEmpty ? "（沒有輸出）" : out, modelOut, code == 0)
     }
 
     // MARK: 讀出來
@@ -1204,26 +2392,56 @@ final class LocalBridge {
             closeOpen()
             let id = "local-" + UUID().uuidString.prefix(8).lowercased()
             open = (id, kind, "")
+            openParagraphBuffer = ""
             emit?(stream(["type": "message_start", "message": ["id": id, "role": "assistant"]], id))
             emit?(stream(["type": "content_block_start", "index": 0, "content_block": kind == "text" ? ["type": "text", "text": ""] : ["type": "thinking", "thinking": ""]], id))
         }
         open?.text += t
         guard let id = open?.id else { return }
-        emit?(stream(["type": "content_block_delta", "index": 0, "delta": kind == "text" ? ["type": "text_delta", "text": t] : ["type": "thinking_delta", "thinking": t]], id))
+        if isExternal {
+            openParagraphBuffer += t
+            if openParagraphBuffer.contains("\n") {
+                let parts = openParagraphBuffer.split(separator: "\n", omittingEmptySubsequences: false)
+                let completed = parts.dropLast().map(String.init).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                openParagraphBuffer = String(parts.last ?? "")
+                if !completed.isEmpty {
+                    S2T.prewarmOpenCC(paragraphs: completed)
+                }
+            }
+        }
+        let shown = isExternal ? S2T.convert(t) : t
+        emit?(stream(["type": "content_block_delta", "index": 0, "delta": kind == "text" ? ["type": "text_delta", "text": shown] : ["type": "thinking_delta", "thinking": shown]], id))
     }
 
     private func closeOpen() {
         guard let o = open else { return }
         open = nil
+        let pendingTail = openParagraphBuffer
+        openParagraphBuffer = ""
         // 完整內容要在 content_block_stop 之前送：畫面收到 stop 就把那塊標成完成，之後來的整則會當成新的一塊（思考會畫兩次）
         let body = o.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isExternal, !pendingTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let lastSegment = body.split(separator: "\n", omittingEmptySubsequences: false).last.map(String.init) ?? pendingTail
+            S2T.prewarmOpenCC(paragraphs: [lastSegment])
+        }
         if !body.isEmpty {
             let block: [String: Any] = o.kind == "text" ? ["type": "text", "text": body] : ["type": "thinking", "thinking": body]
             var msg: [String: Any] = ["id": o.id, "role": "assistant", "content": [block]]
             // 上下文大小（ContextSize 看 input_tokens）
             if let u = usage { msg["usage"] = ["input_tokens": u["prompt_tokens"] ?? 0, "output_tokens": u["completion_tokens"] ?? 0] }
-            let a: [String: Any] = ["type": "assistant", "message": msg]
-            emit?(a); record(a)
+            let rawEvent: [String: Any] = ["type": "assistant", "message": msg]
+            record(rawEvent)
+            if isExternal {
+                // 不在主執行緒同步開 opencc（可能卡 ~1.9 秒），改用非阻塞快取／字表並背景預熱；
+                // 完成後的區塊無法再被畫面換掉，這是已知取捨，歷史重載會是完整 OpenCC 版。
+                let shownBody = S2T.convertCachedOrTable(body)
+                let shownBlock: [String: Any] = o.kind == "text" ? ["type": "text", "text": shownBody] : ["type": "thinking", "thinking": shownBody]
+                var shownMsg = msg
+                shownMsg["content"] = [shownBlock]
+                emit?(["type": "assistant", "message": shownMsg])
+            } else {
+                emit?(rawEvent)
+            }
         }
         emit?(stream(["type": "content_block_stop", "index": 0], o.id))
         emit?(stream(["type": "message_stop"], o.id))
@@ -1439,14 +2657,35 @@ final class SSE: NSObject, URLSessionDataDelegate {
     private var body = Data()   // 不是 200 時的錯誤內容
     private var receivedDone = false
     private var receivedFinishReason = false
+    private let rejectRedirects: Bool
 
-    init(_ request: URLRequest, onEvent: @escaping ([String: Any]) -> Void, onDone: @escaping (String?) -> Void) {
+    /// 實際送出 SSE 用的 URLSessionConfiguration。
+    /// 外部模型（`noProxyAndNoRedirect == true`）改走 `ExternalModelServer.makeStreamingURLSessionConfiguration()`；
+    /// `timeout` 參數保留簽名相容，但外部串流不再用它當總時限（改用 180 秒閒置時限與 24 小時總時限）。
+    static func makeSessionConfiguration(timeout: TimeInterval, noProxyAndNoRedirect: Bool) -> URLSessionConfiguration {
+        noProxyAndNoRedirect
+            ? ExternalModelServer.makeStreamingURLSessionConfiguration()
+            : URLSessionConfiguration.ephemeral
+    }
+
+    init(_ request: URLRequest, noProxyAndNoRedirect: Bool = false, startImmediately: Bool = true, onEvent: @escaping ([String: Any]) -> Void, onDone: @escaping (String?) -> Void) {
         self.onEvent = onEvent
         self.onDone = onDone
+        self.rejectRedirects = noProxyAndNoRedirect
         super.init()
-        session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
+        let config = Self.makeSessionConfiguration(timeout: request.timeoutInterval, noProxyAndNoRedirect: noProxyAndNoRedirect)
+        session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
         task = session.dataTask(with: request)
-        task?.resume()
+        if startImmediately {
+            task?.resume()
+        }
+    }
+
+    var sessionForTest: URLSession { session }
+    var taskForTest: URLSessionDataTask? { task }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(rejectRedirects ? nil : request)
     }
 
     func cancel() { task?.cancel(); session.invalidateAndCancel() }

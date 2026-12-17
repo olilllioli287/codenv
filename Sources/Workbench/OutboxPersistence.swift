@@ -37,6 +37,16 @@ final class OutboxPersistence {
     }()
     static func masked(_ s: String) -> String { KeyScan.redact(s, strongOnly: true) }
 
+    /// 到期清理專用遮罩：涵蓋明確前綴金鑰、私鑰與 JWT（isForceWarn），不改送出前／TTL 內行為，也不誤遮一般高熵字串。
+    static func scrubbed(_ s: String) -> String {
+        guard s.utf16.count >= 16 else { return s }
+        let hits = KeyScan.scan(s).filter(\.isForceWarn)
+        guard !hits.isEmpty else { return s }
+        let ns = NSMutableString(string: s)
+        for h in hits.reversed() { ns.replaceCharacters(in: h.range, with: "〔金鑰…" + String(h.key.suffix(4)) + "〕") }
+        return ns as String
+    }
+
     /// 紀錄是否已逾明文保存期限或已經遮罩（兩者皆禁止原樣重送派工）。
     static func isExpired(_ record: Record, now: Date = Date(), ttl: TimeInterval = OutboxPersistence.ttl) -> Bool {
         if record.scrubbedAt != nil { return true }
@@ -50,8 +60,8 @@ final class OutboxPersistence {
         var changed = false
         for i in records.indices {
             if let t = records[i].createdAt, now.timeIntervalSince(t) < ttl { continue }
-            let text = Self.masked(records[i].text), wire = Self.masked(records[i].wireText)
-            let quotes = records[i].quotes.map { MessageQuote(qid: $0.qid, role: $0.role, text: Self.masked($0.text)) }
+            let text = Self.scrubbed(records[i].text), wire = Self.scrubbed(records[i].wireText)
+            let quotes = records[i].quotes.map { MessageQuote(qid: $0.qid, role: $0.role, text: Self.scrubbed($0.text)) }
             if text != records[i].text || wire != records[i].wireText || quotes != records[i].quotes {
                 records[i].text = text; records[i].wireText = wire; records[i].quotes = quotes
                 if records[i].scrubbedAt == nil { records[i].scrubbedAt = now }
@@ -130,6 +140,19 @@ final class OutboxPersistence {
         return dest
     }
 
+    /// 啟動清理：掃描 `directory/outbox/` 底下全部 `<uuid>.json` 寄件匣，只做逾 TTL 明文遮罩；絕不搬移、隔離或刪除任何檔案，解析失敗原樣跳過。
+    static func scrubAllExpired(in directory: URL, now: Date = Date(), ttl: TimeInterval = OutboxPersistence.ttl) {
+        let outboxDir = directory.appendingPathComponent("outbox", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: outboxDir.path) else { return }
+        for name in entries.sorted() {
+            guard !name.hasPrefix("."), name.hasSuffix(".json") else { continue }
+            let stem = String(name.dropLast(5))
+            guard let id = UUID(uuidString: stem) else { continue }
+            let store = OutboxPersistence(directory: directory, conversationID: id)
+            try? store.scrubExpired(now: now, ttl: ttl)
+        }
+    }
+
     /// 掃描 `directory/outbox/` 底下全部含 `isCommanderDispatch == true` 或讀不懂的對話寄件匣（供啟動孤兒補建對帳）。
     static func scanCommanderDispatches(in directory: URL) -> [(conversationID: UUID, records: [Record], unreadable: Bool)] {
         let outboxDir = directory.appendingPathComponent("outbox", isDirectory: true)
@@ -171,7 +194,7 @@ final class OutboxPersistence {
             guard ["image/png", "image/jpeg"].contains(image.mediaType) else { throw CocoaError(.fileWriteInvalidFileName) }
             let ext = image.mediaType == "image/jpeg" ? "jpg" : "png"
             let url = imageDirectory.appendingPathComponent(UUID().uuidString.lowercased() + "." + ext)
-            try Self.atomicWrite(image.data, to: url)
+            try atomicWrite(image.data, to: url)
             let draft = imageDrafts.indices.contains(i) ? imageDrafts[i] : nil
             saved.append(Image(path: url.path, mediaType: image.mediaType, no: draft?.no ?? (i + 1), edited: draft?.edited ?? false))
         }
@@ -337,7 +360,7 @@ final class OutboxPersistence {
                             guard matchedUUIDs.isEmpty, textEligibleIDs.contains(record.id),
                                   !record.wireText.isEmpty || !record.images.isEmpty,
                                   // 非 Claude 引擎寫 jsonl 前已把金鑰遮成末四碼，所以原文與遮罩版都算相等（07-30）
-                                  text == record.wireText || text == Self.masked(record.wireText) else { return false }
+                                  text == record.wireText || text == Self.masked(record.wireText) || Self.scrubbed(text) == record.wireText else { return false }
                             let sources = blocks.filter { $0["type"] as? String == "image" }.compactMap { $0["source"] as? [String: Any] }
                             return sources.count == record.images.count && zip(sources, record.images).allSatisfy { source, image in
                                 guard let data = try? Data(contentsOf: URL(fileURLWithPath: image.path)) else { return false }
@@ -360,18 +383,41 @@ final class OutboxPersistence {
     private func save(_ records: [Record]) throws {
         if records.isEmpty {
             if FileManager.default.fileExists(atPath: fileURL.path) { try FileManager.default.removeItem(at: fileURL) }
-        } else { try Self.atomicWrite(JSONEncoder().encode(records), to: fileURL) }
+        } else { try atomicWrite(JSONEncoder().encode(records), to: fileURL) }
     }
 
-    private static func atomicWrite(_ data: Data, to url: URL) throws {
+    /// 只設定寄件匣自己的目錄（outbox/ 與 outbox/<uuid>/）權限為 0o700，不動上層資料夾。
+    private func ensureOwnedDirectory(_ url: URL) throws {
         let fm = FileManager.default
-        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
+        let parent = directory.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let targets = url.standardizedFileURL.path == directory.standardizedFileURL.path ? [directory] : [directory, url]
+        for dir in targets {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            // 既有資料夾只收掉群組／其他人的權限，不加回擁有者權限（唯讀資料夾要照樣寫入失敗，不能默默改回可寫）
+            guard let mode = (try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? NSNumber)?.intValue, mode & 0o077 != 0 else { continue }
+            try fm.setAttributes([.posixPermissions: mode & 0o700], ofItemAtPath: dir.path)
+        }
+    }
+
+    private func atomicWrite(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try ensureOwnedDirectory(dir)
+        let temporary = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
         defer { try? fm.removeItem(at: temporary) }
-        try data.write(to: temporary)
-        let handle = try FileHandle(forWritingTo: temporary)
-        defer { try? handle.close() }
-        try handle.synchronize()
+        let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            if fchmod(fd, mode_t(0o600)) != 0 { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
         let result = temporary.path.withCString { source in url.path.withCString { rename(source, $0) } }
         if result != 0 { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
     }

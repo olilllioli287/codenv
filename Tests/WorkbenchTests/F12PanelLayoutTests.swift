@@ -16,7 +16,7 @@ final class F12PanelLayoutTests: XCTestCase {
     }
 
     private func makeIsolatedDefaults() -> UserDefaults {
-        let suite = "com.local.aiworkbench.unit.f12panel.\(UUID().uuidString)"
+        let suite = temporaryTestSuiteName("f12panel")
         createdSuiteNames.append(suite)
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)

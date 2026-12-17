@@ -112,14 +112,15 @@ final class G45RecoveryAndHandoffTests: XCTestCase {
         let dir = try makeTempDir("timeout-graceful-sibling")
         let pidFile = dir.appendingPathComponent("graceful.pid")
         let markerFile = dir.appendingPathComponent("graceful.marker")
-        let perlCode = #"my $got=0; $SIG{TERM}=sub{$got=1}; open STDIN,"<","/dev/null"; open STDOUT,">","/dev/null"; open STDERR,">","/dev/null"; my $p=$ARGV[0]; open my $fh,">","$p.tmp" or die; print $fh "$$\n"; close $fh; rename "$p.tmp",$p; my $end=time+8; while(!$got && time<$end){ select(undef,undef,undef,0.02) } if($got){ select(undef,undef,undef,0.08); open my $mf,">",$ARGV[1] or die; print $mf "graceful\n"; close $mf; }"#
+        let perlCode = #"my $got=0; $SIG{TERM}=sub{$got=1}; open STDIN,"<","/dev/null"; open STDOUT,">","/dev/null"; open STDERR,">","/dev/null"; my $p=$ARGV[0]; open my $fh,">","$p.tmp" or die; print $fh "$$\n"; close $fh; rename "$p.tmp",$p; my $end=time+30; while(!$got && time<$end){ select(undef,undef,undef,0.02) } if($got){ select(undef,undef,undef,0.08); open my $mf,">",$ARGV[1] or die; print $mf "graceful\n"; close $mf; }"#
         let waitCode = #"my $e=time+2; until(-s $ARGV[0] || time>=$e){ select(undef,undef,undef,0.01) }"#
         let script = "/usr/bin/perl -e \(shellQuote(perlCode)) \(shellQuote(pidFile.path)) \(shellQuote(markerFile.path)) </dev/null >/dev/null 2>&1 &\n"
             + "/usr/bin/perl -e \(shellQuote(waitCode)) \(shellQuote(pidFile.path))\n"
-            + "/bin/sleep 8 & exit 0\n"
+            + "/bin/sleep 30 & exit 0\n"
 
         let start = ProcessInfo.processInfo.systemUptime
-        let result = try Handoff.runGrouped(script: script, directory: dir.path, timeout: 0.25, grace: 0.8)
+        // grace 故意很長：有提早返回約 timeout 秒就結束，等滿 grace 會超過 23 秒，判斷不受機器忙碌影響
+        let result = try Handoff.runGrouped(script: script, directory: dir.path, timeout: 3, grace: 20)
         let elapsed = ProcessInfo.processInfo.systemUptime - start
 
         let childPid = try readRecordedPid(pidFile)
@@ -129,7 +130,7 @@ final class G45RecoveryAndHandoffTests: XCTestCase {
         XCTAssertTrue(waitProcessDead(childPid, timeout: 0.5))
         let marker = try? String(contentsOf: markerFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertEqual(marker, "graceful", "響應 SIGTERM 的同群組子程序應可在 grace 內優雅退出")
-        XCTAssertLessThan(elapsed, 0.75, "同群組子程序在 grace 內清空後應提早返回，不必等滿整個 grace")
+        XCTAssertLessThan(elapsed, 15, "同群組子程序在 grace 內清空後應提早返回，不必等滿整個 grace")
     }
 
     func testStoreEmptyOrMissingGuardDoesNotFireWhenBothPrimaryAndBackupCorrupt() {

@@ -272,7 +272,7 @@ enum KeyGuard {
         if let i = args.firstIndex(of: "--state-dir"), i + 1 < args.count {
             return URL(fileURLWithPath: args[i + 1], isDirectory: true).appendingPathComponent(learningFile)
         }
-        return FileManager.default.homeDirectoryForCurrentUser
+        return Edition.home
             .appendingPathComponent("Library/Application Support/AI 工作台", isDirectory: true)
             .appendingPathComponent(learningFile)
     }

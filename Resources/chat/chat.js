@@ -51,6 +51,7 @@
     agentOverride: false,
     following: true,
     jumping: false,
+    holdUnfollow: null,   // 點靠近底部的非末條刻度後鎖住不自動恢復貼底，直到使用者自己捲到底或點最後一條
     magnet: false,        // 卡扣：送出訊息（或 Claude 開始做時本來就在底）就扣上，一直貼底；只有使用者自己往上捲（滾輪、觸控、按鍵、按著滑鼠拖）才放開
     pointerDown: false,
     userScrollAt: 0,      // 使用者最近一次滾輪／觸控／捲動按鍵的時間   // 滑鼠按著（拖捲軸、選字往上拉）：這時捲動位置往上才算使用者捲的
@@ -103,14 +104,19 @@
     S.lastScrollTop = s.scrollTop;
   }
   // 捲到頂端附近：跟 App 要更早的訊息（一次一批，等它回來才要下一批）
-  addEventListener('scroll', () => {
+  function maybeLoadOlder() {
     if (!S.hasOlder || S.loadingOlder) return;
+    if (Date.now() < (S.suppressAutoOlderUntil || 0)) return;
     if (sc().scrollTop < 800) {
       S.loadingOlder = true;
       const n = log.querySelector('.notice.more-top');
       if (n) n.textContent = L('載入更早的訊息…');
       post({ type: 'loadOlder' });
     }
+  }
+  addEventListener('scroll', () => {
+    if (S.pointerDown && sc().scrollTop < S.lastScrollTop - 2) S.suppressAutoOlderUntil = 0;
+    maybeLoadOlder();
   }, { passive: true });
   // 查「沒貼底」用：跟到底被關掉、或該貼底卻沒貼到時記一筆（App 寫進 drop.log，前面標「捲動」）
   function scrollLog(why) {
@@ -123,11 +129,27 @@
   }
   // 滾輪／觸控／按鍵往上：捲動事件不一定馬上來（也可能在剛好在底時被擋掉），過一下直接看離底多遠
   function userUp(why) {
+    S.pinnedActive = null;
     S.userScrollAt = Date.now();
+    const wasSuppressed = Date.now() < (S.suppressAutoOlderUntil || 0);
+    S.suppressAutoOlderUntil = 0;
     release(why);
     unfollow(why);
+    if (wasSuppressed) maybeLoadOlder();
     clearTimeout(userUp.t);
     userUp.t = setTimeout(() => { if (S.following && distFromBottom() > 6) unfollow(why + '（事後確認）'); }, 120);
+  }
+  // 使用者自己往下捲：若先前因點非末條被夾在底部而鎖住解除貼底，這裡解鎖並在底部恢復貼底
+  function userDown() {
+    if (!S.holdUnfollow) return;
+    S.holdUnfollow = null;
+    if (distFromBottom() < 6) {
+      S.pinnedActive = null;
+      S.following = true;
+      S.jumping = false;
+      updateJump();
+      reportTimelineActive();
+    }
   }
   function unfollow(why) {
     if (distFromBottom() < 4) return;
@@ -137,13 +159,18 @@
     updateJump();
   }
   function jumpToBottom() {
+    S.pinnedActive = null;
+    S.holdUnfollow = null;
+    S.suppressAutoOlderUntil = 0;
     S.following = true;
     S.jumping = true;
     const s = sc();
-    window.scrollTo({ top: s.scrollHeight, behavior: 'smooth' });
+    if (typeof window.scrollTo === 'function') window.scrollTo({ top: s.scrollHeight, behavior: 'smooth' });
+    else s.scrollTop = Math.max(0, s.scrollHeight - s.clientHeight);
     clearTimeout(jumpToBottom.t);
-    jumpToBottom.t = setTimeout(() => { S.jumping = false; stick(); updateJump(); }, 700);
+    jumpToBottom.t = setTimeout(() => { S.jumping = false; stick(); updateJump(); reportTimelineActive(); }, 700);
     updateJump();
+    reportTimelineActive();
   }
   function updateJump() {
     const show = !S.following && distFromBottom() > 120;
@@ -159,33 +186,55 @@
     for (const g of [...S.deferred]) g.refresh();
   }
   function initScroll() {
-    window.addEventListener('wheel', (e) => { if (e.deltaY < 0) userUp('滾輪往上 ' + Math.round(e.deltaY)); }, { passive: true });
+    window.addEventListener('wheel', (e) => {
+      if (e.deltaY < 0) userUp('滾輪往上 ' + Math.round(e.deltaY));
+      else if (e.deltaY > 0) userDown();
+    }, { passive: true });
     window.addEventListener('touchmove', () => userUp('觸控'), { passive: true });
     window.addEventListener('mousedown', () => { S.pointerDown = true; }, { passive: true, capture: true });
     window.addEventListener('mouseup', () => { S.pointerDown = false; }, { passive: true, capture: true });
     window.addEventListener('mousemove', (e) => { if (!e.buttons) S.pointerDown = false; }, { passive: true });   // 在視窗外放開的
     window.addEventListener('keydown', (e) => {
       // ⌘ ↑／⌘ ↓：跳到對話最上面／最下面（焦點在對話區時；輸入框裡的由 App 處理）
+      const t = e.target;
+      const inEditable = !!(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)));
       if (e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
-        const t = e.target;
-        if (!(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))) { e.preventDefault(); wb.scrollEdge(e.key === 'ArrowUp'); return; }
+        if (!inEditable) { e.preventDefault(); wb.scrollEdge(e.key === 'ArrowUp'); return; }
       }
       if (['PageUp', 'ArrowUp', 'Home'].includes(e.key) || (e.key === ' ' && e.shiftKey)) userUp('按鍵 ' + e.key);
+      else if (!inEditable && (['PageDown', 'ArrowDown', 'End'].includes(e.key) || (e.key === ' ' && !e.shiftKey))) userDown();
     });
     window.addEventListener('scroll', () => {
       const st = sc().scrollTop;
       const d = distFromBottom();
-      if (d < 6) { S.following = true; S.jumping = false; }
-      // 捲動位置往上：只有滑鼠按著（拖捲軸）才算使用者捲的。
-      // 沒按滑鼠時位置自己往上跑，是內容先縮一下、瀏覽器把位置夾上去（之後又長回來），不是使用者，照樣貼底
-      else if (st < S.lastScrollTop - 2 && !S.jumping && (S.pointerDown || userScrolled())) {
-        release(S.pointerDown ? '拖捲軸' : '往上捲');
-        if (S.following) scrollLog(`不跟了：${S.pointerDown ? '拖捲軸' : '往上捲'} ${Math.round(S.lastScrollTop)}→${Math.round(st)}`);
-        S.following = false;
+      if (d < 6) {
+        if (S.holdUnfollow) {
+          if (st > S.holdUnfollow.scrollTop + 2) {
+            S.holdUnfollow = null;
+            S.pinnedActive = null;
+            S.following = true;
+            S.jumping = false;
+          } else if (st < S.holdUnfollow.scrollTop) {
+            S.holdUnfollow.scrollTop = st;
+          }
+        } else {
+          S.following = true;
+          S.jumping = false;
+        }
+      } else {
+        if (S.holdUnfollow && Math.abs(st - S.holdUnfollow.scrollTop) > 4) S.holdUnfollow = null;
+        // 捲動位置往上：只有滑鼠按著（拖捲軸）才算使用者捲的。
+        // 沒按滑鼠時位置自己往上跑，是內容先縮一下、瀏覽器把位置夾上去（之後又長回來），不是使用者，照樣貼底
+        if (st < S.lastScrollTop - 2 && !S.jumping && (S.pointerDown || userScrolled())) {
+          release(S.pointerDown ? '拖捲軸' : '往上捲');
+          if (S.following) scrollLog(`不跟了：${S.pointerDown ? '拖捲軸' : '往上捲'} ${Math.round(S.lastScrollTop)}→${Math.round(st)}`);
+          S.following = false;
+        }
+        else if (S.following && !S.jumping && d > 2 && !userScrolled()) { stick(); return; }   // 不是使用者捲的：馬上貼回去
       }
-      else if (S.following && !S.jumping && d > 2 && !userScrolled()) { stick(); return; }   // 不是使用者捲的：馬上貼回去
       S.lastScrollTop = st;
       updateJump();
+      scheduleTimelineActive();
       if (S.deferred.size && !flushDeferred.q) { flushDeferred.q = true; raf(flushDeferred); }
     }, { passive: true });
     // 網頁裡有沒有真的聚焦在可編輯欄位：元素可能在 focusout 前被移除，所以事件目標不足以維持狀態。
@@ -489,6 +538,7 @@
       this.msgs = new Map();   // message.id → {blocks:[], byIndex: Map}
       this.curMsg = null;
       this.replyTime = null;
+      this.turnTime = null;
       this.onStep = null;      // 子代理：有新工具時通知 Task 卡片
     }
     getTurn() {
@@ -496,7 +546,9 @@
       if (!this.turn || !this.turn.isConnected) {
         this.turn = el('section', 'turn assistant');
         this.turn.dataset.qid = this.quoteID || '';
+        if (this.turnTime) this.turn.dataset.time = this.turnTime;
         this.container.appendChild(this.turn);
+        if (!S.bulk && !S.historyMode) scheduleTimeline('append', false);
       }
       return this.turn;
     }
@@ -516,7 +568,7 @@
       this.group = null;
       g.end(forced);
     }
-    endTurn() { this.closeGroup(false); if (this.main && this.turn) addTurnCopy(this.turn, this.replyTime); this.turn = null; this.quoteID = null; this.replyTime = null; }
+    endTurn() { this.closeGroup(false); if (this.main && this.turn) addTurnCopy(this.turn, this.replyTime); this.turn = null; this.quoteID = null; this.replyTime = null; this.turnTime = null; }
     msg(id) {
       id = id || this.curMsg || '_';
       let m = this.msgs.get(id);
@@ -707,6 +759,7 @@
   class TextBlock {
     constructor(parent, animate) {
       this.type = 'text';
+      this.turn = parent && parent.classList && parent.classList.contains('turn') ? parent : null;
       this.el = parent.appendChild(el('div', 'md'));
       this.el._tb = this;    // 「複製」整段回覆時拿原文（Markdown）
       this.raw = '';
@@ -715,12 +768,26 @@
       this.done = false;
       this.animate = animate;
       this.parts = [];       // [{key, nodes}]
+      invalidateTimelineTurn(this.turn);
     }
-    append(t) { this.raw += t; this.kick(); }
+    append(t) {
+      const prevLen = this.raw.length;
+      this.raw += t;
+      this.kick();
+      if (this.raw.length !== prevLen && this.turn) {
+        invalidateTimelineTurn(this.turn);
+        if (prevLen < 160 && !S.bulk && !S.historyMode) scheduleTimeline('update', false);
+      }
+    }
     setFull(t, isFinal) {
+      const prevRaw = this.raw;
       if (typeof t === 'string' && t.length >= this.raw.length) this.raw = t;
       else if (typeof t === 'string' && !t.startsWith(this.raw)) this.raw = t;
       if (isFinal) this.final = true;
+      if (this.raw !== prevRaw && this.turn) {
+        invalidateTimelineTurn(this.turn);
+        if (prevRaw.length < 160 && !S.bulk && !S.historyMode) scheduleTimeline('update', false);
+      }
       if (!this.animate) { this.shown = this.raw.length; this.renderNow(); return; }
       this.kick();
     }
@@ -825,53 +892,143 @@
 
   // ───────────────────────── 思考 ─────────────────────────
   class ThinkBlock {
-    constructor(parent, live) {
+    constructor(ctx, parent, opts = {}) {
+      this.ctx = ctx;
       this.type = 'thinking';
-      this.el = parent.appendChild(el('div', 'think' + (live ? ' live' : '')));
-      this.head = this.el.appendChild(el('button', 'think-h'));
-      this.head.type = 'button';
-      this.label = this.head.appendChild(el('span', 'think-l', live ? 'Thinking…' : 'Thought'));
-      this.extra = this.head.appendChild(el('span', 'think-x'));
-      this.body = null;
+      this.redacted = !!opts.redacted;
+      this.inline = !this.redacted && !!opts.inline;
+      this._live = !!opts.live;
+      this.el = parent.appendChild(el('div', 'think' + (this.inline ? ' think-inline' : '') + (this._live ? ' live' : '')));
+      this.el._think = this;
       this.text = '';
       this.start = Date.now();
       this.final = false;
-      this.head.addEventListener('click', () => { this.userToggled = true; this.toggle(); });
-      // 還在想的時候展開（字邊來邊顯示），想完自動收起
-      if (live) { this.autoOpened = true; this.body = this.el.appendChild(el('div', 'think-b')); this.el.classList.add('open'); }
+      this._raf = 0;
+      if (this.inline) {
+        this.head = this.el.appendChild(el('div', 'think-tag'));
+        this.label = this.head.appendChild(el('span', 'think-l', L('思考中的說明')));
+        this.extra = null;
+        this.body = this.el.appendChild(el('div', 'think-b'));
+      } else {
+        this.head = this.el.appendChild(el('button', 'think-h'));
+        this.head.type = 'button';
+        this.label = this.head.appendChild(el('span', 'think-l', this._live ? 'Thinking…' : 'Thought'));
+        this.extra = this.head.appendChild(el('span', 'think-x'));
+        this.body = null;
+        this.head.addEventListener('click', () => { this.userToggled = true; this.toggle(); });
+      }
       this.refresh();
     }
-    // 一個字一個字來的時候不要每次都整段重畫：合併到下一個畫面更新
+    promote() {
+      if (this.inline || this.redacted) return;
+      this.inline = true;
+      this.el.classList.add('think-inline');
+      this.el.classList.remove('has', 'open');
+      const tag = el('div', 'think-tag');
+      this.label = tag.appendChild(el('span', 'think-l', L('思考中的說明')));
+      this.extra = null;
+      if (this.head) this.head.replaceWith(tag);
+      else this.el.prepend(tag);
+      this.head = tag;
+      if (!this.body) this.body = this.el.appendChild(el('div', 'think-b'));
+      this.body.hidden = false;
+      this.body.textContent = this.text;
+
+      const g = this.group;
+      if (!g) return;
+      this.group = null;
+      const turn = g.el.parentElement;
+      if (!turn) return;
+      const kids = [...g.list.children];
+      const idx = kids.indexOf(this.el);
+      if (idx < 0) return;
+      const before = kids.slice(0, idx);
+      const after = kids.slice(idx + 1);
+      if (!before.length && !after.length) {
+        turn.insertBefore(this.el, g.el);
+        g.el.remove();
+        S.deferred.delete(g);
+        if (this.ctx && this.ctx.group === g) this.ctx.group = null;
+      } else if (before.length && !after.length) {
+        g.el.after(this.el);
+        if (this.ctx && this.ctx.group === g) this.ctx.closeGroup(false);
+        else g.refresh();
+      } else if (!before.length && after.length) {
+        turn.insertBefore(this.el, g.el);
+        g.refresh();
+      } else {
+        const g2 = new StepGroup(turn);
+        g.el.after(this.el);
+        this.el.after(g2.el);
+        const afterSet = new Set(after);
+        for (const node of after) {
+          g2.list.appendChild(node);
+          if (node._think) node._think.group = g2;
+        }
+        const stayTools = [];
+        for (const t of g.tools) {
+          if (afterSet.has(t.el)) { t.group = g2; g2.tools.push(t); }
+          else stayTools.push(t);
+        }
+        g.tools = stayTools;
+        if (this.ctx && this.ctx.group === g) {
+          this.ctx.group = g2;
+          g.end(false);
+        } else {
+          g.refresh();
+          if (g.ended) g2.end(g.forced);
+        }
+      }
+    }
+    // 一個字一個字來的時候不要每次都整段重畫：合併到下一個畫面更新；第一段非空白文字立即升格出步驟列
     append(t) {
+      if (!t || this.redacted) return;
       this.text += t;
+      if (!this.inline && /\S/.test(this.text)) this.promote();
       if (!this._raf) this._raf = requestAnimationFrame(() => { this._raf = 0; this.refresh(); });
     }
     tokens() {}   // 思考中不顯示進度，想完才顯示花了多久
     setFull(t, durMs, stopped) {
-      if (typeof t === 'string' && t.length >= this.text.length) this.text = t;
+      if (!this.redacted && typeof t === 'string' && t.length >= this.text.length) this.text = t;
+      if (!this.inline && !this.redacted && /\S/.test(this.text)) this.promote();
       this.finish(durMs, stopped);
     }
     finish(durMs, stopped) {
-      if (this.final) return;
+      if (this._raf) { cancelAnimationFrame(this._raf); this._raf = 0; }
+      if (this.final) { this.refresh(); return; }
       this.final = true;
       this.el.classList.remove('live');
-      const ms = durMs != null ? durMs : Date.now() - this.start;
-      const sec = Math.max(1, Math.round(ms / 1000));
-      this.label.textContent = stopped ? `Thought for ${sec}s (interrupted)` : `Thought for ${sec}s`;
-      this.extra.textContent = '';
-      if (this.autoOpened && !this.userToggled && this.body) { this.body.hidden = true; this.el.classList.remove('open'); }
+      if (!this.inline) {
+        if (durMs != null || this._live) {
+          const ms = durMs != null ? durMs : Date.now() - this.start;
+          const sec = Math.max(1, Math.round(ms / 1000));
+          this.label.textContent = stopped ? `Thought for ${sec}s (interrupted)` : `Thought for ${sec}s`;
+        } else {
+          this.label.textContent = stopped ? 'Thought (interrupted)' : 'Thought';
+        }
+        if (this.extra) this.extra.textContent = '';
+        if (this.body) { this.body.hidden = true; this.el.classList.remove('open'); }
+      }
       this.refresh();
     }
     refresh() {
-      if (!this._has) this._has = /\S/.test(this.text);
-      const has = this._has;
-      this.el.classList.toggle('has', has);
-      this.head.disabled = !has;
-      if (this.body) this.body.textContent = this.text;
-      if (this.autoOpened && !this.final && S.following) stick();   // 思考一邊長、畫面一邊往上（使用者沒往上捲時）
+      if (this.inline) {
+        if (this.body) {
+          this.body.hidden = false;
+          this.body.textContent = this.text;
+        }
+        if (!this.final && S.following) stick();
+        return;
+      }
+      if (!this.redacted && /\S/.test(this.text)) {
+        this.promote();
+        return;
+      }
+      this.el.classList.remove('has');
+      if (this.head && this.head.tagName === 'BUTTON') this.head.disabled = true;
     }
     toggle() {
-      if (!this.text.trim()) return;
+      if (this.inline || this.redacted || !this.text.trim()) return;
       if (!this.body) { this.body = this.el.appendChild(el('div', 'think-b')); this.body.textContent = this.text; }
       else this.body.hidden = !this.body.hidden;
       this.el.classList.toggle('open', !this.body.hidden);
@@ -1769,6 +1926,7 @@
     const parsed = Q.parse(text);
     text = parsed.text;
     t.dataset.qid = opts.qid || Q.fallbackID('user', text);
+    if (opts.time) t.dataset.time = opts.time;
     const refs = opts.quotes || parsed.quotes;
     if (refs.length) {
       const labels = b.appendChild(el('div', 'quote-labels'));
@@ -1790,6 +1948,13 @@
       }
     }
     const foot = t.appendChild(el('div', 'user-actions'));
+    if (text) {
+      const copy = foot.appendChild(el('button', 'turn-copy icon-btn'));
+      copy.type = 'button';
+      copy.innerHTML = COPY_ICON;
+      copy.setAttribute('aria-label', L('複製'));
+      copy.title = L('複製');
+    }
     addQuoteButton(t, foot);
     (opts.queued ? queueBox : log).appendChild(t);
     return t;
@@ -1871,12 +2036,11 @@
     }
   }
   function bangHistoryTurn(r) { if (r && r.rec) bangCard(r.rec); }
-  // 排隊中的泡泡：agy 不支援中途插話；本機模型會在工具批次間消化插話佇列。
+  // 排隊中的泡泡：本機模型會在工具批次間消化插話佇列。
   function queueNote(t, uuid, now) {
     let n = t.querySelector('.queued-note');
     if (!n) n = t.appendChild(el('div', 'queued-note'));
     n.innerHTML = '';
-    if (S.agent === 'agy') { n.textContent = L('agy 不支援中途插話，會在這輪結束後送出'); return; }
     if (now) {
       n.textContent = S.agent === '本機模型'
         ? L('插話中…（目前工具回合結束後、下次呼叫模型前送出）')
@@ -1936,7 +2100,10 @@
     if (!stopped && !isErr) parts.push(L('完成'));
     if (o.duration_ms) parts.push(fmtDur(o.duration_ms));
     const timeLabel = resolveReplyTime(o);
-    if (timeLabel) parts.push(timeLabel);
+    if (timeLabel) {
+      parts.push(timeLabel);
+      if (turn) turn.dataset.time = timeLabel;
+    }
     // 不顯示 total_cost_usd：訂閱登入時那只是「換算成 API 價格」的估計，不會真的收費，顯示出來容易誤會
     if (isErr) {
       const msg = o.result || (Array.isArray(o.errors) && o.errors.join('；')) || ({ error_max_turns: L('達到回合上限'), error_during_execution: L('執行中發生錯誤'), error_max_budget_usd: L('達到花費上限') }[o.subtype]) || L('發生錯誤');
@@ -2057,7 +2224,16 @@
     if (live && m.completedFromHistory) { m.ignoredIndices.add(index); return null; }
     let b;
     if (cb.type === 'text') b = new TextBlock(ctx.breakParent(), live);
-    else if (cb.type === 'thinking' || cb.type === 'redacted_thinking') { b = new ThinkBlock(ctx.stepParent(), true); ctx.addStep(b); }
+    else if (cb.type === 'thinking' || cb.type === 'redacted_thinking') {
+      const isRedacted = cb.type === 'redacted_thinking';
+      const initText = isRedacted ? '' : (cb.thinking || '');
+      const hasText = !isRedacted && /\S/.test(initText);
+      const parent = hasText ? ctx.breakParent() : ctx.stepParent();
+      b = new ThinkBlock(ctx, parent, { live: true, inline: hasText, redacted: isRedacted });
+      b._streamed = true;
+      if (!hasText) ctx.addStep(b);
+      if (initText) b.append(initText);
+    }
     else if (cb.type === 'tool_use' || cb.type === 'server_tool_use' || cb.type === 'mcp_tool_use') b = makeTool(ctx, cb.id, cb.name, cb.input && Object.keys(cb.input).length ? cb.input : null);
     else return null;
     m.blocks.push(b);
@@ -2081,13 +2257,19 @@
       ctx.quoteID = msg.id || o.uuid || Q.fallbackID('assistant', JSON.stringify(msg));
       if (ctx.turn) ctx.turn.dataset.qid = ctx.quoteID;
     }
-    if (!live && ctx.main) {
+    if (ctx.main) {
       const rt = resolveReplyTime(o);
-      if (rt) ctx.replyTime = rt;
+      if (rt) {
+        if (!live) ctx.replyTime = rt;
+        ctx.turnTime = rt;
+        if (ctx.turn) ctx.turn.dataset.time = rt;
+      }
     }
     const m = ctx.msg(msg.id);
     if (!live && msg.stop_reason) m.completedFromHistory = true;
-    for (const blk of msg.content || []) {
+    const content = msg.content || [];
+    for (let ci = 0; ci < content.length; ci++) {
+      const blk = content[ci];
       if (!blk) continue;
       if (blk.type === 'tool_use' || blk.type === 'server_tool_use' || blk.type === 'mcp_tool_use') {
         const existing = S.tools.get(blk.id);
@@ -2109,14 +2291,32 @@
         continue;
       }
       if (blk.type === 'thinking' || blk.type === 'redacted_thinking') {
+        const isRedacted = blk.type === 'redacted_thinking';
+        const txt = isRedacted ? '' : (blk.thinking || '');
+        const hasText = !isRedacted && /\S/.test(txt);
         let b = m.blocks.find((x) => x.type === 'thinking' && !x.final);
-        if (!b) {
-          if (!live && !(blk.thinking || '').trim()) continue; // 舊對話裡空白的思考就不畫
-          b = new ThinkBlock(ctx.stepParent(), false);
-          ctx.addStep(b);
-          m.blocks.push(b);
+        if (!b && live) {
+          const byIdx = m.byIndex.get(ci);
+          if (byIdx && byIdx.type === 'thinking' && byIdx._streamed && !byIdx._ackedByAssistant && byIdx.redacted === isRedacted) {
+            b = byIdx;
+          } else {
+            b = m.blocks.find((x) =>
+              x.type === 'thinking' && x._streamed && !x._ackedByAssistant && x.redacted === isRedacted
+              && (isRedacted || !txt || !x.text || x.text === txt || txt.startsWith(x.text) || x.text.startsWith(txt))
+            );
+          }
         }
-        b.setFull(blk.thinking || '', o.thinking_duration_ms);
+        if (!b && hasText && m.blocks.some((x) => x.type === 'thinking' && x.text === txt)) continue;
+        if (!b) {
+          if (!live && !hasText) continue; // 舊對話裡空白的思考（含 redacted_thinking）就不畫
+          const parent = hasText ? ctx.breakParent() : ctx.stepParent();
+          b = new ThinkBlock(ctx, parent, { live: false, inline: hasText, redacted: isRedacted });
+          if (!hasText) ctx.addStep(b);
+          m.blocks.push(b);
+        } else {
+          b._ackedByAssistant = true;
+        }
+        b.setFull(txt, o.thinking_duration_ms);
         continue;
       }
       if (/_tool_result$/.test(blk.type) && blk.tool_use_id) {
@@ -2182,7 +2382,8 @@
     const ctx = ctxFor(o);
     const c = o.message && o.message.content;
     const tur = o.tool_use_result !== undefined ? o.tool_use_result : o.toolUseResult;
-    if (typeof c === 'string') { if (!live) userText(c, [], o.uuid || Q.fallbackID('user', JSON.stringify(c))); else if (INTERRUPT_RE.test(c)) stoppedNote(); return; }
+    const time = live ? null : resolveReplyTime(o);
+    if (typeof c === 'string') { if (!live) userText(c, [], o.uuid || Q.fallbackID('user', JSON.stringify(c)), time); else if (INTERRUPT_RE.test(c)) stoppedNote(); return; }
     if (!Array.isArray(c)) return;
     const texts = [], images = [];
     const results = c.filter((b) => b && b.type === 'tool_result');
@@ -2204,7 +2405,7 @@
       if (texts.some((t) => INTERRUPT_RE.test(t))) stoppedNote();
       return;
     }
-    if (!results.length && (texts.length || images.length)) userText(texts.join('\n'), images, o.uuid || Q.fallbackID('user', JSON.stringify(c)));
+    if (!results.length && (texts.length || images.length)) userText(texts.join('\n'), images, o.uuid || Q.fallbackID('user', JSON.stringify(c)), time);
     else if (texts.some((t) => INTERRUPT_RE.test(t))) stoppedNote();
   }
   function stoppedNote() {
@@ -2222,7 +2423,7 @@
     n.title = raw.length > 2000 ? raw.slice(0, 2000) + '…' : raw;
   }
   // 舊對話裡的使用者文字：過濾系統插入的東西
-  function userText(text, images, qid) {
+  function userText(text, images, qid, time) {
     let t = String(text || '');
     if (INTERRUPT_RE.test(t.trim())) { stoppedNote(); return; }
     if (/^<(local-command-caveat|system-reminder)>/.test(t.trim())) return;
@@ -2248,7 +2449,7 @@
     if (cmd && /^\/?rename$/.test(cmd[1].trim())) return;
     if (cmd) {
       const args = (t.match(/<command-args>([\s\S]*?)<\/command-args>/) || [])[1] || '';
-      userBubble(`${cmd[1].startsWith('/') ? '' : '/'}${cmd[1]} ${args}`.trim(), images, { cmd: true, qid });
+      userBubble(`${cmd[1].startsWith('/') ? '' : '/'}${cmd[1]} ${args}`.trim(), images, { cmd: true, qid, time });
       return;
     }
     const out = t.match(/<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/);
@@ -2258,14 +2459,14 @@
     const lead = t.match(BANG_LEAD_RE);
     if (lead) {
       const rest = t.slice(lead[0].length).trim();
-      if (rest) { userBubble(rest, images, { qid, bang: (lead[0].match(/<bash-input>/g) || []).length }); return; }
+      if (rest) { userBubble(rest, images, { qid, time, bang: (lead[0].match(/<bash-input>/g) || []).length }); return; }
     }
     const bash = t.match(/<bash-input>([\s\S]*?)<\/bash-input>/);
-    if (bash) { userBubble('! ' + bash[1], images, { cmd: true, qid }); return; }
+    if (bash) { userBubble('! ' + bash[1], images, { cmd: true, qid, time }); return; }
     if (/<bash-(stdout|stderr)>/.test(t)) return;
     t = t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
     if (!t && !(images && images.length)) return;
-    userBubble(t, images, { qid });
+    userBubble(t, images, { qid, time });
   }
 
   function renderBgLine() {
@@ -2356,11 +2557,13 @@
     const last = log.lastElementChild;
     if (last && last.classList.contains('retry-notice')) last.dataset.retryClosed = '1';
     S.interrupted = false;
+    if (S.agent === 'agy') return; // 等各則 user_input 回送再移動泡泡
     // 還在排隊的：這一輪結束後 Claude 接著就讀，照順序移進對話。
     // 上一輪移進來的到這裡已經跑完一輪＝確定讀到了；這輪移進來的先記著，程序在讀之前就結束的話標「沒送到」
     unconfirmed.clear();
     for (const [u, t] of queued) { takeQueued(t); unconfirmed.set(u, t); }
     queued.clear();
+    flushTimeline('update');
   }
   // 排隊的訊息還沒被讀，程序就結束了 → 原本當成已送出、刪不掉；改成標「沒送到」＋刪除
   function markLost(t) {
@@ -2369,7 +2572,7 @@
     n.appendChild(document.createTextNode(L('沒送到：結束前沒有讀到這則 · ')));
     const b = n.appendChild(el('button', 'queued-now', L('刪除')));
     b.type = 'button';
-    b.addEventListener('click', () => t.remove());
+    b.addEventListener('click', () => { t.remove(); flushTimeline('update'); });
   }
 
   // ───────────────────────── 對外介面（Swift 呼叫） ─────────────────────────
@@ -2381,6 +2584,41 @@
   }
   const lum = (rgb) => { const f = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }; return 0.2126 * f(rgb[0]) + 0.7152 * f(rgb[1]) + 0.0722 * f(rgb[2]); };
 
+  function applyExtractedFonts(list) {
+    const id = 'wb-extracted-fonts';
+    const aliases = { ui: null, mono: null };
+    const rules = [];
+    if (Array.isArray(list)) {
+      for (const group of list) {
+        if (!group || typeof group !== 'object') continue;
+        const family = String(group.family || '').replace(/[^A-Za-z0-9_-]/g, '');
+        const role = group.role === 'ui' ? 'ui' : group.role === 'mono' ? 'mono' : null;
+        const faces = Array.isArray(group.faces) ? group.faces : [];
+        if (!family || !role || !faces.length) continue;
+        let added = 0;
+        for (const face of faces) {
+          if (!face || typeof face !== 'object') continue;
+          const url = String(face.url || '');
+          if (!/^codenv-font:\/\/font\/[0-9a-f]{24}\.ttf$/.test(url)) continue;
+          const w = Math.max(100, Math.min(900, Math.round(+face.weight || 400)));
+          const style = face.style === 'italic' ? 'italic' : 'normal';
+          rules.push(`@font-face{font-family:"${family}";src:url("${url}");font-weight:${w};font-style:${style};}`);
+          added++;
+        }
+        if (added > 0) aliases[role] = family;
+      }
+    }
+    const existing = document.getElementById(id);
+    if (!rules.length) {
+      if (existing) existing.remove();
+      return aliases;
+    }
+    const css = rules.join('\n');
+    const styleEl = existing || document.head.appendChild(Object.assign(document.createElement('style'), { id }));
+    if (styleEl.textContent !== css) styleEl.textContent = css;
+    return aliases;
+  }
+
   let busyTimer = null;
   const wb = {
     pathsChecked,
@@ -2388,9 +2626,15 @@
       LOCALE = table || {};
       document.title = L('對話');
     },
+    setShowThinking(on) {
+      document.documentElement.classList.toggle('hide-thinking', !on);
+      if (S.following) stick();
+      updateJump();
+    },
     setTheme(t) {
       t = t || {};
       const st = document.documentElement.style;
+      const extracted = applyExtractedFonts(t.extractedFonts);
       if (t.bg) st.setProperty('--bg', t.bg);
       if (t.fg) st.setProperty('--fg', t.fg);
       const ansi = Array.isArray(t.ansi) ? t.ansi : [];
@@ -2402,11 +2646,17 @@
         const rgb = hexToRgb(accent);
         if (rgb) st.setProperty('--on-accent', lum(rgb) > 0.28 ? '#0b0d10' : '#ffffff');
       }
-      if (t.monoFont) st.setProperty('--mono', `"${String(t.monoFont).replace(/"/g, '')}", ui-monospace, "SF Mono", Menlo, monospace`);
+      if (t.monoFont) {
+        const monoName = String(t.monoFont).replace(/["\\]/g, '');
+        const monoLead = extracted.mono ? `"${extracted.mono}", "${monoName}"` : `"${monoName}"`;
+        st.setProperty('--mono', `${monoLead}, ui-monospace, "SF Mono", Menlo, monospace`);
+      }
       if (t.monoSize) st.setProperty('--mono-size', Math.max(10, Math.min(20, +t.monoSize)) + 'px');
       // 聊天字型可跟終端機或介面設定走；沒設定時回到 CSS 的系統字型。
       if (t.bodyFont) {
-        st.setProperty('--sans', `"${String(t.bodyFont).replace(/["\\]/g, '')}", -apple-system, "PingFang TC", sans-serif`);
+        const bodyName = String(t.bodyFont).replace(/["\\]/g, '');
+        const bodyLead = extracted.ui ? `"${extracted.ui}", "${bodyName}"` : `"${bodyName}"`;
+        st.setProperty('--sans', `${bodyLead}, -apple-system, "PingFang TC", sans-serif`);
         st.setProperty('--body-size', (+t.bodySize || 15).toFixed(2) + 'px');
         st.setProperty('--body-weight', String(t.bodyWeight || 400));
         st.setProperty('--mono-size', ((+t.bodySize || 15) * 0.9).toFixed(2) + 'px');
@@ -2414,7 +2664,9 @@
         st.removeProperty('--body-size');
         st.removeProperty('--body-weight');
         if (t.interfaceFont) {
-          st.setProperty('--sans', `"${String(t.interfaceFont).replace(/["\\]/g, '')}", -apple-system, "PingFang TC", sans-serif`);
+          const uiName = String(t.interfaceFont).replace(/["\\]/g, '');
+          const uiLead = extracted.ui ? `"${extracted.ui}", "${uiName}"` : `"${uiName}"`;
+          st.setProperty('--sans', `${uiLead}, -apple-system, "PingFang TC", sans-serif`);
         } else {
           st.removeProperty('--sans');
         }
@@ -2423,6 +2675,9 @@
       if (dark == null && t.bg) { const rgb = hexToRgb(t.bg); dark = rgb ? lum(rgb) < 0.3 : true; }
       document.documentElement.dataset.theme = dark ? 'dark' : 'light';
       st.colorScheme = dark ? 'dark' : 'light';
+      if (typeof t.showThinking === 'boolean') {
+        wb.setShowThinking(t.showThinking);
+      }
     },
     history(records) {
       resetState();
@@ -2446,6 +2701,7 @@
       S.following = true;
       stick();
       raf(stick);
+      flushTimeline('replace');
     },
     // 同步顯示（對話在別處進行）：把紀錄檔新長出來的記錄接在後面，不清空畫面
     historyAppend(records) {
@@ -2462,6 +2718,7 @@
       S.batch++;
       S.historyMode = prevHl;
       stick();
+      flushTimeline('append');
     },
     event(o) {
       if (typeof o === 'string') { try { o = JSON.parse(o); } catch (_) { return; } }
@@ -2475,27 +2732,33 @@
     },
     localUser(m) {
       m = m || {};
+      const time = (typeof m.time === 'string' && m.time)
+        ? m.time
+        : (formatReplyTime(m.timestamp || new Date().toISOString()) || '');
       const noticeParent = m.queued ? queueBox : log;
       if (m.notice && m.uuid) {
         const n = queuedNotice(String(m.notice), noticeParent);
         n.dataset.qid = m.uuid;
       }
       if (m.queued && m.uuid) {
-        const t = userBubble(m.text || '', m.images || [], { queued: true, bang: m.bang, qid: m.uuid, quotes: m.quotes });
+        const t = userBubble(m.text || '', m.images || [], { queued: true, bang: m.bang, qid: m.uuid, quotes: m.quotes, time });
         queued.set(m.uuid, t);
         queueNote(t, m.uuid, !!m.now);
         S.lastLocal = { uuid: m.uuid, el: t };
       } else {
         S.interrupted = false;
-        S.lastLocal = { uuid: m.uuid, el: userBubble(m.text || '', m.images || [], { bang: m.bang, qid: m.uuid, quotes: m.quotes }) };
+        S.lastLocal = { uuid: m.uuid, el: userBubble(m.text || '', m.images || [], { bang: m.bang, qid: m.uuid, quotes: m.quotes, time }) };
       }
       // 送出＝扣上卡扣：之後 Claude 的思考、回覆一直貼在最新一行，直到使用者自己往上捲
+      S.pinnedActive = null;
+      S.holdUnfollow = null;
       S.magnet = true;
       S.following = true;
       S.jumping = false;
       S.userScrollAt = 0;
       stick();
       updateJump();
+      flushTimeline('append');
     },
     localAutomatedNotice(m) {
       m = m || {};
@@ -2522,10 +2785,11 @@
       unconfirmed.delete(uuid);
       if (target) target.remove();
       for (const n of document.querySelectorAll('.notice.queued-notice')) if (n.dataset.qid === uuid) n.remove();
+      flushTimeline('update');
     },
     // Claude 讀進了這則（回送）：從排隊區移進對話
     // ! 指令：開始（卡片出現）、輸出一段、結束（最後完整的資料）
-    bangStart(rec) { bangCard(Object.assign({ status: 'running', segs: [] }, rec)); S.magnet = true; S.following = true; stick(); },
+    bangStart(rec) { bangCard(Object.assign({ status: 'running', segs: [] }, rec)); S.pinnedActive = null; S.holdUnfollow = null; S.magnet = true; S.following = true; stick(); },
     bangOut(id, text, isErr) {
       const c = bangCards.get(id);
       if (!c) return;
@@ -2550,11 +2814,20 @@
       queued.delete(uuid);
       takeQueued(t);
       stick();
+      flushTimeline('update');
     },
     // 這一輪結束：還在排隊的照順序移進對話（Claude 接著就會讀）
     // 輸入框是空的按 ⌃ Enter：排隊中的訊息全部馬上插話（跟按每則的「馬上插話」一樣）
+    agySteerFailed() {
+      if (S.agent === 'agy') {
+        for (const [uuid, t] of queued) queueNote(t, uuid, false);
+      }
+    },
     sendQueuedNow() {
-      for (const [uuid, t] of queued) { queueNote(t, uuid, true); post({ type: 'sendNow', uuid }); }
+      for (const [uuid, t] of queued) {
+        queueNote(t, uuid, true); post({ type: 'sendNow', uuid });
+        if (S.agent === 'agy') break; // 重開一次就會帶上整個佇列
+      }
       return queued.size;
     },
     // 程序結束：還沒被讀進去的（排隊中的、剛移進對話還沒確認的）都沒送到
@@ -2565,6 +2838,7 @@
       queued.clear();
       unconfirmed.clear();
       stick();
+      flushTimeline('update');
     },
     permissionResolved(id, note) {
       const p = S.perms.get(id);
@@ -2615,6 +2889,64 @@
       if (typingTitle) typingTitle.textContent = `${S.agent} 正在處理`;
     },
     notice(text) { notice(String(text || '')); stick(); },
+    mcpUnlock() { for (const b of log.querySelectorAll('.mcp-card button')) b.disabled = false; },
+    mcpPanel(d) {
+      d = d || {};
+      for (const old of log.querySelectorAll('.mcp-card')) old.remove();
+      S.ctxMain.endTurn();
+      const statusLabel = (st) => {
+        switch (st) {
+          case 'connected': return L('已連線');
+          case 'failed': return L('連線失敗');
+          case 'needs-auth': return L('需要登入');
+          case 'pending': return L('連線中');
+          case 'disabled': return L('已停用');
+          default: return String(st || '');
+        }
+      };
+      const card = el('div', 'mcp-card');
+      card.appendChild(el('div', 'mcp-head', L('MCP 伺服器')));
+      if (d.note) card.appendChild(el('div', 'mcp-note', String(d.note)));
+      const servers = Array.isArray(d.servers) ? d.servers : [];
+      if (!servers.length) {
+        card.appendChild(el('div', 'mcp-empty', L('目前沒有設定 MCP 伺服器')));
+      } else {
+        const list = card.appendChild(el('div', 'mcp-list'));
+        let hasDynamic = false;
+        for (const s of servers) {
+          if (!s || typeof s !== 'object') continue;
+          const name = String(s.name || '');
+          const st = String(s.status || '');
+          const scope = s.scope ? String(s.scope) : '';
+          if (scope === 'dynamic') hasDynamic = true;
+          const row = list.appendChild(el('div', 'mcp-row'));
+          const main = row.appendChild(el('div', 'mcp-row-main'));
+          main.appendChild(el('span', 'mcp-name', name));
+          const stCls = ['connected', 'failed', 'needs-auth', 'pending', 'disabled'].includes(st) ? ' st-' + st : '';
+          main.appendChild(el('span', 'mcp-status' + stCls, statusLabel(st)));
+          if (scope !== 'dynamic') {
+            const btn = main.appendChild(el('button', 'mcp-btn', st === 'disabled' ? L('啟用') : L('重新連線')));
+            btn.type = 'button';
+            btn.addEventListener('click', () => {
+              btn.disabled = true;
+              post({ type: 'mcpReconnect', name });
+            });
+          }
+          if (s.error) row.appendChild(el('div', 'mcp-err', String(s.error)));
+        }
+        if (hasDynamic) {
+          const foot = card.appendChild(el('div', 'btns mcp-foot'));
+          const restartBtn = foot.appendChild(el('button', '', L('重啟這一格的 Claude')));
+          restartBtn.type = 'button';
+          restartBtn.addEventListener('click', () => {
+            restartBtn.disabled = true;
+            post({ type: 'mcpRestart' });
+          });
+        }
+      }
+      log.appendChild(card);
+      stick();
+    },
     // 右下角桌寵空位：最底下留高度、「↓ 最新」讓開寬度（0 0＝沒有空位）
     // 程式碼顏色（設定頁）：{keyword, type, function, string, number, attr, comment} → #RRGGBB；null＝照 iTerm 的 ANSI 顏色
     setCodeColors(map) {
@@ -2658,15 +2990,21 @@
       const first = log.firstChild;
       while (box.firstChild) log.insertBefore(box.firstChild, first);
       S.hasOlder = !!more;
-      if (more) wb.moreAbove();
-      s.scrollTop = top + (s.scrollHeight - before);
+      if (more) wb.moreAbove(true);
+      const deltaH = s.scrollHeight - before;
+      s.scrollTop = top + deltaH;
+      if (S.holdUnfollow) S.holdUnfollow.scrollTop += deltaH;
+      if (S.pinnedActive) S.pinnedActive.scrollTop += deltaH;
       S.loadingOlder = false;
       renderQuotes();
       continueQuoteJump();
+      flushTimeline('prepend');
     },
     // 最上面放「往上捲載入更早的訊息」，捲到頂端附近就跟 App 要
     scrollEdge(top) {
       if (!top) { jumpToBottom(); return; }
+      S.pinnedActive = null;
+      S.holdUnfollow = null;
       release('⌘ ↑');
       S.following = false;
       S.jumping = false;
@@ -2679,19 +3017,92 @@
       } else s.scrollTop = 0;
       S.lastScrollTop = s.scrollTop;
       updateJump();
+      reportTimelineActive();
     },
-    moreAbove() {
-      if (log.querySelector('.notice.more-top')) return;
-      const n = el('div', 'notice more-top', L('往上捲可以載入更早的訊息'));
-      log.insertBefore(n, log.firstChild);
+    setTimelineReporting(on) {
+      const next = !!on;
+      if (next === timelineReporting) {
+        if (next && (timelineDirty || !lastTimelineSig)) flushTimeline(timelinePendingChange || 'replace');
+        return;
+      }
+      timelineReporting = next;
+      if (!next) {
+        // 還沒送出的更新要記成 dirty，重開時補送
+        if (timelineTimer) timelineDirty = true;
+        clearTimeout(timelineTimer);
+        timelineTimer = null;
+        clearTimeout(timelineActiveTimer);
+        timelineActiveTimer = null;
+        return;
+      }
+      if (timelineDirty || !lastTimelineSig) {
+        flushTimeline(timelinePendingChange || 'replace');
+      } else {
+        reportTimelineActive();
+      }
+    },
+    scrollToTurn(id) {
+      const targetId = String(id || '');
+      if (!targetId) return false;
+      const turns = timelineTurns();
+      if (!turns.length) return false;
+      const idx = turns.findIndex((t) => (t.dataset.tlid || t.dataset.qid || '') === targetId || t.dataset.qid === targetId);
+      if (idx < 0) return false;
+      const target = turns[idx];
+      if (idx === turns.length - 1) {
+        jumpToBottom();
+        return true;
+      }
+      clearTimeout(jumpToBottom.t);
+      const jumpAt = Date.now();
+      const seq = ++timelineJumpSeq;
+      S.following = false;
+      S.magnet = false;
+      S.jumping = false;
+      S.userScrollAt = jumpAt;
+      S.suppressAutoOlderUntil = jumpAt + 500;
+      const apply = () => {
+        if (!target.isConnected) return;
+        const s = sc();
+        const r = turnRect(target, idx, s);
+        const maxTop = Math.max(0, s.scrollHeight - s.clientHeight);
+        const nextTop = Math.max(0, Math.min(maxTop, Math.round(s.scrollTop + r.top - 30)));
+        S.holdUnfollow = { scrollTop: nextTop };
+        s.scrollTop = nextTop;
+        S.lastScrollTop = s.scrollTop;
+        const tid = target.dataset.tlid || target.dataset.qid || targetId;
+        const clampedAtBottom = distFromBottom() < 6;
+        S.holdUnfollow = clampedAtBottom ? { scrollTop: s.scrollTop } : null;
+        S.pinnedActive = clampedAtBottom ? { id: tid, scrollTop: s.scrollTop } : null;
+        updateJump();
+        reportTimelineActive();
+      };
+      apply();
+      raf(() => {
+        if (seq !== timelineJumpSeq || S.following || S.jumping || S.magnet || S.userScrollAt !== jumpAt) return;
+        apply();
+      });
+      target.classList.remove('quote-flash');
+      if (typeof target.offsetWidth === 'number') void target.offsetWidth;
+      target.classList.add('quote-flash');
+      clearTimeout(target._qfTimer);
+      target._qfTimer = setTimeout(() => target.classList.remove('quote-flash'), 1800);
+      return true;
+    },
+    moreAbove(silent = false) {
+      if (!log.querySelector('.notice.more-top')) {
+        const n = el('div', 'notice more-top', L('往上捲可以載入更早的訊息'));
+        log.insertBefore(n, log.firstChild);
+      }
       S.hasOlder = true;
+      if (!silent) flushTimeline('update');
     },
-    noMoreAbove() { const n = log.querySelector('.notice.more-top'); if (n) n.remove(); S.hasOlder = false; S.loadingOlder = false; continueQuoteJump(); },
+    noMoreAbove() { const n = log.querySelector('.notice.more-top'); if (n) n.remove(); S.hasOlder = false; S.loadingOlder = false; continueQuoteJump(); flushTimeline('update'); },
     // 卸載網頁前抓取閱讀位置：目前畫面最上面那則訊息的識別與偏移，以及是否貼在最底
     scrollAnchor() {
       const s = sc();
       const turns = logTurns();
-      const bottom = (S.following && Math.abs(s.scrollTop - S.lastScrollTop) <= 2) || distFromBottom() < 6;
+      const bottom = (S.following && Math.abs(s.scrollTop - S.lastScrollTop) <= 2) || (!S.holdUnfollow && distFromBottom() < 6);
       if (!turns.length) return { bottom: true, qid: '', index: -1, fromEnd: 0, offset: 0 };
       let idx = turns.findIndex((t, i) => turnRect(t, i, s).bottom > 0);
       if (idx < 0) idx = turns.length - 1;
@@ -2708,11 +3119,14 @@
     // 重建歷史後還原閱讀位置：原本貼底或目標訊息不在載入範圍內就貼底，否則捲回該則訊息＋偏移並關閉自動貼底
     restoreAnchor(a) {
       if (!a || typeof a !== 'object' || (a.bottom ?? a.atBottom ?? a.following)) {
+        S.pinnedActive = null;
+        S.holdUnfollow = null;
         S.following = true;
         S.jumping = false;
         stick();
         raf(stick);
         updateJump();
+        reportTimelineActive();
         return true;
       }
       const turns = logTurns();
@@ -2736,15 +3150,20 @@
         idx = a.index;
       }
       if (!target) {
+        S.pinnedActive = null;
+        S.holdUnfollow = null;
         S.following = true;
         S.jumping = false;
         stick();
         raf(stick);
         updateJump();
+        reportTimelineActive();
         return false;
       }
       const rawOffset = a.offset ?? a.top ?? 0;
       const offset = typeof rawOffset === 'number' && Number.isFinite(rawOffset) ? rawOffset : 0;
+      S.pinnedActive = null;
+      S.holdUnfollow = null;
       S.following = false;
       S.magnet = false;
       S.jumping = false;
@@ -2756,6 +3175,7 @@
         s.scrollTop = Math.max(0, Math.min(maxTop, Math.round(s.scrollTop + (r.top - offset))));
         S.lastScrollTop = s.scrollTop;
         updateJump();
+        reportTimelineActive();
       };
       apply();
       raf(() => {
@@ -2765,7 +3185,7 @@
       return true;
     },
     // 網頁端補充：清空畫面（換對話時用）
-    clear() { resetState(); },
+    clear() { resetState(); flushTimeline('replace'); },
   };
   const logTurns = () => [...log.children].filter((c) => c.classList && c.classList.contains('turn'));
   const turnId = (t) => t.dataset.qid || (t.dataset.bid ? 'bang:' + t.dataset.bid : '');
@@ -2775,6 +3195,227 @@
     const height = typeof t.offsetHeight === 'number' ? t.offsetHeight : 100;
     return { top, bottom: top + height, height };
   }
+
+  // ───────────────────────── 時間軸（回報目前可見回合與閱讀位置給右欄）─────────────────────────
+  const TL_CODENV_QUOTE_RE = /〔codenv 引用〕[\s\S]*?〔codenv 引用結束〕/g;
+  const TL_CODENV_BLOCK_RE = /(?:\n\n|^|\s)〔codenv (?:引用|換模型|聊天室名稱|程式碼區)〕[\s\S]*$/;
+  const TL_CODENV_TAG_RE = /〔codenv[^〕]*〕/g;
+  const TL_NOTICE_RE = /⟦codenv-(?:auto-)?notice:[^\n]*?:begin⟧[\s\S]*?⟦codenv-(?:auto-)?notice:[^\n]*?:end⟧/g;
+  const TL_XML_BLOCK_RE = /<(bash-input|bash-stdout|bash-stderr|system-reminder|local-command-caveat|task-notification|command-name|command-args|local-command-stdout)>[\s\S]*?<\/\1>/g;
+  const TL_XML_TAG_RE = /<\/?(?:bash-input|bash-stdout|bash-stderr|system-reminder|local-command-caveat|task-notification|command-name|command-args|local-command-stdout)>/g;
+  const TL_GRAPHEME_SEGMENTER = (typeof Intl === 'object' && typeof Intl.Segmenter === 'function')
+    ? new Intl.Segmenter('zh-Hant', { granularity: 'grapheme' })
+    : null;
+  let timelineSeq = 0;
+  let timelineJumpSeq = 0;
+  let timelineTimer = null;
+  let timelineActiveTimer = null;
+  let timelinePendingChange = null;
+  let timelineReporting = true;
+  let timelineDirty = false;
+  let lastTimelineSig = '';
+  let lastTimelineActiveId = null;
+
+  function invalidateTimelineTurn(turn) {
+    if (turn) turn._tlPreviewCache = null;
+  }
+
+  function mergeTimelineChange(prev, next) {
+    if (!prev) return next || 'update';
+    if (!next) return prev;
+    if (prev === 'replace' || next === 'replace') return 'replace';
+    if (prev === 'prepend' || next === 'prepend') return 'prepend';
+    if (prev === 'append' || next === 'append') return 'append';
+    return 'update';
+  }
+
+  function clipGraphemes(text, limit) {
+    const value = String(text || '');
+    if (!value || limit <= 0) return '';
+    if (value.length <= limit) return value;
+    // 先粗略截斷再做字素切割，避免對長訊息整段切字素（單一字素最長約十餘碼元，預留 16 倍已涵蓋複合 emoji）。
+    const maxUnits = Math.max(limit * 16, 256);
+    let sample = value;
+    let coarseClipped = false;
+    if (value.length > maxUnits) {
+      let cut = maxUnits;
+      const hi = value.charCodeAt(cut - 1);
+      if (hi >= 0xd800 && hi <= 0xdbff) cut++;
+      sample = value.slice(0, cut);
+      coarseClipped = value.length > cut;
+    }
+    const keep = Math.max(0, limit - 1);
+    if (TL_GRAPHEME_SEGMENTER) {
+      let out = '';
+      let count = 0;
+      for (const seg of TL_GRAPHEME_SEGMENTER.segment(sample)) {
+        count++;
+        if (count <= keep) out += seg.segment;
+        else if (count > limit) return out + '…';
+      }
+      return (coarseClipped && count >= limit) ? (out + '…') : value;
+    }
+    const chars = Array.from(sample);
+    if (chars.length > limit || (coarseClipped && chars.length >= limit)) {
+      return chars.slice(0, keep).join('') + '…';
+    }
+    return value;
+  }
+
+  function cleanTimelinePreview(raw, role, hasImages = false) {
+    let s = String(raw || '');
+    if (s.includes('〔') || s.includes('⟦') || s.includes('<')) {
+      s = s.replace(TL_CODENV_QUOTE_RE, ' ');
+      if (Q && typeof Q.parse === 'function') s = Q.parse(s).text;
+      s = s.replace(TL_CODENV_BLOCK_RE, '');
+      s = s.replace(TL_CODENV_TAG_RE, ' ');
+      s = s.replace(TL_NOTICE_RE, ' ');
+      s = s.replace(TL_XML_BLOCK_RE, ' ');
+      s = s.replace(TL_XML_TAG_RE, ' ');
+    }
+    s = s.replace(/\s+/g, ' ').trim();
+    if (!s) {
+      if (role === 'assistant') return L('（執行工具）');
+      if (hasImages) return L('（圖片）');
+      return '';
+    }
+    return clipGraphemes(s, 40);
+  }
+
+  function timelineTurns() {
+    const out = [];
+    const collect = (parent) => {
+      if (!parent || !parent.children) return;
+      for (const c of parent.children) {
+        if (c.classList && c.classList.contains('turn') && (c.classList.contains('user') || c.classList.contains('assistant'))) {
+          out.push(c);
+        }
+      }
+    };
+    collect(log);
+    collect(queueBox);
+    return out;
+  }
+
+  function assignTimelineIds(turns) {
+    const used = new Set();
+    for (const t of turns) {
+      const existing = t.dataset.tlid;
+      if (existing && !used.has(existing)) { used.add(existing); continue; }
+      const base = t.dataset.qid || '';
+      let id = base && !used.has(base) ? base : '';
+      if (!id) {
+        do { id = (base ? base + '#' : 'tl-') + (++timelineSeq); } while (used.has(id));
+      }
+      t.dataset.tlid = id;
+      used.add(id);
+    }
+  }
+
+  function timelineTurnPreview(t, role) {
+    const cached = t._tlPreviewCache;
+    if (cached && cached.role === role && cached.locale === LOCALE) return cached.preview;
+    let preview;
+    if (role === 'user') {
+      const bt = t.querySelector(':scope > .bubble > .bubble-t');
+      const hasImages = !!t.querySelector('.imgs img');
+      preview = cleanTimelinePreview(bt ? bt.textContent : '', 'user', hasImages);
+      if (!preview) {
+        const bb = t.querySelector('.bang-badge');
+        if (bb) preview = clipGraphemes(bb.textContent.trim(), 40);
+      }
+    } else {
+      preview = cleanTimelinePreview(turnTexts(t).join(' '), 'assistant', false);
+    }
+    t._tlPreviewCache = { role, locale: LOCALE, preview };
+    return preview;
+  }
+
+  function computeActiveTurn(turns) {
+    if (!turns.length) return '';
+    const s = sc();
+    if (S.pinnedActive) {
+      if (Math.abs(s.scrollTop - S.pinnedActive.scrollTop) <= 4 && turns.some((t) => t.dataset.tlid === S.pinnedActive.id)) {
+        return S.pinnedActive.id;
+      }
+      S.pinnedActive = null;
+    }
+    if ((S.jumping && S.following) || distFromBottom() < 6) {
+      return turns[turns.length - 1].dataset.tlid || '';
+    }
+    const threshold = 40;
+    for (let i = 0; i < turns.length; i++) {
+      if (turnRect(turns[i], i, s).bottom > threshold) return turns[i].dataset.tlid || '';
+    }
+    return turns[turns.length - 1].dataset.tlid || '';
+  }
+
+  function reportTimelineActive() {
+    clearTimeout(timelineActiveTimer);
+    timelineActiveTimer = null;
+    if (!timelineReporting) return;
+    const turns = timelineTurns();
+    assignTimelineIds(turns);
+    const activeId = computeActiveTurn(turns);
+    if (activeId === lastTimelineActiveId) return;
+    lastTimelineActiveId = activeId;
+    post({ type: 'timelineActive', docId, activeId });
+  }
+
+  function scheduleTimelineActive() {
+    if (!timelineReporting) return;
+    if (timelineActiveTimer) return;
+    timelineActiveTimer = setTimeout(reportTimelineActive, 50);
+  }
+
+  function flushTimeline(change) {
+    clearTimeout(timelineTimer);
+    timelineTimer = null;
+    const resolvedChange = mergeTimelineChange(timelinePendingChange, change);
+    if (!timelineReporting) {
+      timelinePendingChange = resolvedChange;
+      timelineDirty = true;
+      return;
+    }
+    timelinePendingChange = null;
+    timelineDirty = false;
+    const turns = timelineTurns();
+    assignTimelineIds(turns);
+    const items = turns.map((t) => {
+      const role = t.classList.contains('user') ? 'user' : 'assistant';
+      return {
+        id: t.dataset.tlid || '',
+        role,
+        preview: timelineTurnPreview(t, role),
+        time: t.dataset.time || '',
+      };
+    });
+    const hasMore = !!S.hasOlder;
+    const activeId = computeActiveTurn(turns);
+    const sig = JSON.stringify([hasMore, items]);
+    if (sig === lastTimelineSig && resolvedChange !== 'replace') {
+      if (activeId !== lastTimelineActiveId) {
+        lastTimelineActiveId = activeId;
+        post({ type: 'timelineActive', docId, activeId });
+      }
+      return;
+    }
+    lastTimelineSig = sig;
+    lastTimelineActiveId = activeId;
+    post({ type: 'timeline', docId, items, hasMore, activeId, change: resolvedChange });
+  }
+
+  function scheduleTimeline(change = 'update', immediate = false) {
+    timelinePendingChange = mergeTimelineChange(timelinePendingChange, change);
+    if (!timelineReporting) {
+      timelineDirty = true;
+      return;
+    }
+    if (immediate) { flushTimeline(timelinePendingChange); return; }
+    if (timelineTimer) return;
+    timelineTimer = setTimeout(() => flushTimeline(), 120);
+  }
+
   function resetState() {
     selectedQuotes.clear();
     pendingQuoteJump = null;
@@ -2787,6 +3428,19 @@
     S.deferred.clear();
     S.ctxMain = new Ctx(log, true);
     S.interrupted = false;
+    S.hasOlder = false;
+    S.loadingOlder = false;
+    S.pinnedActive = null;
+    S.holdUnfollow = null;
+    S.suppressAutoOlderUntil = 0;
+    clearTimeout(timelineTimer);
+    timelineTimer = null;
+    clearTimeout(timelineActiveTimer);
+    timelineActiveTimer = null;
+    timelinePendingChange = null;
+    timelineDirty = false;
+    lastTimelineSig = '';
+    lastTimelineActiveId = null;
     updateJump();
   }
 
@@ -2810,7 +3464,16 @@
   }
   document.addEventListener('click', (e) => {
     const tc = e.target.closest('.turn-copy');
-    if (tc) { const t = tc.closest('.turn'); if (t) copyText(turnTexts(t).join('\n\n'), tc); return; }
+    if (tc) {
+      const t = tc.closest('.turn');
+      if (t) {
+        if (t.classList.contains('user')) {
+          const bt = t.querySelector(':scope > .bubble > .bubble-t');
+          if (bt) copyText(bt.textContent, tc);
+        } else copyText(turnTexts(t).join('\n\n'), tc);
+      }
+      return;
+    }
     const copy = e.target.closest('.copy');
     if (copy) { const c = copy.closest('.code').querySelector('pre'); copyText(c.textContent, copy); return; }
     const a = e.target.closest('a[href]');
@@ -2835,6 +3498,7 @@
 
   // ───────────────────────── 啟動 ─────────────────────────
   function boot() {
+    document.documentElement.classList.add('hide-thinking');
     buildSkeleton();
     initScroll();
     window.wb = wb;

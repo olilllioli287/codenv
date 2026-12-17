@@ -20,8 +20,8 @@ jobs:
       - name: Build
         run: swift build
 
-      - name: Run non-UI exam cases
-        run: bash scripts/ci-checks.sh
+      # 12/02 起考卷停用（使用者決定，見 CLAUDE.md「考卷停用」）：scripts/ci-checks.sh 的考卷依賴本機工具與已改版的程式，
+      # 在 CI 上第一次真的跑就失敗（C65 編譯、A13 需要 codenv-todo），所以不再當 CI 閘門；腳本與考卷檔案保留，要跑時手動執行。
 
       - name: Install gitleaks
         run: brew install gitleaks

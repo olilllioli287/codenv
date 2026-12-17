@@ -278,12 +278,12 @@ final class CodeLabDragRefTests: XCTestCase {
         try "int main() { return 0; }\n".write(to: mainURL, atomically: true, encoding: .utf8)
         try "int main() { return 42; }\n".write(to: refURL, atomically: true, encoding: .utf8)
 
-        let suiteName = "codenv-test-dragref-defaults-\(UUID().uuidString)"
+        let suiteName = temporaryTestSuiteName("dragref-defaults")
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             XCTFail("無法建立隔離 UserDefaults suite")
             return
         }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { removeTestSuiteFile(suiteName) }
 
         let refKey = CodeLabView.refPersistenceKey(prefix: "codelab.ref.", chatKey: "dragref-unit")
         let lastRefKey = CodeLabView.refPersistenceKey(prefix: "codelab.lastRef.", chatKey: "dragref-unit")

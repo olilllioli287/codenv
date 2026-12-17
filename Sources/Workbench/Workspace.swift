@@ -4,29 +4,72 @@ import AppKit
 final class Workspace {
     let store: Store
     var theme: Theme
-    private(set) var panes: [UUID: any ConversationPane] = [:]
+    static let panesDidChange = Notification.Name("WorkspacePanesDidChange")
+    private(set) var panes: [UUID: any ConversationPane] = [:] {
+        didSet {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                NotificationCenter.default.post(name: Self.panesDidChange, object: self)
+            }
+        }
+    }
     /// 送達／完成事件由 MainWindow 綁到持久化派工通知。
     var onCommanderDispatchEvent: ((UUID, String, [String: Any]) -> Void)?
+    /// 使用者本人在該格送出訊息時通知
+    var onUserDidSend: ((UUID) -> Void)?
+    /// 該格收到 Claude 限額事件時通知
+    weak var quotaWakes: QuotaWakeStore?
+    var hasScheduleOrHandoff: (UUID) -> Bool = { _ in false }
+    var onRateLimitEvent: ((UUID, [String: Any]) -> Void)?
+    /// 該格收到跨聊天室訊息時通知
+    var onIncomingCrossSessionMessage: ((UUID) -> Void)?
+    /// 該格完成一輪正常成功回合時通知
+    var onNormalTurnCompleted: ((UUID) -> Void)?
+    /// 新建 ChatPane 時通知（用於補放待顯示的提示）
+    var onChatPaneCreated: ((UUID, ChatPane) -> Void)?
+    /// 曾在工作回合進行中被終止或異常結束、尚未被下一輪正常完成清除的對話（即使程序／pane 已被移除仍保留）。
+    private(set) var abnormalLastTurnIDs: Set<UUID> = []
+
+    func recordAbnormalLastTurn(for id: UUID) {
+        abnormalLastTurnIDs.insert(id)
+    }
+
+    func clearAbnormalLastTurn(for id: UUID) {
+        abnormalLastTurnIDs.remove(id)
+    }
+
+    func hasAbnormalLastTurn(_ id: UUID) -> Bool {
+        if abnormalLastTurnIDs.contains(id) { return true }
+        if let session = (panes[id] as? ChatPane)?.session {
+            return session.lastTurnEndedAbnormally
+        }
+        return false
+    }
     /// 跑 Claude 的指令；測試時可以換成別的（main.swift 的 --claude）
     var claudeCommand = "claude"
-    /// 闔蓋中斷只送通知期間，略過該對話因通知本身轉 .working 而清掉琥珀旗標。
-    private var suppressInterruptedClearForAutomatedNotice: Set<UUID> = []
-
-    /// 只在同步送出「闔蓋中斷」通知期間略過一次 clearInterrupted，不改變其他 .working 清除路徑。
-    @discardableResult
-    func withoutClearingInterrupted(for id: UUID, _ body: () -> Bool) -> Bool {
-        suppressInterruptedClearForAutomatedNotice.insert(id)
-        defer { suppressInterruptedClearForAutomatedNotice.remove(id) }
-        return body()
-    }
+    private var fallbackTimer: Timer?
     private var webUnloadTimer: Timer?
     private var webFeaturesObserver: NSObjectProtocol?
+    private var sharedVocabStore: VocabStore?
+
+    private func ensureVocabStore() -> VocabStore? {
+        if let existing = sharedVocabStore { return existing }
+        let created: VocabStore? = MainActor.assumeIsolated { try? VocabStore() }
+        sharedVocabStore = created
+        return created
+    }
 
     init(store: Store, theme: Theme, webUnloadSeconds: TimeInterval = 180) {
         self.store = store
         self.theme = theme
+        store.claudeAccountManager.workspace = self
+        store.claudeAccountManager.restore()
         webFeaturesObserver = NotificationCenter.default.addObserver(forName: Prefs.webFeaturesChanged, object: nil, queue: .main) { [weak self] _ in
             self?.refreshWebFeatures()
+        }
+        fallbackTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            for case let pane as ChatPane in self.panes.values { pane.checkMaxQuota() }
         }
         webUnloadTimer = Timer.scheduledTimer(withTimeInterval: max(0.5, min(30, webUnloadSeconds / 2)), repeats: true) { [weak self] _ in
             self?.unloadHiddenWebViews(idleSeconds: webUnloadSeconds)
@@ -34,6 +77,7 @@ final class Workspace {
     }
 
     deinit {
+        fallbackTimer?.invalidate()
         webUnloadTimer?.invalidate()
         if let webFeaturesObserver { NotificationCenter.default.removeObserver(webFeaturesObserver) }
     }
@@ -57,7 +101,9 @@ final class Workspace {
         }
     }
 
-    func pane(for c: Conversation) -> any ConversationPane {
+    func pane(for snapshot: Conversation) -> any ConversationPane {
+        let current = store.conversation(snapshot.id)
+        let c = current?.claudeAccountID != nil || snapshot.claudeAccountID != nil ? (current ?? snapshot) : snapshot
         // 先檢查總開關，不能取回快取中的舊網頁；舊 state.json 的瀏覽器葉節點只建立原生占位。
         if c.isBrowser {
             let enabled = Prefs.shared.webFeaturesEnabled
@@ -81,10 +127,39 @@ final class Workspace {
         let path = store.workingDirectory(for: c)
         let id = c.claudeSession.uuidString.lowercased()
         // 對話紀錄已經在就接回（--resume），沒有就用這個編號開新的（--session-id）
-        let flag = Store.claudeHasSession(c.claudeSession, path: path) ? "--resume \(id)" : "--session-id \(id)"
-        // 用登入＋互動的 zsh 跑，PATH、別名跟平常在 iTerm 一樣；Claude 結束後留在 zsh
-        p.start(executable: "/bin/zsh", args: ["-l", "-i", "-c", "\(claudeCommand) \(flag); exec zsh -l -i"],
-                directory: path, environment: Self.environment() + ["CLAUDE_CODE_AUTO_COMPACT_WINDOW=\(Prefs.shared.cloudCompactTokens)"])   // 終端機模式也照 ⌘ , 的自動壓縮門檻
+        if let key = c.claudeAccountID {
+            do {
+                guard store.conversation(c.id)?.claudeAccountID == key, c.sandbox != true,
+                      c.permissionMode != "bypassPermissions", ChatSession.extraArgs.isEmpty else {
+                    throw ClaudeBlock("終端帳號綁定或權限設定不符")
+                }
+                let env = try store.claudeAccountManager.checked(key, cwd: path, probe: true, requireLogin: true)
+                let resume = try env.hasHistory(c.claudeSession)
+                guard resume || c.claudeHistoryExpected != true else { throw ClaudeBlock("找不到原帳號歷史") }
+                let settings = try env.protectedSettings(ChatSession.accountSettings())
+                if resume && !store.markClaudeHistory(c.id, account: key, session: c.claudeSession) {
+                    throw ClaudeBlock("未能保存歷史狀態")
+                }
+                try p.startClaude(env, arguments: ["--settings", settings, resume ? "--resume" : "--session-id", id])
+            } catch {
+                let chat = chatPane(for: c)
+                chat.notice((error as? ClaudeBlock)?.errorDescription ?? "無法開啟帳號終端")
+                return chat
+            }
+        } else if ClaudeEnvironment.testing {
+            guard let cli = ClaudeEnvironment.cli else {
+                let chat = chatPane(for: c)
+                chat.notice("缺少 Claude CLI")
+                return chat
+            }
+            let flag = Store.claudeHasSession(c.claudeSession, path: path) ? "--resume" : "--session-id"
+            p.start(executable: cli, args: [flag, id], directory: path, environment: Self.environment())
+        } else {
+            let flag = Store.claudeHasSession(c.claudeSession, path: path) ? "--resume \(id)" : "--session-id \(id)"
+            // 用登入＋互動的 zsh 跑，PATH、別名跟平常在 iTerm 一樣；Claude 結束後留在 zsh
+            p.start(executable: "/bin/zsh", args: ["-l", "-i", "-c", "\(claudeCommand) \(flag); exec zsh -l -i"],
+                    directory: path, environment: Self.environment() + ["CLAUDE_CODE_AUTO_COMPACT_WINDOW=\(Prefs.shared.cloudCompactTokens)"])   // 終端機模式也照 ⌘ , 的自動壓縮門檻
+        }
         p.attachImageShelf(claudeSession: c.claudeSession)
         let cid = c.id
         p.onTitle = { [weak self] title in
@@ -93,6 +168,9 @@ final class Workspace {
         }
         // 只拿掉自己：切換模式後晚到的結束通知不要把新開的那格也拿掉
         p.onExit = { [weak self, weak p] _ in
+            if let key = c.claudeAccountID {
+                self?.store.markClaudeHistory(cid, account: key, session: c.claudeSession)
+            }
             guard let self, let p, (self.panes[cid] as AnyObject?) === p else { return }
             self.panes[cid] = nil
         }
@@ -115,17 +193,60 @@ final class Workspace {
 
     private func chatPane(for c: Conversation) -> ChatPane {
         let path = store.workingDirectory(for: c)
-        let p = ChatPane(session: ChatSession(claudeSession: c.claudeSession, directory: path), theme: theme)
+        let session = ChatSession(claudeSession: c.claudeSession, directory: path)
+        session.accountStore = store
+        session.accountConversationID = c.id
+        session.claudeAccountID = c.claudeAccountID
+        let p = ChatPane(session: session, theme: theme)
+        p.inputBar.ctxStrip.usage.accountID = c.claudeAccountID
         let cid = c.id
         p.conversationID = cid
+        p.restoreFallback()
         p.onCommanderDispatchEvent = { [weak self] uuid, event in self?.onCommanderDispatchEvent?(cid, uuid, event) }
+        p.onUserDidSend = { [weak self] in self?.onUserDidSend?(cid) }
+        p.onRateLimitEvent = { [weak self, weak p] event in
+            if let account = self?.store.conversation(cid)?.claudeAccountID {
+                if QuotaLimitParser.isAccountFiveHourLimit(event) || QuotaLimitParser.isAccountWeeklyLimit(event) {
+                    ClaudeAccountUsage.shared.markLimited(account)
+                }
+                return
+            }
+            self?.onRateLimitEvent?(cid, event)
+            p?.fallbackWake = nil
+            guard let wakes = self?.quotaWakes else { return }
+            let outcome = wakes.handleRateLimitEvent(event, for: cid)
+            guard let c = self?.store.conversation(cid) else { return }
+            switch outcome {
+            case .weeklyLimitNotified where c.permits(.weekly) && QuotaLimitParser.isAccountWeeklyLimit(event),
+                 .scheduled where c.permits(.five) && QuotaLimitParser.isAccountFiveHourLimit(event):
+                p?.fallbackWake = wakes.record(for: cid)
+            default: break
+            }
+        }
+        p.onIncomingCrossSessionMessage = { [weak self] in self?.onIncomingCrossSessionMessage?(cid) }
+        p.session.onAbnormalTurnEnded = { [weak self] in self?.recordAbnormalLastTurn(for: cid) }
+        p.session.onNormalTurnCompleted = { [weak self] in
+            self?.clearAbnormalLastTurn(for: cid)
+            self?.onNormalTurnCompleted?(cid)
+        }
         p.session.nameProvider = { [weak self] in self?.store.conversation(cid)?.title }
         p.session.topicProvider = { [weak self] in self?.store.conversation(cid)?.topic }
         p.session.roleProvider = { [weak self] in self?.store.commanderRoleNote(for: cid) }
-        p.session.isCommanderChatProvider = { [weak self] in self?.store.sessions.contains(where: { $0.chief == cid }) ?? false }
+        p.session.canRestartForSettingChangeProvider = { [weak p] in
+            guard let p else { return false }
+            return !p.isBangRunning && SessionActivity.shared.running(cid).filter(\.background).isEmpty
+        }
+        p.session.isCommanderChatProvider = { [weak self] in self?.store.activeCommanderSession(forChief: cid) != nil }
+        p.session.isSoloCommanderProvider = { [weak self] in self?.store.activeCommanderSession(forChief: cid)?.isSoloMode == true }
         p.session.mcpProvider = { [weak self] in McpMode.from(self?.store.conversation(cid)?.mcp) }
         p.session.conversationTag = cid.uuidString.lowercased()
         if store.wantsCodeLab(c) { p.attachCodeLab(directory: path, key: cid.uuidString) }
+        else if store.wantsVocab(c), let vocabStore = ensureVocabStore() {
+            p.attachVocab(store: vocabStore, writeProtectionReason: { [weak self] in
+                guard let self, self.store.isVocabSaveProtected else { return nil }
+                return self.store.vocabSaveProtectionMessage ?? L("單字區處於寫入保護，暫時無法同步。")
+            })
+        }
         let normalizedModel = c.model.flatMap(AgyBridge.carbonModel(forLegacyArgon:))
         let effectiveEffort = normalizedModel.map { AgyBridge.sanitizedEffort(for: $0, effort: c.effort) } ?? c.effort
         p.applyModel(c.model)
@@ -135,16 +256,32 @@ final class Workspace {
                 self?.store.clearMigrationNotice(cid)
             }
         }
-        p.applyPermissionMode(c.permissionMode)
+        let restoredMode = Workspace.restoredPermissionMode(model: c.model, stored: c.permissionMode,
+                                                            endpointIDs: LocalModel.all.map { $0.id.uuidString })
+        p.applyPermissionMode(restoredMode)
+        if restoredMode != c.permissionMode, let i = store.conversations.firstIndex(where: { $0.id == cid }) {
+            store.conversations[i].permissionMode = restoredMode
+        }
         p.session.sandboxed = c.sandbox == true
+        p.session.onBackgroundFollowUpExpired = { [weak self] in self?.releaseUnplaced() }
         p.configureDraftPersistence(directory: store.directory)
         p.onPermissionModeChange = { [weak self] m in
             guard let self, let i = self.store.conversations.firstIndex(where: { $0.id == cid }) else { return }
             self.store.conversations[i].permissionMode = m
         }
+        p.session.onLaunchPermissionMode = { [weak self] mode in
+            self?.store.launchPermissionModes[cid] = mode
+        }
+        p.onPendingPermissionModeChange = { [weak self] m in
+            guard let self else { return }
+            self.store.pendingPermissionModes[cid] = m
+        }
         p.session.onForked = { [weak self] new in
             guard let self, let i = self.store.conversations.firstIndex(where: { $0.id == cid }) else { return }
             self.store.conversations[i].claudeSession = new
+            if self.store.conversations[i].claudeAccountID != nil {
+                self.store.conversations[i].claudeHistoryExpected = nil
+            }
         }
         p.onEffortChange = { [weak self] e in
             guard let self, let i = self.store.conversations.firstIndex(where: { $0.id == cid }) else { return }
@@ -172,7 +309,7 @@ final class Workspace {
             guard let self, let p, (self.panes[cid] as AnyObject?) === p else { return }
             let was = self.store.status[cid]
             self.store.status[cid] = s == .idle ? nil : s
-            if s == .working, !self.suppressInterruptedClearForAutomatedNotice.contains(cid) {
+            if s == .working {
                 self.store.clearInterrupted(cid)
             }
             // 做完了而且你沒在看這段：標成未讀
@@ -193,6 +330,7 @@ final class Workspace {
             if !first.isEmpty { self.store.rename(cid, to: String(first.prefix(30)), byUser: false) }
         }
         panes[c.id] = p
+        onChatPaneCreated?(cid, p)
         return p
     }
 
@@ -220,17 +358,23 @@ final class Workspace {
     }
 
     private func doSwitchMode(_ id: UUID, terminal: Bool) {
-        close(id)
+        close(id, reason: .switchMode)
         if let i = store.conversations.firstIndex(where: { $0.id == id }) { store.conversations[i].terminal = terminal ? true : nil }
     }
 
-    func close(_ id: UUID) {
+    func close(_ id: UUID, reason: ChatTerminationReason = .other) {
         // 先拿掉格子、清燈號，再結束：結束過程同步回報的「停下來」不能把被關掉的對話標成未讀（agy Argon 11/6）
         let old = panes.removeValue(forKey: id)
         store.liveModel[id] = nil
         store.backgroundModel[id] = nil
         store.status[id] = nil   // 格子已經放掉了，它不會再回報「停下來」，燈號要自己清
-        old?.terminate()
+        store.pendingPermissionModes[id] = nil
+        store.launchPermissionModes[id] = nil
+        if let chat = old as? ChatPane {
+            chat.terminate(reason: reason)
+        } else {
+            old?.terminate()
+        }
     }
 
     /// 不在版面上的聊天格能不能收：閒著、沒有沒送的字、沒有 ! 指令和程式在跑，也沒有背景工作（背景 shell、agy／codex、本機背景模型）。
@@ -242,7 +386,9 @@ final class Workspace {
         let act = SessionActivity.shared
         let busyBackground = !(act.scanned[id] ?? []).isEmpty || (c.session.isRunning && !(act.background[id] ?? []).isEmpty)
         return store.status[id] == nil && store.backgroundModel[id] == nil && !busyBackground
+            && !(c.session.isRunning && c.session.isAwaitingBackgroundFollowUp)   // 背景剛做完、claude 還沒吐首字
             && !c.session.hasUnacknowledgedInput   // 還有送出沒確認的（排隊中）：這輪剛結束、下一則馬上要讀
+            && !c.session.hasPendingPermission && !c.session.hasPendingHeldPeerMessage
             && !c.inputBar.hasPendingInput && !c.isBangRunning && c.codeLab?.isProgramRunning != true
     }
 
@@ -262,35 +408,134 @@ final class Workspace {
             if woken.contains(id) { if (p as? ChatPane)?.session.isRunning == true { continue } else { woken.remove(id) } }
             // 瀏覽器格子關掉就停（不在背景播聲音、吃記憶體）；網址記在對話上，再打開會重新載入
             // 掛件例外：⌘ ⇧ B 收起來只是不顯示，網頁留著，再叫出來不用重新載入、不會閃白
-            if p is BrowserPane { if store.conversation(id)?.isGadget != true { close(id) }; continue }
+            if p is BrowserPane { if store.conversation(id)?.isGadget != true { close(id, reason: .tabClosed) }; continue }
             guard let c = p as? ChatPane, canRelease(id, c) else { continue }
-            guard let lab = c.codeLab, lab.hasUnsaved else { close(id); continue }
+            guard let lab = c.codeLab, lab.hasUnsaved else { close(id, reason: .tabClosed); continue }
             // 程式碼區有沒存的修改：先存，存好而且還是關著、閒著才收；存不了就留著
             lab.saveForClose(interactive: false) { [weak self, weak c] ok in
                 // 存檔是非同步的：回來時重新整套檢查（存檔期間可能被喚醒、打了字、開始跑程式）
                 guard ok, let self, let c, (self.panes[id] as AnyObject?) === c, self.canRelease(id, c), c.codeLab?.hasUnsaved != true,
                       !self.store.sessions.contains(where: { $0.windows.contains { $0.root?.leaves.contains(id) == true } }) else { return }
-                self.close(id)
+                self.close(id, reason: .tabClosed)
             }
         }
     }
 
     /// 閒置回收（10 個聊天室的 Claude 程序共約 7 GB，其中一半是各自開的 MCP 程序）
-    /// 不在畫面上的聊天室，「待命」（沒在工作、沒在等回答）超過 idleReleaseSeconds（15 分鐘）就結束 claude，之後用 --resume 接回。
+    /// 不在畫面上的聊天室，「待命」（沒在工作、沒在等回答）超過門檻就結束 claude，之後用 --resume 接回。
+    /// 只有各總指揮（SessionLayout.chief）走較長門檻（預設 45 分鐘，可在設定調整；目前 Session 的總指揮即使未擺在版面上也永不因閒置回收；獨立視窗永不因閒置回收）；
+    /// 區長（ConvGroup.areaLeadID）與一般聊天室照 idleReleaseSeconds（15 分鐘）回收（不改區長現行行為）；跨聊天室 2 小時保留規則（B1）此版保留。
     /// 兩種算「不在畫面上」：
     ///   1. 總指揮模式下，不在目前 Session、也不在獨立視窗的已擺聊天格（版面節點保留，切回去時 WindowHost 會重建）；
     ///   2. 用 codenv-todo wake／new 喚醒、沒擺進版面的聊天室（releaseUnplaced 為了不馬上關掉它而不收，這裡由閒置計時收）。
     /// 安全檢查跟 releaseUnplaced 同一套 canRelease：工作中、等你回答（status）、背景工作、排隊中的訊息（寄件匣）、輸入框草稿、! 指令、程式碼區程式都不收。
     /// 收掉後 wake／SendMessage／使用者點開時再起。
     var idleReleaseSeconds: TimeInterval = 15 * 60
+    /// 測試覆蓋用（--chief-idle-seconds）；未設定時走 Prefs.shared.chiefIdleMinutes。
+    var chiefIdleReleaseSecondsOverride: TimeInterval? = nil
+    /// 非目前 Session 總指揮的閒置回收門檻（秒）；未設測試覆蓋時讀 Prefs.shared.chiefIdleMinutes（不合法時退回 45 分鐘）。
+    var chiefIdleReleaseSeconds: TimeInterval {
+        if let override = chiefIdleReleaseSecondsOverride, override > 0 { return override }
+        return TimeInterval(Prefs.normalizedChiefIdleMinutes(from: Prefs.shared.chiefIdleMinutes) * 60)
+    }
     /// 近這麼久有 cross-session 往來的聊天室不被閒置收掉（別的 Claude 隨時可能 SendMessage 過來；程序收掉後寄件端會回 not reachable）
     var crossSessionKeepSeconds: TimeInterval = 2 * 60 * 60
-    private var bgIdleSince: [UUID: Date] = [:]
+    private(set) var bgIdleSince: [UUID: Date] = [:]
 
-    /// 總指揮與各區區長（各 Session 的 chief）不被閒置計時收掉：它們要隨時能收到別的聊天室的 SendMessage，
-    /// 程序被收掉後 SendMessage 會回 not reachable（11/30 總指揮收不到出版前通知，使用者選「總指揮區長不被關」）。
-    static func excludingChiefs(_ ids: Set<UUID>, sessions: [SessionLayout]) -> Set<UUID> {
-        ids.subtracting(sessions.compactMap { $0.chief })
+    /// 重置指定聊天室的閒置計時（touch 叫醒或在線觸碰時呼叫，從 now 重新起算）。
+    static func resetIdleTimer(in idleSince: inout [UUID: Date], for id: UUID, now: Date = Date()) {
+        idleSince[id] = now
+    }
+
+    func resetIdleTimer(for id: UUID, now: Date = Date()) {
+        Self.resetIdleTimer(in: &bgIdleSince, for: id, now: now)
+    }
+
+    /// 純函式執行一輪閒置計時評估（可依聊天室 ID 指定不同門檻），更新 idleSince 並回傳本輪應回收的聊天室 ID。
+    static func evaluateBackgroundIdle(
+        candidates: Set<UUID>,
+        activePaneIDs: Set<UUID>,
+        releasable: (UUID) -> Bool,
+        idleSince: inout [UUID: Date],
+        now: Date,
+        thresholdFor: (UUID) -> TimeInterval
+    ) -> [UUID] {
+        idleSince = idleSince.filter { candidates.contains($0.key) && activePaneIDs.contains($0.key) }
+        var toRelease: [UUID] = []
+        for id in candidates {
+            guard releasable(id) else { idleSince[id] = nil; continue }
+            let since = idleSince[id] ?? now
+            idleSince[id] = since
+            guard now.timeIntervalSince(since) >= thresholdFor(id) else { continue }
+            idleSince[id] = nil
+            toRelease.append(id)
+        }
+        return toRelease
+    }
+
+    /// 純函式執行一輪閒置計時評估（單一固定門檻版本，轉呼叫 per-ID 多載）。
+    static func evaluateBackgroundIdle(
+        candidates: Set<UUID>,
+        activePaneIDs: Set<UUID>,
+        releasable: (UUID) -> Bool,
+        idleSince: inout [UUID: Date],
+        now: Date,
+        threshold: TimeInterval
+    ) -> [UUID] {
+        evaluateBackgroundIdle(
+            candidates: candidates,
+            activePaneIDs: activePaneIDs,
+            releasable: releasable,
+            idleSince: &idleSince,
+            now: now,
+            thresholdFor: { _ in threshold }
+        )
+    }
+
+    /// 只有各 Session 的總指揮（SessionLayout.chief）走較長門檻；各區區長記在 ConvGroup.areaLeadID，照一般格 15 分鐘回收。
+    static func chiefIDs(in sessions: [SessionLayout]) -> Set<UUID> {
+        Set(sessions.compactMap { $0.chief })
+    }
+
+    /// 計算閒置回收候選名單：
+    /// - 目前 Session 版面上的格、所有獨立視窗上的格、以及目前 Session 的總指揮（即使未擺版面）永不進入候選；
+    /// - 其他 Session 的總指揮會進入候選，改由較長門檻（預設 45 分鐘）判定；區長與一般格走 15 分鐘。
+    static func backgroundIdleCandidates(
+        sessions: [SessionLayout],
+        currentSessionID: UUID?,
+        woken: Set<UUID>,
+        commanderMode: Bool
+    ) -> Set<UUID> {
+        var foreground = Set<UUID>(), background = Set<UUID>(), placed = Set<UUID>()
+        for s in sessions {
+            if s.id == currentSessionID, let chief = s.chief {
+                foreground.insert(chief)
+            }
+            for w in s.windows {
+                let leaves = w.root?.leaves ?? []
+                placed.formUnion(leaves)
+                if w.detached || s.id == currentSessionID {
+                    foreground.formUnion(leaves)
+                } else {
+                    background.formUnion(leaves)
+                }
+            }
+        }
+        background.subtract(foreground)
+        var candidates = commanderMode ? background : Set<UUID>()
+        for id in woken where !placed.contains(id) { candidates.insert(id) }
+        candidates.subtract(foreground)
+        return candidates
+    }
+
+    /// 依身分決定閒置門檻：總指揮（SessionLayout.chief）走 chiefThreshold，區長與一般格走 regularThreshold。
+    static func idleReleaseThreshold(
+        for id: UUID,
+        sessions: [SessionLayout],
+        chiefThreshold: TimeInterval,
+        regularThreshold: TimeInterval
+    ) -> TimeInterval {
+        chiefIDs(in: sessions).contains(id) ? chiefThreshold : regularThreshold
     }
 
     /// 近 keep 秒內有 cross-session 往來（lastAt 有紀錄且夠近）的不算可收；沒有紀錄的照舊可收。
@@ -303,31 +548,34 @@ final class Workspace {
 
     func releaseBackgroundIdle(now: Date = Date()) {
         let commander = Prefs.shared.sidebarMode == "commander"
-        let cur = store.currentSessionLayout?.id
-        var foreground = Set<UUID>(), background = Set<UUID>(), placed = Set<UUID>()
-        for s in store.sessions {
-            for w in s.windows {
-                let leaves = w.root?.leaves ?? []
-                placed.formUnion(leaves)
-                if w.detached || s.id == cur { foreground.formUnion(leaves) } else { background.formUnion(leaves) }
-            }
-        }
-        background.subtract(foreground)
-        var candidates = commander ? background : []
-        for id in woken where !placed.contains(id) { candidates.insert(id) }
-        candidates = Self.excludingChiefs(candidates, sessions: store.sessions)
+        let cur = store.scoped(nil) { store.currentSessionLayout?.id }
+        var candidates = Self.backgroundIdleCandidates(
+            sessions: store.sessions,
+            currentSessionID: cur,
+            woken: woken,
+            commanderMode: commander
+        )
         let crossAt = Dictionary(uniqueKeysWithValues: candidates.compactMap { id in (panes[id] as? ChatPane)?.session.lastCrossSessionAt.map { (id, $0) } })
         candidates = Self.excludingRecentCrossSession(candidates, lastAt: crossAt, now: now, keep: crossSessionKeepSeconds)
-        bgIdleSince = bgIdleSince.filter { candidates.contains($0.key) && panes[$0.key] != nil }
-        for id in candidates {
-            guard let c = panes[id] as? ChatPane, canRelease(id, c, ignoreWoken: true), c.codeLab?.hasUnsaved != true else { bgIdleSince[id] = nil; continue }
-            let since = bgIdleSince[id] ?? now
-            bgIdleSince[id] = since
-            guard now.timeIntervalSince(since) >= idleReleaseSeconds else { continue }
-            bgIdleSince[id] = nil
+        let chiefs = Self.chiefIDs(in: store.sessions)
+        let chiefSec = chiefIdleReleaseSeconds
+        let regularSec = idleReleaseSeconds
+        let toRelease = Self.evaluateBackgroundIdle(
+            candidates: candidates,
+            activePaneIDs: Set(panes.keys),
+            releasable: { id in
+                guard let c = panes[id] as? ChatPane else { return false }
+                return canRelease(id, c, ignoreWoken: true) && c.codeLab?.hasUnsaved != true
+            },
+            idleSince: &bgIdleSince,
+            now: now,
+            thresholdFor: { chiefs.contains($0) ? chiefSec : regularSec }
+        )
+        for id in toRelease {
             woken.remove(id)
-            EventLog.log("記憶體", "不在畫面上的聊天室待命超過 \(Int(idleReleaseSeconds / 60)) 分鐘，收掉程序（之後 --resume 接回）")
-            close(id)
+            let thresholdSec = chiefs.contains(id) ? chiefSec : regularSec
+            EventLog.log("記憶體", "不在畫面上的聊天室待命超過 \(Int(thresholdSec / 60)) 分鐘，收掉程序（之後 --resume 接回）")
+            close(id, reason: .idleRelease)
         }
     }
 
@@ -345,7 +593,7 @@ final class Workspace {
         }
         // ~/.local/bin 放最前面（codenv-todo、codenv-browser、agy、pet-say 都裝在這）：跟使用者 ~/.zshrc 的順序一樣（它也是加在最前面）。
         // 登入 shell（zsh -l）的 path_helper 會把系統路徑排到前面，但這些還是留在 PATH 裡
-        let home = src["HOME"] ?? NSHomeDirectory()
+        let home = ClaudeTestRoots.unitRoot?.path ?? src["HOME"] ?? NSHomeDirectory()
         env["PATH"] = "\(CLITools.pathEntries(home: home)):/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["LANG"] = src["LANG"] ?? "zh_TW.UTF-8"
         env["TERM"] = "xterm-256color"
@@ -353,11 +601,19 @@ final class Workspace {
         env["AI_WORKBENCH"] = "1"
         // 測試實例（--state-dir）：codenv-todo／codenv-browser 預設連到正式看板和正式 codenv，這裡明確指到測試資料夾（正式實例不設，維持原樣）
         let a = CommandLine.arguments
-        if let i = a.firstIndex(of: "--state-dir"), i + 1 < a.count {
-            let d = URL(fileURLWithPath: a[i + 1], isDirectory: true)
+        let explicitState = a.firstIndex(of: "--state-dir").flatMap { i in
+            i + 1 < a.count ? URL(fileURLWithPath: a[i + 1], isDirectory: true) : nil
+        }
+        if let d = ClaudeTestRoots.unitRoot ?? explicitState {
+            if ClaudeTestRoots.unitRoot != nil {
+                env["HOME"] = home
+                env["CODENV_CLAUDE_HOME"] = ClaudeTestRoots.home
+                env["CLAUDE_CONFIG_DIR"] = ClaudeTestRoots.home
+            }
             env["CODENV_STATE_DIR"] = d.path
-            if let homeIndex = a.firstIndex(of: "--claude-home"), homeIndex + 1 < a.count {
-                env["CODENV_CLAUDE_HOME"] = a[homeIndex + 1]
+            if let home = ClaudeTestRoots.home {
+                env["CODENV_CLAUDE_HOME"] = home
+                env["CLAUDE_CONFIG_DIR"] = home
             }
             if let agyIndex = a.firstIndex(of: "--agy-bin"), agyIndex + 1 < a.count {
                 env["CODENV_TEST_AGY_BIN"] = a[agyIndex + 1]
@@ -434,7 +690,13 @@ extension Workspace {
         guard let p = panes[id] as? ChatPane, let c = store.conversation(id) else { done?(nil); return }
         let s = p.session
         guard s.agyModel != nil || s.codexModel != nil || s.copilotModel != nil || s.mlxModel != nil || s.appleModel != nil else { done?(nil); return }
-        let claude = Store.claudeTranscript(s.claudeSession, path: s.directory)
+        let claude: URL
+        if c.claudeAccountID == nil {
+            claude = Store.claudeTranscript(s.claudeSession, path: s.directory)
+        } else {
+            guard let url = try? store.accountTranscript(c) else { done?(nil); return }
+            claude = url
+        }
         let current = s.transcriptURL
         let files = s.allTranscripts.filter { $0.url != claude }
             .map { (url: $0.url, model: $0.url == current ? store.displayModel(id) : Transcripts.family($0.url)) }
@@ -520,5 +782,15 @@ extension Workspace {
         // 最後輸出前把完全相同的行去重，保留原本順序
         var seen = Set<String>()
         return result.filter { seen.insert($0).inserted }
+    }
+}
+
+extension Workspace {
+    /// 自訂本機端點被刪掉時那格會退回 Claude：當初同意的「全部不問」是給本機模型的，不沿用。
+    static func restoredPermissionMode(model: String?, stored: String?, endpointIDs: [String]) -> String? {
+        guard stored == "bypassPermissions", let model, model.hasPrefix("local:"),
+              !model.hasPrefix("local:mlx:"), !model.hasPrefix("local:apple:"),
+              !endpointIDs.contains(String(model.dropFirst(6))) else { return stored }
+        return "default"
     }
 }

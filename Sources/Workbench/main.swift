@@ -3,6 +3,16 @@ import SwiftUI
 import SwiftTerm
 import WebKit
 
+if CommandLine.arguments.contains("--claude-account-dry-run") {
+    exit(ClaudeEnvironment.dryRun())
+}
+
+do { try ClaudeTestRoots.preflight() }
+catch {
+    FileHandle.standardError.write(Data("codenv：測試根缺漏、重疊或越界，拒絕啟動\n".utf8))
+    exit(2)
+}
+
 // 必須在 NSApplication 建立視窗前註冊，停用 macOS 自己的視窗還原。
 UserDefaults.standard.register(defaults: [
     "ApplePersistenceIgnoreState": true,
@@ -31,9 +41,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var screenChangeCount = 0
     private var screenChangeFlushWork: DispatchWorkItem?
     var recoveryProbeLabs: [CodeLabView] = [] // TestHarness 用
-    /// --lid-interrupt-output 的共用時間原點；在 AppDelegate 建立時記錄，所有 lid 探針事件都用相對秒。
-    let appLaunchDate = Date()
-    let appLaunchUptime = ProcessInfo.processInfo.systemUptime
     let appearance = AppearanceSettings()
 
     /// 資料夾鎖的檔案描述子：整個程序活著就一直開著（關了鎖就放掉）
@@ -60,11 +67,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         EventLog.start()
         // 同一個資料夾只准一個 codenv：兩個各自載入再輪流寫整份 state.json 會互蓋，第二個還會刪掉第一個的 browser socket（Astra 11/5）
         // 鎖在獨立的 codenv.lock（不鎖會被原子替換的 state.json）；程序結束或當掉時系統自動放開。不同 --state-dir 照樣能並行
-        // --state-dir 與 --store-op 啟動前守門（防直接啟動 AppDelegate 繞過）
+        // 啟動參數守門（防直接啟動 AppDelegate 繞過 main.swift）
         let validatedStateDir: URL?
         switch TestHarnessStateDirGuard.validateLaunchArguments(args) {
         case .rejected(let why):
-            FileHandle.standardError.write(Data("codenv：\(why)\n".utf8))
+            FileHandle.standardError.write(Data("codenv：\(why)，這次不開\n".utf8))
             exit(2)
         case .allowed(let dir):
             validatedStateDir = dir
@@ -107,11 +114,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.main?.floatingTerminal.applyTheme(self.appearance.theme)
         }
         // 側欄的專案跟 iTerm 的 claude 選單清單（~/.claude/envs）同步；切回 App 時再對一次（可能在 iTerm 改過）
-        store.syncEnvs()
+        if !ClaudeEnvironment.testing { store.syncEnvs() }
         store.applyClassification(in: store.directory)
         store.refreshActivity()
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.store.syncEnvs()
+            if !ClaudeEnvironment.testing { self?.store.syncEnvs() }
             self?.store.refreshActivity()
         }
         // 開著不關的時候，滿一週的對話也要自己收進封存
@@ -129,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         InterfaceFont.checkAtLaunch()
         GeminiSkin.startObservingAppearance()
         UpdateCheck.shared.start(directory: store.directory)
+        ModelCatalog.shared.start()
         // 公版 agy 預設開但提醒還沒看過：開 App、回到前景時跳一次（看板執行器沒領步驟、桌寵提醒的時候就是靠這個叫人回來看）
         DispatchQueue.main.async { Prefs.shared.checkAgyNotice() }
         // 設定檔讀不到、這次不存檔：跳一次提示（測試實例只記 log，不跳視窗）
@@ -268,14 +276,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        main.shutdown.reloadIfChanged()
         DetachedWindowController.terminating = true      // 獨立視窗跟著關掉時不要收回主視窗：保持獨立的狀態存檔
         for c in main.detachedWindows.values { c.saveFrameNow() }
         store.saveNow()
         for pane in workspace.panes.values { (pane as? ChatPane)?.flushDraft() }
         main.saveFrame()   // ⌘ Q 時的位置，下次照這個開
-        for p in workspace.panes.values { p.terminate() }
+        for p in workspace.panes.values {
+            if let chat = p as? ChatPane {
+                chat.terminate(reason: .appQuit)
+            } else {
+                p.terminate()
+            }
+        }
         UnattendedModeController.shared.shutdown()
-        main.lidKeeper?.shutdown()
         main.floatingTerminal.terminate()
         flushScreenChangeLog()
         EventLog.log(L("結束"), L("codenv 結束"))
@@ -470,12 +484,18 @@ if case .invalid(let why) = UnattendedPathGuard.parseStateDirArgument() {
     FileHandle.standardError.write(Data("codenv：\(why)，這次不開\n".utf8))
     exit(2)
 }
-// 啟動前最早一層守門：
+// 啟動前最早一層守門（在任何 NSApplication／視窗／Store／EventLog 初始化之前）：
 // 1. 帶 --state-dir 時拒絕缺值、空字串、全空白、'-' 開頭、符號連結或正式支援資料夾。
-// 2. 帶 --store-op 時必須搭配有效的 --state-dir，否則於任何 App／Store／EventLog 初始化前拒絕並退出。
+// 2. 只要出現任何 -- 開頭的旗標（不含其值，僅單獨使用 --retry-policy-selftest／--agy-retry-selftest 例外），
+//    就必須搭配有效的 --state-dir，否則直接寫 stderr 並以 exit 2 退出，不把正式 App 叫到前景。
 if case .rejected(let why) = TestHarnessStateDirGuard.validateLaunchArguments(CommandLine.arguments) {
     FileHandle.standardError.write(Data("codenv：\(why)，這次不開\n".utf8))
     exit(2)
+}
+if CommandLine.arguments.contains("--shutdown-capsule-probe") {
+    guard CommandLine.arguments.contains("--state-dir"),
+          case .valid(let directory) = UnattendedPathGuard.parseStateDirArgument() else { exit(2) }
+    exit(MainActor.assumeIsolated { ShutdownCapsuleProbe.run(in: directory) ? 0 : 1 })
 }
 if CommandLine.arguments.contains("--drop-focus-probe") {
     guard let s = CommandLine.arguments.firstIndex(of: "--state-dir"), s + 1 < CommandLine.arguments.count,

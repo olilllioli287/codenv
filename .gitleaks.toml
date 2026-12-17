@@ -10,4 +10,11 @@ paths = [
   '''Resources/codelab/monaco/.*''',
   '''\.build/.*''',
   '''Resources/chat/test\.html''',
+  # 遮罩功能的測試：刻意放假的密碼、token、私鑰當輸入，檢查會不會被遮掉
+  '''^Tests/WorkbenchTests/BugReportTests\.swift$''',
+  '''^Tests/WorkbenchTests/LocalToolGateTests\.swift$''',
+]
+# 額度視窗的名稱（不是金鑰）：gitleaks 的 generic-api-key 規則會誤判「…Key = "…"」
+regexes = [
+  '''agy\.3p-weekly\.v1''',
 ]

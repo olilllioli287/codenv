@@ -35,17 +35,19 @@ enum Edition {
     /// 看板「Claude 開的目標自動生效」的預設（私人版開、公版關）；使用者在設定裡改了就以他的為準
     static var autoApproveDefault: Bool { info["CodenvAutoApprove"] as? Bool ?? true }
 
-    static let home = FileManager.default.homeDirectoryForCurrentUser
+    static let home = ClaudeTestRoots.unitRoot ?? FileManager.default.homeDirectoryForCurrentUser
 
     /// ~/Library/Application Support/<資料夾>：state.json、各家紀錄、看板、排程都放這
-    static var supportDir: URL {
+    static var supportDir: URL { ClaudeTestRoots.unitRoot ?? formalSupportDir }
+    /// 正式資料夾的真實位置，不隨單元測試重導向。只用來比對拒寫，不可當讀寫落點（落點用 supportDir）。
+    static var formalSupportDir: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(string("CodenvDataFolder") ?? "AI 工作台", isDirectory: true)
     }
-    static func support(_ sub: String) -> URL { supportDir.appendingPathComponent(sub) }
+    static func support(_ sub: String) -> URL { (ClaudeTestRoots.state ?? supportDir).appendingPathComponent(sub) }
 
     /// 家目錄底下放專案的資料夾（新對話選資料夾時的起點）；沒有設就從家目錄開始
-    static var projectsRoot: URL { string("CodenvProjectsFolder").map { home.appendingPathComponent($0) } ?? home }
+    static var projectsRoot: URL { ClaudeTestRoots.state ?? string("CodenvProjectsFolder").map { home.appendingPathComponent($0) } ?? home }
     /// 給人看的專案根資料夾寫法（錯誤訊息用）：有設就是 ~/<資料夾>，沒設就是 ~
     static var projectsRootDisplay: String { string("CodenvProjectsFolder").map { "~/" + $0 } ?? "~" }
     /// 程式碼學習專區放練習的資料夾

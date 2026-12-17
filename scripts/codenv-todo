@@ -65,6 +65,8 @@
   codenv-todo archive "<名字或 id>"   總指揮封存自己底下、目前沒在工作的聊天室（工作中的會被拒絕）
   codenv-todo archive --orphan "<完整 id>"   封存不屬於任何總指揮 team 的孤兒聊天室；只限總指揮，team 內聊天室會拒絕
       stale-todo.tsv 格式例：<UUID>\t<總指揮>\t<聊天室名>\t<模型>\t<閒置天數>\t<工作資料夾>（只示格式，不代表執行封存）
+  codenv-todo archive --quiet "<完整 id>"   只限總指揮聊天室；可收任何總指揮底下的聊天室，不產生摘要、不刪東西（unarchive 可還原）
+  codenv-todo unarchive "<名字或 id>"   取消封存聊天室（不限總指揮，會更新最後打開時間）
   codenv-todo handoff "<名字或 id>" [--model sonnet]   閒置 Claude 聊天室交接；產生交接檔、開新聊天室並請它核對後用 SendMessage 回報，等確認才工作
   codenv-todo handoff-finish "<新聊天室名字或 id>"   確認新聊天室理解正確後，封存舊聊天室並讓新聊天室改回原名
   codenv-todo new "<名字>" [--engine claude|codex|copilot|agy] [--topic "<說明>"] [--worktree <分支>] [--dir <資料夾>] [--project <子專案>] [--model …] [--effort low|medium|high|xhigh|max] [--mcp lite|none|full]
@@ -89,6 +91,7 @@
   codenv-todo wake "<聊天室名字>"   叫 codenv 把那段聊天室的 claude 開起來（不送任何訊息、不花模型回合），等到 ListAgents 找得到才回；最多等 20 秒
       名字要跟側欄一樣；找不到或名字重複會明確報錯；不在版面上的也能喚醒（不會擺進版面）；終端機、瀏覽器、草稿、封存的不開
       通道是 codenv 的 Unix socket（跟 codenv-browser 同一個，要 token）；測試時 CODENV_BROWSER_DIR 指到測試 App 的 browser 資料夾
+  codenv-todo touch "<聊天室名字>"   送訊息前喚醒並重置閒置計時（未封存聊天室須唯一；不新掛監看、不撤銷既有監看；區長可叫自己總指揮）
   codenv-todo wake --commander   喚醒呼叫者自己所屬 team 的上層總指揮（不收名字參數；已在線直接回「已在線」不重開；喚醒後一律重新 ListAgents 取 ref，不要沿用舊的）
   codenv-todo inbox-wake <檔名>... [--state-dir <目錄>]   通知 codenv 總指揮收件匣有新 .md 信件（只收檔名、上限 10 個；不重試、不 fallback）
   codenv-todo dispatch ls [--target "<名字或 id>"] [--team]   列出自己派出的進行中或重啟中斷派工（現任總指揮加 --team 可看本 team 下屬區長派工）
@@ -829,6 +832,71 @@ def goal_cmd(rest, by):
         die("看不懂：goal %s（add|edit|ls|rm）" % " ".join(rest))
 
 
+def _norm_uuid(val):
+    if not isinstance(val, str):
+        return None
+    try:
+        return str(uuid.UUID(val.strip())).lower()
+    except ValueError:
+        return None
+
+
+def _proxy_state_path():
+    if "CODENV_STATE_DIR" in ENV:
+        raw = (ENV.get("CODENV_STATE_DIR") or "").strip()
+        if not raw or raw.startswith("-"):
+            die("CODENV_STATE_DIR 無效，拒絕代使用者勾")
+        return os.path.join(os.path.abspath(os.path.expanduser(raw)), "state.json")
+    return os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(FILE))), "state.json")
+
+
+def _verify_proxy_caller(proxy_conversation):
+    if SCOPED_TOKEN or ENV.get("CODENV_SCOPED_TOKEN"):
+        die("沙盒聊天室不能代使用者勾")
+    target_id = _norm_uuid(proxy_conversation)
+    if target_id is None:
+        die("代勾來源聊天室 ID 格式無效")
+    kind, raw = _unattended_safe_read_bytes(_proxy_state_path())
+    if kind != "ok":
+        die("無法驗證來源聊天室身分（%s）" % (raw or "找不到 state.json"))
+    try:
+        state = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as e:
+        die("無法驗證來源聊天室身分（state.json 解析失敗：%s）" % e)
+    if not isinstance(state, dict) or not isinstance(state.get("conversations"), list):
+        die("無法驗證來源聊天室身分（state.json 格式不完整）")
+    caller = next(
+        (c for c in state["conversations"] if isinstance(c, dict) and _norm_uuid(c.get("id")) == target_id),
+        None,
+    )
+    if caller is None:
+        die("找不到來源聊天室（CODENV_CONVERSATION 不在 state.json 中）")
+    if (
+        caller.get("browser") is not None
+        or caller.get("terminal") is True
+        or caller.get("gadgetOf") is not None
+        or caller.get("draft") is True
+    ):
+        die("來源聊天室不是一般聊天室，不能代使用者勾")
+    if caller.get("manualArchive") is True:
+        die("已封存的聊天室不能代使用者勾")
+    if caller.get("sandbox") is True:
+        die("沙盒聊天室不能代使用者勾")
+    model = str(caller.get("model") or "").strip().lower()
+    if ":" in model or model.startswith("gemini"):
+        die("只有 Claude 總指揮聊天室能代使用者勾")
+    sessions = state.get("sessions")
+    is_chief = isinstance(sessions, list) and any(
+        isinstance(s, dict)
+        and s.get("area") is None
+        and isinstance(s.get("groups"), list)
+        and _norm_uuid(s.get("chief")) == target_id
+        for s in sessions
+    )
+    if not is_chief:
+        die("只有總指揮聊天室能代使用者勾（來源聊天室「%s」不是總指揮）" % (caller.get("title") or proxy_conversation[:8]))
+
+
 def step_cmd(rest, by=None):
     step_usage = "用法：codenv-todo step add <目標編號> \"內容\" [--owner 名字]；codenv-todo step <步驟編號> 進行中|完成|卡住|待做|領 --by 名字；codenv-todo step <步驟編號> 退回 --note 原因 --by 名字"
     add_usage = '用法：codenv-todo step add <目標編號> "內容" [--owner 名字]'
@@ -862,21 +930,16 @@ def step_cmd(rest, by=None):
         def f(data):
             for g in data.get("goals", []):
                 if g.get("id") == rest[1]:
+                    if g.get("status") == "done":
+                        die("目標「%s」已結案，不能用 step add 加步驟並重啟；要開新工作請用 codenv-todo goal add" % g.get("title", rest[1]))
                     steps = g.setdefault("steps", [])
                     at = next((i for i, x in enumerate(steps) if x.get("text") == VERIFY and x.get("owner") == USER), len(steps))
                     steps.insert(at, st)
-                    if g.get("status") == "done":      # 加到已完成的目標：新步驟不會被做、wait 等到逾時。跟 App 端一樣，有未完成步驟就回到進行中；
-                        g["status"] = "active"; g.pop("doneAt", None)      # 加了新步驟就該重新驗收，原本勾過的「使用者驗收」也重設
-                        for x in steps:
-                            if x.get("text") == VERIFY and x.get("owner") == USER and x.get("state") == "done":
-                                x["state"] = "todo"
-                                for k in ("doneAt", "heartbeat"): x.pop(k, None)
-                        print("提醒：這個目標原本已完成，加了新步驟後回到進行中", file=sys.stderr)
-                    return
+                    return g.get("status")
             die("找不到目標 %s" % rest[1])
-        edit(f, whole=True)
+        goal_status = edit(f, whole=True)
         print(st["id"])
-        if st.get("owner") in AGENTS:
+        if st.get("owner") in AGENTS and goal_status == "active":
             if agy_disabled():
                 print("提醒：codenv 的 agy 功能是關著的，這一步會留在待做、不會被自動做（要自己貼就把負責人改成 手動hydrogen／手動carbon）", file=sys.stderr)
             agy_start()
@@ -943,10 +1006,13 @@ def step_cmd(rest, by=None):
             die("代勾要加 --by 你的名字")
         if by in AGENTS or by.startswith("手動") or by == USER:
             die("%s 不能代使用者勾" % by)
+        if SCOPED_TOKEN or ENV.get("CODENV_SCOPED_TOKEN"):
+            die("沙盒聊天室不能代使用者勾")
         try:
             proxy_conversation = str(uuid.UUID(ENV.get("CODENV_CONVERSATION", "").strip()))
         except ValueError:
             die("代勾必須從 codenv 聊天室執行，才能記錄來源聊天室")
+        _verify_proxy_caller(proxy_conversation)
         sweep_stale_reviews()
         def f(data):
             g, st = find_step(data.get("goals", []), rest[0])
@@ -2423,6 +2489,37 @@ def cmd_wake(rest):
         _cleanup_revoked_watch_pids(r.get("revokedWatchIDs"))
 
 
+def cmd_touch(rest):
+    """codenv-todo touch "<聊天室名字>"：送訊息前喚醒聊天室並重置閒置計時（不掛監看、不撤銷既有監看）。"""
+    usage = '用法：codenv-todo touch "<聊天室名字>"（名字要跟 codenv 側欄上一樣）'
+    tokens = []
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--by":
+            if i + 1 >= len(rest):
+                die("--by 後面要接名字")
+            i += 2
+            continue
+        tokens.append(rest[i])
+        i += 1
+    if not tokens:
+        die(usage)
+    if len(tokens) == 1 and tokens[0] in ("-h", "--help"):
+        print_help(usage)
+    if len(tokens) != 1 or not tokens[0].strip():
+        die(usage)
+    r = app_call({"cmd": "touch", "name": tokens[0], "conv": os.environ.get("CODENV_CONVERSATION", "")}, "touch")
+    if not r.get("ok"):
+        die("喚醒失敗：" + str(r.get("error") or "不明原因"))
+    if r.get("note"):
+        print("%s：%s" % (r.get("name") or tokens[0], r["note"]))
+        return
+    if r.get("alreadyRunning"):
+        print("已在線：%s（程序 %s%s）" % (r.get("name"), r.get("pid"), "" if r.get("placed") else "，不在版面上"))
+        return
+    print("已喚醒：%s（程序 %s%s）" % (r.get("name"), r.get("pid"), "" if r.get("placed") else "，不在版面上"))
+
+
 INBOX_WAKE_FILENAME_PATTERN = r"^[0-9]{8}-[0-9]{4}-[A-Za-z0-9_\-一-鿿]{1,24}\.md$"
 INBOX_WAKE_FILENAME_RE = re.compile(INBOX_WAKE_FILENAME_PATTERN)
 
@@ -2832,12 +2929,37 @@ def cmd_archive(rest):
             die("孤兒封存失敗：" + str(r.get("error") or "不明原因"))
         print("已封存孤兒聊天室：「%s」（id %s）" % (r.get("name"), r.get("id")))
         return
+    if rest and rest[0] == "--quiet":
+        if len(rest) != 2:
+            die('用法：codenv-todo archive --quiet "<完整 id>"')
+        try:
+            uuid.UUID(rest[1])
+        except ValueError:
+            die("--quiet 要指定完整聊天室 UUID")
+        r = app_call({"cmd": "archive_quiet", "conv": os.environ.get("CODENV_CONVERSATION", ""), "target": rest[1]}, "archive --quiet")
+        if not r.get("ok"):
+            die("封存失敗：" + str(r.get("error") or "不明原因"))
+        print("已封存（不產生摘要）：「%s」（id %s）" % (r.get("name"), r.get("id")))
+        return
     if len(rest) != 1 or not rest[0].strip():
         die("用法：codenv-todo archive \"<聊天室名字或 id>\"")
     r = app_call({"cmd": "archive", "conv": os.environ.get("CODENV_CONVERSATION", ""), "target": rest[0]}, "archive")
     if not r.get("ok"):
         die("封存失敗：" + str(r.get("error") or "不明原因"))
     print("已封存：「%s」（id %s）" % (r.get("name"), r.get("id")))
+
+
+def cmd_unarchive(rest):
+    """codenv-todo unarchive "<聊天室名字或 id>"：取消封存聊天室（不限總指揮，會更新最後打開時間）。"""
+    if len(rest) != 1 or not rest[0].strip():
+        die('用法：codenv-todo unarchive "<聊天室名字或 id>"')
+    r = app_call({"cmd": "unarchive", "conv": os.environ.get("CODENV_CONVERSATION", ""), "target": rest[0]}, "unarchive")
+    if not r.get("ok"):
+        die("取消封存失敗：" + str(r.get("error") or "不明原因"))
+    if r.get("wasArchived"):
+        print("已取消封存：「%s」（id %s）" % (r.get("name"), r.get("id")))
+    else:
+        print("「%s」本來就沒封存（id %s），已更新最後打開時間" % (r.get("name"), r.get("id")))
 
 
 def handoff_pending_path():
@@ -2962,6 +3084,8 @@ def cmd_handoff(rest):
     perm_text = perm_display(created.get("engine") or str(model or "").split(":")[0], created.get("permissionMode", "default"))
     perm_source = created.get("permissionSource") or "預設"
     print("權限：%s（%s）" % (perm_text, perm_source))
+    if created.get("permissionMismatchWarning"):
+        print(created["permissionMismatchWarning"])
     if not sent.get("ok"):
         die("新聊天室已建立但開場訊息未送出：%s；舊聊天室仍未封存。" % (sent.get("error") or "不明原因"))
     print("舊聊天室仍保持原狀且未喚醒；待新聊天室用 SendMessage 回報並由總指揮確認後，再執行 handoff-finish。")
@@ -3095,6 +3219,8 @@ def cmd_new(rest):
     perm_text = perm_display(r.get("engine") or engine, r.get("permissionMode", "default"))
     perm_source = r.get("permissionSource") or "預設"
     print("權限：%s（%s）" % (perm_text, perm_source))
+    if engine == "claude" and r.get("permissionMismatchWarning"):
+        print(r["permissionMismatchWarning"])
     if engine == "codex" and d is None:
         print("提醒：未指定 --dir，Codex 的 cwd 會沿用總指揮目前專案資料夾；需要其他工作目錄時請加 --dir <資料夾>。")
     if r.get("worktreePath"):
@@ -3212,6 +3338,8 @@ def cmd_show(rest):
 
 
 _WATCH_MODE_FALLBACK_NOTICE = "App 版本較舊，已略過 watchMode；重開 App 後生效"
+_LEGACY_WATCH_MODE_KEEP_ERROR = "watchMode 只接受 explicit、default 或 off"
+_WATCH_MODE_KEEP_FALLBACK_NOTICE = "App 版本較舊，不支援 watchMode=keep，已改用舊版預設（default）重送；重開 App 後生效"
 
 
 def _is_sole_watch_mode_whitelist_error(req, r):
@@ -3225,6 +3353,18 @@ def _is_sole_watch_mode_whitelist_error(req, r):
     cmd = str(req.get("cmd") or "").strip()
     # 只認綁定指令名的完整格式（BrowserServer.requestKeyWhitelistError 實際輸出）；不綁指令名的泛用字串不重送
     return bool(cmd) and err_s == ("指令 %s 不接受未授權參數：watchMode" % cmd)
+
+
+def _is_legacy_watch_mode_keep_error(req, r):
+    """只在 wake 送 watchMode='keep' 且舊版 App 回報精準錯誤字串時回傳 True；其他錯誤一律 False。"""
+    if not isinstance(r, dict) or r.get("ok"):
+        return False
+    if req.get("cmd") != "wake" or req.get("watchMode") != "keep":
+        return False
+    err = r.get("error")
+    if not isinstance(err, str):
+        return False
+    return err.strip() == _LEGACY_WATCH_MODE_KEEP_ERROR
 
 
 def _app_call_once(req, feature, token, path, timeout=35, sent_hint=None, dispatch_id=None):
@@ -3289,6 +3429,12 @@ def app_call(req, feature, timeout=35, sent_hint=None, dispatch_id=None, browser
         r = _app_call_once(retry_req, feature, token, path, timeout=timeout, sent_hint=sent_hint, dispatch_id=dispatch_id)
         if isinstance(r, dict) and r.get("ok"):
             print(_WATCH_MODE_FALLBACK_NOTICE, file=sys.stderr)
+    elif _is_legacy_watch_mode_keep_error(req, r):
+        retry_req = dict(req)
+        retry_req["watchMode"] = "default"
+        r = _app_call_once(retry_req, feature, token, path, timeout=timeout, sent_hint=sent_hint, dispatch_id=dispatch_id)
+        if isinstance(r, dict) and r.get("ok"):
+            print(_WATCH_MODE_KEEP_FALLBACK_NOTICE, file=sys.stderr)
     return r
 
 
@@ -3521,6 +3667,8 @@ def _extract_watch_flags(tokens, is_wake=False, is_wait=False, is_commander=Fals
         mode = "explicit"
     elif has_no_watch or is_wait:
         mode = "off"
+    elif is_wake:
+        mode = "keep"
     else:
         mode = "default"
 
@@ -3667,6 +3815,7 @@ def _spawn_auto_watch(reply, target_name, watch_opts, is_wake=False):
     allowed_root = reply.get("watchAllowedRoot") or ""
     done_regex = watch_opts.get("watchDoneRegex")
     pending_regex = watch_opts.get("watchPendingRegex")
+    quiet_on_idle = (reply.get("watchQuietOnIdle") is True) and not watch_file
 
     watch_dir = os.path.join(_watch_state_dir(), "watch-pids")
     os.makedirs(watch_dir, mode=0o700, exist_ok=True)
@@ -3784,6 +3933,8 @@ def _spawn_auto_watch(reply, target_name, watch_opts, is_wake=False):
                 cmd_argv.extend(["--done-regex", done_regex])
             if pending_regex:
                 cmd_argv.extend(["--pending-regex", pending_regex])
+            if quiet_on_idle:
+                cmd_argv.append("--quiet-on-idle")
 
             child_env = dict(os.environ)
             child_env["CODENV_WATCH_TOKEN"] = watch_token
@@ -3796,26 +3947,61 @@ def _spawn_auto_watch(reply, target_name, watch_opts, is_wake=False):
             if allowed_root:
                 child_env["CODENV_WATCH_ALLOWED_ROOT"] = allowed_root
 
-            log_fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+            def _launch_watch(argv):
+                fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+                try:
+                    return subprocess.Popen(
+                        argv,
+                        stdin=subprocess.DEVNULL,
+                        stdout=fd,
+                        stderr=fd,
+                        env=child_env,
+                        start_new_session=True,
+                    )
+                finally:
+                    os.close(fd)
+
+            def _read_new_log(offset):
+                try:
+                    with open(log_path, "rb") as lf:
+                        lf.seek(offset)
+                        return lf.read(8192).decode("utf-8", errors="replace")
+                except OSError:
+                    return ""
+
+            log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
             proc = None
             try:
-                proc = subprocess.Popen(
-                    cmd_argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_fd,
-                    stderr=log_fd,
-                    env=child_env,
-                    start_new_session=True,
-                )
+                proc = _launch_watch(cmd_argv)
             except OSError as e:
                 revoke_new_reason = "無法啟動 watch-task（%s）" % e
-            finally:
-                os.close(log_fd)
 
             if proc is not None:
-                # 確認子程序未立即以非零失敗碼秒退
-                time.sleep(0.05)
-                rc = proc.poll()
+                # 確認子程序未立即以非零失敗碼秒退；帶 --quiet-on-idle 時稍等，以偵測舊版 watch-task 不認得旗標的 exit 64 並自動降級重啟
+                if quiet_on_idle:
+                    try:
+                        rc = proc.wait(timeout=0.3)
+                    except subprocess.TimeoutExpired:
+                        rc = None
+                else:
+                    time.sleep(0.05)
+                    rc = proc.poll()
+
+                if rc is not None and rc != 0 and quiet_on_idle:
+                    new_log = _read_new_log(log_offset)
+                    if rc == 64 or "--quiet-on-idle" in new_log:
+                        print("警告：目前系統上的 watch-task 不支援 --quiet-on-idle，已自動降級為舊版參數啟動監看", file=sys.stderr)
+                        fallback_argv = [a for a in cmd_argv if a != "--quiet-on-idle"]
+                        proc = None
+                        try:
+                            proc = _launch_watch(fallback_argv)
+                        except OSError as e:
+                            revoke_new_reason = "無法啟動 watch-task（%s）" % e
+                        if proc is not None:
+                            time.sleep(0.05)
+                            rc = proc.poll()
+
+            if proc is not None:
                 if rc is not None and rc != 0:
                     revoke_new_reason = "watch-task 啟動後立即失敗（exit %d）" % rc
                 else:
@@ -5790,8 +5976,8 @@ def _try_unattended_socket(op, extra=None, allow_default_browser_dir=False):
         sock_path = open(sock_file, encoding="utf-8").read().strip()
         tok = open(tok_file, encoding="utf-8").read().strip()
         req = {"token": tok, "cmd": "unattended", "op": op}
-        if ENV.get("CODENV_CONV"):
-            req["conv"] = ENV["CODENV_CONV"]
+        if ENV.get("CODENV_CONVERSATION"):
+            req["conv"] = ENV["CODENV_CONVERSATION"]
         if extra:
             req.update(extra)
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -6039,6 +6225,8 @@ def main(argv):
         find_cmd(rest, by)
     elif cmd == "wake":
         cmd_wake(rest)
+    elif cmd == "touch":
+        cmd_touch(rest)
     elif cmd == "inbox-wake":
         cmd_inbox_wake(rest)
     elif cmd == "show":
@@ -6087,6 +6275,8 @@ def main(argv):
         cmd_topic(rest)
     elif cmd == "archive":
         cmd_archive(rest)
+    elif cmd == "unarchive":
+        cmd_unarchive(rest)
     elif cmd == "handoff":
         cmd_handoff(rest)
     elif cmd == "handoff-finish":

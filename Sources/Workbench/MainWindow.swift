@@ -2,6 +2,17 @@ import AppKit
 import SwiftUI
 import Combine
 
+private struct ShutdownReviewHost: ViewModifier {
+    @ObservedObject var controller: ShutdownCapsuleController
+
+    func body(content: Content) -> some View {
+        content.environmentObject(controller)
+            .sheet(isPresented: $controller.showingReview) {
+                ShutdownPendingSheet(controller: controller)
+            }
+    }
+}
+
 final class MainWindowController: NSWindowController {
     let store: Store
     let workspace: Workspace
@@ -15,8 +26,6 @@ final class MainWindowController: NSWindowController {
     private var windowResubmitter: WindowResubmitter?   // 換螢幕後重提交視窗幀（見 WindowResubmit.swift）
     var openSettings: () -> Void = {}
     private var keys: PrefixKeys?
-    var lidKeeper: LidKeeper?
-    var lidTimer: Timer?
     var sprintRunner: SprintRunner?
     /// 考卷可替換的引擎操作；正式情況走每格既有 interrupt／send。
     var commanderInterrupt: (ChatPane) -> Void = { $0.session.interrupt() }
@@ -24,6 +33,8 @@ final class MainWindowController: NSWindowController {
         $0.sendAutomatedText($1, source: $6, uuid: $2, now: $3, deliveryTimeout: $4, onDelivery: $5)
     }
     private let inboxWakeLedger: InboxWakeLedger
+    let quotaWakes: QuotaWakeStore
+    let shutdown: ShutdownCapsuleController
 
     func withDispatchDeliveryContext<T>(_ ctx: DispatchDeliveryContext, _ body: () -> T) -> T {
         let previous = DispatchDeliveryContext.current
@@ -59,6 +70,26 @@ final class MainWindowController: NSWindowController {
         self.store = store
         self.workspace = workspace
         self.inboxWakeLedger = InboxWakeLedger(fileURL: store.directory.appendingPathComponent(InboxWakeLedger.defaultFileName))
+        self.quotaWakes = QuotaWakeStore(fileURL: store.directory.appendingPathComponent(QuotaWakeStore.defaultFileName))
+        // 在監督、額度與收件匣開始運作前同步載入。盤點只讀已存在的格子。
+        let backend: IdleSleepBackend = ClaudeEnvironment.testing ? MockIdleSleepBackend() : RealIdleSleepBackend()
+        shutdown = ShutdownCapsuleController(directory: store.directory, rooms: { [weak workspace, weak store] in
+            guard let workspace, let store else { return [] }
+            return store.conversations.filter { Store.isChat($0) }.map { c in
+                let session = (workspace.panes[c.id] as? ChatPane)?.session
+                let activity = SessionActivity.shared
+                let count = max(session?.shutdownBackground ?? 0, activity.background[c.id]?.count ?? 0,
+                                activity.scanned[c.id]?.count ?? 0, store.backgroundModel[c.id] == nil ? 0 : 1)
+                return ShutdownRoom(id: c.id, engine: c.modelCategory,
+                                    state: store.isArchived(c) ? .archived : session?.shutdownEligibility ?? .offline,
+                                    background: count, progress: session?.shutdownState)
+            }
+        }, deliver: { [weak workspace, weak store] id, text in
+            guard let store, let c = store.conversation(id), !store.isArchived(c) else { return .archived }
+            return (workspace?.panes[id] as? ChatPane)?.sendShutdownNotice(text) ?? .offline
+        }, retract: { [weak workspace] id in
+            (workspace?.panes[id] as? ChatPane)?.session.retractShutdownNotice()
+        }, name: { [weak store] id in store?.conversation(id)?.title }, backend: backend)
         host = WindowHost(store: store, workspace: workspace)
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -70,9 +101,20 @@ final class MainWindowController: NSWindowController {
         w.titleVisibility = .hidden
         // 上緣不能拖視窗（系統會在 App 收到之前就接走，分頁就拖不了）；只有分頁列左邊那塊空白能拖（TabBar 的 DragHandle）
         w.isMovable = false
-        let testing = CommandLine.arguments.contains("--state-dir")   // 測試 App 不記視窗大小，免得蓋掉使用者調好的
+        let testing = ClaudeEnvironment.testing   // 測試 App 不記視窗大小，免得蓋掉使用者調好的
         w.minSize = NSSize(width: 480, height: 400)   // 寬 480：Rectangle 等的「一半」在 iPad 第二螢幕（1366 寬→683）、筆電的「三分之一」（504）都放得下（版面超出一半）
         super.init(window: w)
+        shutdown.onPause = { [weak self] paused in
+            guard let self else { return }
+            CommanderStuck.shared.shutdownPaused = paused
+            if paused { self.quotaWakes.stop() } else { self.quotaWakes.start() }
+        }
+        CommanderStuck.shared.shutdownPaused = shutdown.paused
+        Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in self?.shutdown.reloadIfChanged() }.store(in: &bag)
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.shutdown.reloadIfChanged() }.store(in: &bag)
         workspace.onCommanderDispatchEvent = { [weak self] id, uuid, event in
             self?.commanderDispatchEvent(conversationID: id, messageID: uuid, event: event)
         }
@@ -92,6 +134,8 @@ final class MainWindowController: NSWindowController {
             handoff: { [weak self] id in self?.handoff(id) },
             toggleSidebar: { [weak self] in self?.toggleSidebar() },
             newCodeLab: { [weak self] in self?.newCodeLabConversation() },
+            newVocab: { [weak self] in self?.newVocabConversation() },
+            openVocabArea: { [weak self] in self?.openVocabArea() },
             newBrowser: { [weak self] in self?.newBrowser() },
             changeFolder: { [weak self] id in self?.changeFolder(id) },
             about: { [weak self] id in self?.showAbout(id) },
@@ -99,7 +143,8 @@ final class MainWindowController: NSWindowController {
             schedule: { [weak self] id in self?.showSchedule(id) },
             toggleSandbox: { [weak self] id in self?.toggleSandbox(id) },
             reportBug: { [weak self] in self?.showBugReport() })
-        let side = NSHostingController(rootView: Scaled { SidebarView(store: store, workspace: workspace, actions: actions) })
+        let side = NSHostingController(rootView: Scaled { SidebarView(store: store, workspace: workspace, actions: actions) }
+            .modifier(ShutdownReviewHost(controller: shutdown)))
         // 側欄最上面那條（紅綠燈右邊、跟分頁列一樣高）：按住拖整個視窗、點兩下放大
         // （SwiftUI 的 hosting view 點擊只看自己的內容、不看加進去的子 view，所以放在它外面那層，對齊它的上緣）
         let sideDrag = DragHandle()
@@ -138,7 +183,7 @@ final class MainWindowController: NSWindowController {
         collab.sources = { [weak self] in self?.collabSources() ?? [] }
         // 收件匣的回覆／退回：直接送進開目標的聊天室（跟 codenv-todo send 同一條路；送不出去由 CollabBoardModel 排隊）
         CollabBoardModel.sendToConversation = { [weak self] id, text in
-            guard let self, let c = self.store.conversation(id), let pane = self.workspace.pane(for: c) as? ChatPane else { return false }
+            guard let self, !self.shutdown.paused, let c = self.store.conversation(id), let pane = self.workspace.pane(for: c) as? ChatPane else { return false }
             self.workspace.woken.insert(id)
             if pane.sendText(QuoteText.neutralize(text)) { return true }
             self.workspace.woken.remove(id)
@@ -147,6 +192,7 @@ final class MainWindowController: NSWindowController {
         collab.start()
         CommanderStuck.shared.start(store: store, main: self)
         setUpSchedules()
+        setUpQuotaWakes()
         // 聊天室被拿出取過名字的 Window、或 Window 改回預設名字／被關：它在 Window 框上的記號清掉（Bundles.swift syncWindowBundles）
         store.$sessions.dropFirst().debounce(for: .seconds(0.3), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.store.syncWindowBundles() }.store(in: &bag)
@@ -276,9 +322,16 @@ final class MainWindowController: NSWindowController {
         BrowserServer.shared.titleOf = { [weak self] id in self?.store.conversation(id)?.title }
         BrowserServer.shared.wake = { [weak self] name, conv, done in self?.wake(name: name, caller: conv, done: done) ?? done(["ok": false, "error": "codenv 關閉中"]) }
         BrowserServer.shared.wakeCommander = { [weak self] conv, done in self?.wakeCommander(caller: conv, done: done) ?? done(["ok": false, "error": "codenv 關閉中"]) }
+        BrowserServer.shared.touch = { [weak self] name, conv, done in self?.touch(name: name, caller: conv, done: done) ?? done(["ok": false, "error": "codenv 關閉中"]) }
         BrowserServer.shared.team = { [weak self] conv, name, done in
             guard let self else { return done(["ok": false, "error": "codenv 關閉中"]) }
-            done(self.store.teamInfo(conversation: conv, name: name) { [weak self] id in (self?.workspace.panes[id] as? ChatPane)?.session.isRunning == true })
+            done(self.store.teamInfo(
+                conversation: conv,
+                name: name,
+                quotaWaiting: { [weak self] id in self?.quotaWakes.isWaitingForQuotaReset(id) == true },
+                lastTurnAbnormal: { [weak self] id in self?.isLastTurnAbnormalForTeam(id) == true },
+                running: { [weak self] id in (self?.workspace.panes[id] as? ChatPane)?.session.isRunning == true }
+            ))
         }
         BrowserServer.shared.renameChat = { [weak self] conv, target, name, done in
             guard let self else { return done(["ok": false, "error": "codenv 關閉中"]) }
@@ -311,6 +364,14 @@ final class MainWindowController: NSWindowController {
         BrowserServer.shared.archiveOrphanChat = { [weak self] conv, id, done in
             guard let self else { return done(["ok": false, "error": "codenv 關閉中"]) }
             done(self.store.commanderArchiveOrphan(caller: conv, id: id))
+        }
+        BrowserServer.shared.archiveQuietChat = { [weak self] conv, id, done in
+            guard let self else { return done(["ok": false, "error": "codenv 關閉中"]) }
+            done(self.store.commanderArchiveQuiet(caller: conv, id: id))
+        }
+        BrowserServer.shared.unarchiveChat = { [weak self] target, done in
+            guard let self else { return done(["ok": false, "error": "codenv 關閉中"]) }
+            done(self.store.commanderUnarchive(target: target))
         }
         BrowserServer.shared.handoffInfo = { [weak self] conv, target, done in
             guard let self else { return done(["ok": false, "error": "codenv 關閉中"]) }
@@ -366,7 +427,6 @@ final class MainWindowController: NSWindowController {
         }
         BrowserServer.shared.showGoal = { [weak self] goal, activate, done in self?.showGoal(goal, activate: activate, done: done) ?? done(["ok": false, "error": "codenv 關閉中"]) }
         BrowserServer.shared.start()
-        setupLidKeeper()
         sprintRunner = SprintRunner(host: self)
         BrowserServer.shared.sprintCmd = { [weak self] req, done in done(self?.sprintRunner?.command(req) ?? ["ok": false, "error": "codenv 關閉中"]) }
         setupUnattendedMode()
@@ -377,6 +437,9 @@ final class MainWindowController: NSWindowController {
         BrowserServer.shared.inboxWake = { [weak self] files, done in
             guard let self else { return done(["ok": false, "error": "codenv 關閉中"]) }
             done(self.handleInboxWake(files: files))
+        }
+        BrowserServer.shared.soloModeGate = { [weak self] cmd, caller, target, wakeCommander in
+            self?.store.soloModeCommandError(cmd: cmd, caller: caller, target: target, wakeCommander: wakeCommander)
         }
         // 右邊欄的記憶體：哪個程序是哪個聊天室
         MemoryMonitor.shared.labeler = { [weak self] in
@@ -426,8 +489,8 @@ final class MainWindowController: NSWindowController {
         guard let window else { return }
         let current = currentProject.flatMap { store.project($0)?.path }
         dirPicker.model.onListChanged = { [weak self] in self?.syncEnvsKeepingRemoved() }
-        // 照側欄最上層的組分段（程式碼學習專區另外有「新的練習」，不列）
-        dirPicker.model.topGroups = store.topGroups.filter { $0.name != Store.codeLabGroupName }.map { ($0.id, $0.name) }
+        // 照側欄最上層的組分段（程式碼學習專區、單字學習專區各自有入口，不列）
+        dirPicker.model.topGroups = store.topGroups.filter { !store.isSpecialAreaGroup($0) }.map { ($0.id, $0.name) }
         dirPicker.model.groupOfPath = { [weak self] path in self?.store.topGroup(ofPath: path) }
         dirPicker.model.setGroup = { [weak self] path, g in
             guard let self else { return }
@@ -759,7 +822,7 @@ final class MainWindowController: NSWindowController {
         guard let w = window else { return false }
         let focusedChat = store.currentWindow?.focused.flatMap { workspace.panes[$0] as? ChatPane }
         let responderView = w.firstResponder as? NSView
-        let responderInCodeLab = focusedChat.map { inCodeLab($0, responderView) } ?? false
+        let responderInCodeLab = focusedChat.map { inCodeLab($0, responderView) || inVocab($0, responderView) } ?? false
         let responderIsOtherEditableTextView: Bool = {
             guard let c = focusedChat, let t = w.firstResponder as? NSTextView else { return false }
             return t.isEditable && t !== c.inputBar.textView   // 正在別的欄位打字（改名、搜尋）
@@ -781,7 +844,7 @@ final class MainWindowController: NSWindowController {
         func no(_ why: String) -> Bool { EventLog.log("焦點", "按 / 沒跳回輸入框：\(why)"); return false }
         guard let f = store.currentWindow?.focused, let c = workspace.panes[f] as? ChatPane else { return false }   // 瀏覽器、終端機格的 / 照常，不記（打字時太多筆）
         let v = w.firstResponder as? NSView
-        if inCodeLab(c, v) { return false }   // 程式碼區的編輯器是網頁，/ 要打進程式裡
+        if inCodeLab(c, v) || inVocab(c, v) { return false }   // 程式碼區與單字卡有自己的鍵盤焦點
         // 網頁編輯中只有焦點真的在這格網頁裡才算，免得旗標卡住就一直跳不回來
         if c.webEditing, v?.isDescendant(of: c) == true, !(v === c.inputBar.textView) { return no("聊天網頁裡有欄位在編輯") }
         if let t = v as? NSTextView, t.isEditable {
@@ -801,7 +864,7 @@ final class MainWindowController: NSWindowController {
         // Tab 很常用：只在按鍵是按在主視窗上（不是設定視窗等別的視窗）、焦點就在這格聊天室裡（對話內容上）、而且不在任何可輸入的地方時才攔。
         // 設定視窗、看板輸入框、程式碼區的編輯器、終端機格、瀏覽器格的網頁表單都照常
         guard eventWindow === w, let v = w.firstResponder as? NSView, v.isDescendant(of: c) else { return false }
-        if inCodeLab(c, v) { return false }   // 程式碼區的編輯器是網頁，不是 NSTextView，下一行認不出來
+        if inCodeLab(c, v) || inVocab(c, v) { return false }   // 程式碼區與單字卡有自己的鍵盤焦點
         if let t = v as? NSTextView, t.isEditable { return false }
         if sequence(first: v, next: { $0.superview }).contains(where: { $0 is TerminalPane || $0 is BrowserPane }) { return false }
         guard c.focusInput() else { return false }
@@ -813,7 +876,7 @@ final class MainWindowController: NSWindowController {
     func chatCtrlKey(sendNow: Bool) -> Bool {
         guard let w = window, let f = store.currentWindow?.focused, let c = workspace.panes[f] as? ChatPane, !c.webEditing else { return false }
         if w.firstResponder === c.inputBar.textView { return false }
-        if inCodeLab(c, w.firstResponder as? NSView) { return false }   // 在程式碼區按 ⌃ C 不能停掉聊天室
+        if inCodeLab(c, w.firstResponder as? NSView) || inVocab(c, w.firstResponder as? NSView) { return false }   // 在程式碼區／單字卡按 ⌃ C 不能停掉聊天室
         if let t = w.firstResponder as? NSTextView, t.isEditable { return false }
         if let v = w.firstResponder as? NSView, sequence(first: v, next: { $0.superview }).contains(where: { $0 is TerminalPane }) { return false }
         if sendNow { c.inputBar.sendNowFromOutside() } else { return c.inputBar.stopFromInput() }
@@ -833,10 +896,23 @@ final class MainWindowController: NSWindowController {
         return v.isDescendant(of: lab)
     }
 
+    /// 焦點在這格的單字卡區裡：聊天室的快捷鍵與切回焦點都要讓給它
+    func inVocab(_ c: ChatPane, _ v: NSView?) -> Bool {
+        guard let v, let vocab = c.vocabPanel else { return false }
+        return v.isDescendant(of: vocab)
+    }
+
+    /// ⌃ Tab（往上，上一個）／⌃ ⇧ Tab（往下，下一個）：切左欄總指揮清單；有切（或只有一個總指揮）回 true＝吃掉按鍵
+    func switchCommanderByKey(offset: Int, event: NSEvent) -> Bool {
+        guard Prefs.shared.sidebarMode == "commander", event.window === window, event.window?.attachedSheet == nil,
+              (window?.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return false }
+        return store.switchCommander(offset: offset)
+    }
+
     func cycleChatMode() -> Bool {
         guard let f = store.currentWindow?.focused, let c = workspace.panes[f] as? ChatPane else { return false }
         // 程式碼區（編輯器、執行畫面）裡的 ⇧ Tab 是退縮排／倒退焦點，不能被拿去換權限模式
-        if inCodeLab(c, window?.firstResponder as? NSView) { return false }
+        if inCodeLab(c, window?.firstResponder as? NSView) || inVocab(c, window?.firstResponder as? NSView) { return false }
         c.cycleMode()
         return true
     }
@@ -933,7 +1009,10 @@ final class MainWindowController: NSWindowController {
         let dir = store.workingDirectory(for: c)
         if handingOff.contains(id) { pane.notice(L("這段對話正在交接，請等這次完成。")); return }
         if let reason = handoffBlockReason(c, pane: pane) { pane.notice(reason); return }
-        guard Store.claudeHasSession(c.claudeSession, path: dir) else {
+        let hasHistory = c.claudeAccountID == nil
+            ? Store.claudeHasSession(c.claudeSession, path: dir)
+            : (try? store.accountTranscript(c)).map { FileManager.default.fileExists(atPath: $0.path) } == true
+        guard hasHistory else {
             pane.notice(L("「\(c.title)」還沒有對話紀錄，先跟 Claude 聊幾句再交接。")); return
         }
         confirm(L("交接「\(c.title)」？"), L("Claude 會讀完這段對話寫一份交接（大約半分鐘到幾分鐘，會用到額度）。交接文字會先存檔，再送到新聊天室；確認送達後，新的沿用這個名字、草稿與原本的位置，舊的改名成「今天日期_原名稱」收進封存。期間有新內容就不切換；沒有送達確認也會保留舊的。"), button: L("交接")) { [weak self] in
@@ -946,6 +1025,19 @@ final class MainWindowController: NSWindowController {
     func startHandoff(_ source: Conversation, directory: String, background: Bool = false, completion: ((HandoffOutcome) -> Void)? = nil) {
         guard let c = store.conversation(source.id), c.terminal != true, !c.isBrowser,
               let pane = workspace.pane(for: c) as? ChatPane else { if background { completion?(.failed(L("找不到這段聊天室"))) }; return }
+        var account: ClaudeEnvironment?
+        if let key = c.claudeAccountID {
+            do {
+                guard c.sandbox != true, !background, directory == store.workingDirectory(for: c) else { throw ClaudeBlock("非預設帳號不支援沙盒或自動交接") }
+                let env = try store.claudeAccountManager.checked(key, cwd: directory, probe: true, requireLogin: true)
+                guard try env.hasHistory(c.claudeSession) else { throw ClaudeBlock("找不到原帳號歷史") }
+                account = env
+            } catch {
+                let reason = (error as? ClaudeBlock)?.errorDescription ?? "無法驗證交接帳號"
+                if background { completion?(.deferred(reason)) } else { pane.notice(reason) }
+                return
+            }
+        }
         if handingOff.contains(c.id) {
             if background { completion?(.deferred(L("這段對話正在交接"))) } else { pane.notice(L("這段對話正在交接，請等這次完成。")) }
             return
@@ -963,7 +1055,7 @@ final class MainWindowController: NSWindowController {
         if background { bgHandoffs[c.id] = BackgroundHandoff(completion: completion) }
         handingOff.insert(c.id)
         pane.notice(L("正在寫交接…（文字會先存檔，確認送達新聊天室後才換格）"))
-        Handoff.write(session: c.claudeSession, directory: directory, model: c.model, effort: c.effort, proposals: { MemoryAdvice.submit($0, from: c.title) }) { [weak self] r in
+        Handoff.write(session: c.claudeSession, directory: directory, model: c.model, effort: c.effort, account: account, proposals: { MemoryAdvice.submit($0, from: c.title) }) { [weak self] r in
             guard let self else { return }
             var waitingForDelivery = false
             defer { if !waitingForDelivery { self.endHandoff(c.id) } }
@@ -992,6 +1084,7 @@ final class MainWindowController: NSWindowController {
                 var n = self.store.createConversation(in: old.projectID)
                 if self.bgHandoffs[c.id] != nil { self.store.selectedProject = projectBefore }   // 背景交接不改「新對話開在哪」
                 if let i = self.store.conversations.firstIndex(where: { $0.id == n.id }) {
+                    self.store.conversations[i].claudeAccountID = old.claudeAccountID
                     self.store.conversations[i].groupID = old.groupID
                     self.store.conversations[i].model = old.model
                     self.store.conversations[i].effort = old.effort
@@ -1035,7 +1128,7 @@ final class MainWindowController: NSWindowController {
     }
 
     private func handoffBlockReason(_ c: Conversation, pane: ChatPane) -> String? {
-        if pane.session.hasPendingPermission || pane.session.status == .waiting || store.status[c.id] == .waiting {
+        if pane.session.hasPendingPermission || pane.session.hasPendingHeldPeerMessage || pane.session.status == .waiting || store.status[c.id] == .waiting {
             return L("交接沒有開始：這格有權限詢問或問題還沒回覆，請先處理。")
         }
         if pane.session.hasUnacknowledgedInput { return L("交接沒有開始：寄件匣還有訊息未確認送達，請先確認或處理。") }
@@ -1058,7 +1151,9 @@ final class MainWindowController: NSWindowController {
 
     /// 曾換過模型的同一段對話可能有多份紀錄，任何一份新增、刪除或改寫都要中止切換。
     private func handoffTranscriptVersions(_ c: Conversation, pane: ChatPane, directory: String) throws -> [URL: Handoff.TranscriptVersion] {
-        let claude = Store.claudeTranscript(c.claudeSession, path: directory)
+        let claude = c.claudeAccountID == nil
+            ? Store.claudeTranscript(c.claudeSession, path: directory)
+            : try store.accountTranscript(c)
         var versions = [claude: try Handoff.TranscriptVersion(claude)]
         for item in pane.session.allTranscripts where item.url != claude && FileManager.default.fileExists(atPath: item.url.path) {
             versions[item.url] = try Handoff.TranscriptVersion(item.url)
@@ -1067,7 +1162,7 @@ final class MainWindowController: NSWindowController {
     }
 
     private func handoffSourceUnchanged(_ source: Conversation, directory: String, version: [URL: Handoff.TranscriptVersion]) -> Bool {
-        guard let old = store.conversation(source.id), old.claudeSession == source.claudeSession, old.projectID == source.projectID,
+        guard let old = store.conversation(source.id), old.claudeSession == source.claudeSession, old.claudeAccountID == source.claudeAccountID, old.projectID == source.projectID,
               store.workingDirectory(for: old) == directory,
               let pane = workspace.pane(for: old) as? ChatPane,
               let current = try? handoffTranscriptVersions(old, pane: pane, directory: directory) else { return false }
@@ -1150,6 +1245,7 @@ final class MainWindowController: NSWindowController {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyyMMdd"
         let base = old.title.replacingOccurrences(of: #"^\d{8}_"#, with: "", options: .regularExpression)
         store.rename(old.id, to: f.string(from: Date()) + "_" + base, byUser: true)
+        quotaWakes.cancelAndReset(for: old.id, reason: "交接")
         store.setArchived(old.id, true)
         // 背景交接只在「目前選取的正是舊的」時順延給新的；其他情況不碰目前選取
         if !bg || store.selected == old.id { store.selected = new }
@@ -1186,7 +1282,7 @@ final class MainWindowController: NSWindowController {
 
     /// 實際刪除對話（不含確認視窗；供手動刪除確認後、整理視窗批次刪除與空草稿自動清理共用）
     func reallyDeleteConversation(_ id: UUID) {
-        workspace.close(id)
+        workspace.close(id, reason: .deleteConversation)
         // 永久刪除前若尚有未送達／不確定派工 outbox，改名隔離留存（.deleted-<時間>.json）並通知派工者，不靜默蒸發。
         store.preserveDispatchOutboxBeforeDelete(conversationID: id)
         // 草稿檔：格子沒開也要刪，不然留下孤兒檔；放在關格之後，關格時寫的草稿也一起刪
@@ -1293,8 +1389,7 @@ final class MainWindowController: NSWindowController {
             for c in targets {
                 if self.store.status[c.id] != nil || liveNow[c.claudeSession] != nil
                     || (self.workspace.panes[c.id] as? ChatPane)?.codeLab?.hasUnsaved == true { failed.append(c.title + L("（剛開始在跑，沒刪）")); continue }
-                let path = self.store.workingDirectory(for: c)
-                let file = Store.claudeTranscript(c.claudeSession, path: path)
+                guard let file = try? self.store.accountTranscript(c) else { failed.append(c.title); continue }
                 let side = file.deletingPathExtension()   // 子代理的紀錄放在同名資料夾
                 // 紀錄檔丟垃圾桶失敗（權限、垃圾桶滿了）就不刪這段對話：不然紀錄檔留在磁碟上、codenv 裡卻沒有入口了
                 // 主紀錄檔一定要先成功；子代理資料夾（side）丟不進去只是留在磁碟上，不擋刪除（不然會變成主紀錄已經不見、對話入口卻還在）
@@ -1319,7 +1414,7 @@ final class MainWindowController: NSWindowController {
     }
 
     private func reallyRemoveProject(_ id: UUID) {
-        for c in store.conversations(in: id) { workspace.close(c.id) }
+        for c in store.conversations(in: id) { workspace.close(c.id, reason: .removeProject) }
         if let p = store.project(id) { store.removeFromEnvs(p.path) }
         store.removeProject(id)
     }
@@ -1376,6 +1471,7 @@ extension MainWindowController {
             guard let self else { return ScheduleStore.waitMark }
             // 對話明確刪除時排程已跟著清；排程在、對話不在＝state.json 出事，不消耗這次、等設定檔還原
             guard let c = self.store.conversation(s.conversation) else { return ScheduleStore.waitMark }
+            guard c.claudeAccountID == nil else { return ScheduleStore.blockedMark }
             if c.terminal == true { return L("失敗：這段對話用終端機打開，排程只能送聊天介面") }
             if c.isBrowser { return L("失敗：這是瀏覽器格子，排程只能送聊天介面") }
             let open = self.workspace.panes[c.id] as? ChatPane
@@ -1420,11 +1516,147 @@ extension MainWindowController {
         sched.start()
     }
 
+    /// 5 小時額度用完後自動接續（QuotaWakeStore.swift）：僅對總指揮與區長排程，最多 2 次。
+    func setUpQuotaWakes() {
+        quotaWakes.suspended = store.loadFailed
+        workspace.quotaWakes = quotaWakes
+        quotaWakes.accountID = { [weak store] in store?.conversation($0)?.claudeAccountID }
+        workspace.hasScheduleOrHandoff = { [weak self] id in
+            ScheduleStore.shared.items.contains { $0.conversation == id } || self?.handingOff.contains(id) == true
+        }
+        store.claudeAccountManager.scheduled = { [weak workspace] id in
+            workspace?.blocksAccountSwitch(id) == true
+        }
+        quotaWakes.roleOf = { [weak self] id in
+            self?.store.quotaWakeRole(for: id)
+        }
+        quotaWakes.preflight = { [weak self] id in
+            guard let self else { return .deferRetry(reason: "codenv 關閉中") }
+            guard let c = self.store.conversation(id) else {
+                return .drop(reason: "聊天室不存在")
+            }
+            guard c.claudeAccountID == nil else { return .drop(reason: "非預設帳號") }
+            guard !self.store.isArchived(c) else {
+                return .drop(reason: "聊天室已封存")
+            }
+            guard Store.isChat(c) else {
+                return .cancelKeepAttempts(reason: "目前非聊天介面")
+            }
+            guard c.modelCategory == "claude" else {
+                return .cancelKeepAttempts(reason: "已改為非 Claude 引擎")
+            }
+            guard self.store.quotaWakeRole(for: id) != nil else {
+                return .cancelKeepAttempts(reason: "已不再是總指揮或區長")
+            }
+            if let pane = self.workspace.panes[id] as? ChatPane {
+                if pane.session.localEndpoint != nil || pane.session.agyModel != nil
+                    || pane.session.codexModel != nil || pane.session.copilotModel != nil
+                    || pane.session.mlxModel != nil || pane.session.appleModel != nil {
+                    return .cancelKeepAttempts(reason: "已改為非 Claude 模型")
+                }
+                if (self.store.status[id] ?? .idle) != .idle || pane.session.status != .idle {
+                    return .deferRetry(reason: "聊天室目前非閒置狀態")
+                }
+                if pane.session.hasUnacknowledgedInput || pane.session.hasPendingPermission || pane.session.hasPendingHeldPeerMessage {
+                    return .deferRetry(reason: "尚有待送訊息或待回答權限詢問")
+                }
+                if pane.liveElsewhere() != nil {
+                    return .deferRetry(reason: "對話正在別處進行")
+                }
+            } else {
+                if (self.store.status[id] ?? .idle) != .idle {
+                    return .deferRetry(reason: "聊天室目前非閒置狀態")
+                }
+                if ClaudeSessions.live()[c.claudeSession] != nil {
+                    return .deferRetry(reason: "對話正在別處進行")
+                }
+            }
+            return .ready
+        }
+        quotaWakes.deliver = { [weak self] id, message in
+            guard let self, !self.shutdown.paused, self.store.conversation(id)?.claudeAccountID == nil,
+                  let c = self.store.conversation(id),
+                  Store.isChat(c),
+                  !self.store.isArchived(c),
+                  c.modelCategory == "claude",
+                  let pane = self.workspace.pane(for: c) as? ChatPane else {
+                return false
+            }
+            guard pane.session.localEndpoint == nil, pane.liveElsewhere() == nil else {
+                return false
+            }
+            let wasWoken = self.workspace.woken.contains(id)
+            self.workspace.woken.insert(id)
+            let sent = self.commanderDeliver(pane, message, nil, false, nil, nil, "額度續做")
+            if !sent, !wasWoken {
+                self.workspace.woken.remove(id)
+            }
+            return sent
+        }
+        quotaWakes.notifyPane = { [weak self] id, message, markUnread in
+            guard let self else { return }
+            if markUnread {
+                self.store.unread.insert(id)
+            }
+            if let pane = self.workspace.panes[id] as? ChatPane {
+                pane.notice(message)
+            } else {
+                self.quotaWakes.enqueuePendingPaneNotice(for: id, message: message)
+            }
+        }
+        let previousUserSend = workspace.onUserDidSend
+        workspace.onUserDidSend = { [weak self] id in
+            previousUserSend?(id)
+            self?.quotaWakes.cancelAndReset(for: id, reason: "使用者送出訊息")
+        }
+        let previousCrossSession = workspace.onIncomingCrossSessionMessage
+        workspace.onIncomingCrossSessionMessage = { [weak self] id in
+            previousCrossSession?(id)
+            self?.quotaWakes.cancelScheduledWakeKeepingAttempts(for: id, reason: "收到跨聊天室訊息")
+        }
+        let previousNormalCompleted = workspace.onNormalTurnCompleted
+        workspace.onNormalTurnCompleted = { [weak self] id in
+            previousNormalCompleted?(id)
+            self?.quotaWakes.clearUnscheduledRateLimit(for: id)
+        }
+        let previousCreated = workspace.onChatPaneCreated
+        workspace.onChatPaneCreated = { [weak self] id, pane in
+            previousCreated?(id, pane)
+            guard let self else { return }
+            for message in self.quotaWakes.flushPendingPaneNotices(for: id) {
+                pane.notice(message)
+            }
+        }
+        let previousRemoved = store.onConversationRemoved
+        store.onConversationRemoved = { [weak self] id in
+            previousRemoved?(id)
+            self?.workspace.clearAbnormalLastTurn(for: id)
+            self?.quotaWakes.cancelAndReset(for: id, reason: "刪除")
+        }
+        let previousArchived = store.onConversationArchived
+        store.onConversationArchived = { [weak self] id in
+            previousArchived?(id)
+            self?.quotaWakes.cancelAndReset(for: id, reason: "封存")
+        }
+        if !shutdown.paused { quotaWakes.start() }
+    }
+
+    /// 供 `codenv-todo team` 揭露目標最後一輪是否撞限額（無有效自動續做排程）或以錯誤／中斷結束。
+    func isLastTurnAbnormalForTeam(_ id: UUID, now: Date? = nil) -> Bool {
+        if quotaWakes.isWaitingForQuotaReset(id, now: now) { return false }
+        if quotaWakes.hasUnscheduledRateLimit(id, now: now) { return true }
+        return workspace.hasAbnormalLastTurn(id)
+    }
+
     /// 對話右鍵「排程…」
     /// 右鍵「在沙盒裡跑（nono）」：記下來；開著的格子停掉目前的 Claude，下一則訊息用（或不用）沙盒接回同一段
     func toggleSandbox(_ id: UUID) {
         guard let c = store.conversation(id) else { return }
         let on = c.sandbox != true
+        if on && c.claudeAccountID != nil {
+            (workspace.panes[id] as? ChatPane)?.notice("nono 沙盒不支援新帳號")
+            return
+        }
         if store.status[id] != nil {
             let a = NSAlert()
             a.messageText = L("這段對話還在跑")
@@ -1436,13 +1668,13 @@ extension MainWindowController {
         store.setSandbox(id, on)
         if let p = workspace.panes[id] as? ChatPane {
             p.session.sandboxed = on
-            p.session.terminate()
+            p.session.terminate(reason: .toggleSandbox)
         }
         EventLog.log("沙盒", "\(c.title)：\(on ? "開" : "關")（下一則訊息生效）")
     }
 
     func showSchedule(_ id: UUID) {
-        guard let c = store.conversation(id), let vc = window?.contentViewController else { return }
+        guard let c = store.conversation(id), c.claudeAccountID == nil, let vc = window?.contentViewController else { return }
         var sheet: NSViewController?
         let host = NSHostingController(rootView: ScheduleSheet(conversation: id, title: c.title, model: store.displayModel(id)) {
             if let sheet { vc.dismiss(sheet) }
@@ -1453,6 +1685,7 @@ extension MainWindowController {
 
     /// 收件匣自動叫醒：驗證基準資料夾內的 .md 檔名，於同一互斥區內驗額度、先寫入占位再投遞給 codenv 總指揮，投遞失敗盡力退回占位。
     func handleInboxWake(files: [String]) -> [String: Any] {
+        guard !shutdown.paused else { return ["ok": false, "error": "收工期間暫停收件匣代送"] }
         let inboxDir = InboxWakePolicy.resolveInboxDir()
         let service = InboxWakeService(
             inboxDir: inboxDir,
@@ -1468,7 +1701,7 @@ extension MainWindowController {
                 case .failure(let err):
                     return .failure(err)
                 }
-                guard let pane = self.workspace.pane(for: chief) as? ChatPane else {
+                guard chief.claudeAccountID == nil, let pane = self.workspace.pane(for: chief) as? ChatPane else {
                     return .failure(.deliveryFailed("開不出總指揮「\(chief.title)」聊天室"))
                 }
                 let alreadyWoken = self.workspace.woken.contains(chief.id)
@@ -1480,6 +1713,7 @@ extension MainWindowController {
                     }
                     return .failure(.deliveryFailed("總指揮「\(chief.title)」目前無法接收收件匣通知"))
                 }
+                self.quotaWakes.cancelScheduledWakeKeepingAttempts(for: chief.id, reason: "收件匣通知")
                 return .success(chief.title)
             }
         )

@@ -38,7 +38,8 @@ final class WindowResubmitter {
         let nc = NotificationCenter.default
         for name in [NSWindow.didChangeScreenNotification, NSWindow.didChangeBackingPropertiesNotification, NSWindow.didChangeScreenProfileNotification] {
             tokens.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] n in
-                MainActor.assumeIsolated { self?.screenChanged(reason: n.name.rawValue) }
+                // screenChanged 回傳 Bool，這裡不用；寫成 _ = 讓 assumeIsolated 的結果型別是 Void（CI 編譯器推不出來）
+                MainActor.assumeIsolated { _ = self?.screenChanged(reason: n.name.rawValue) }
             })
         }
     }

@@ -19,16 +19,24 @@ enum LocalCompact {
         return Int(a[i + 1])
     }()
 
+    /// 外部模型取不到 context_length 時的保守壓縮門檻上限（避免 32K 伺服器等到 400K 才壓縮）
+    static let externalFallbackThreshold = 24_000
+
     /// 這個模型的壓縮門檻
-    static func threshold(model: String) -> Int {
+    static func threshold(model: String, want: Int? = nil, externalServer: ExternalModelServer = .shared) -> Int {
         if let t = testTokens { return t }
-        let want = Prefs.shared.localCompactTokens
-        guard let w = contextWindow(model) else { return want }
-        return min(want, w * 8 / 10)
+        let target = want ?? Prefs.shared.localCompactTokens
+        guard let w = contextWindow(model, externalServer: externalServer) else {
+            return ExternalModelServer.isExternalModelID(model) ? min(target, externalFallbackThreshold) : target
+        }
+        return min(target, w / 10 * 8)
     }
 
-    /// 模型上限：讀下載下來的 config.json（max_position_embeddings，或多模態的 text_config 裡的）
-    static func contextWindow(_ model: String) -> Int? {
+    /// 模型上限：外部伺服器模型讀 /models 回傳的 context_length；本機快取模型讀下載下來的 config.json
+    static func contextWindow(_ model: String, externalServer: ExternalModelServer = .shared) -> Int? {
+        if ExternalModelServer.isExternalModelID(model) {
+            return externalServer.contextLength(for: model)
+        }
         let snaps = LocalBridge.snapshotsDirectory(model)
         for s in (try? FileManager.default.contentsOfDirectory(at: snaps, includingPropertiesForKeys: nil)) ?? [] {
             guard let d = try? Data(contentsOf: s.appendingPathComponent("config.json")),
@@ -56,24 +64,32 @@ enum LocalCompact {
 
     /// 送給模型的那段對話（OpenAI 格式）→ 給 Claude 讀的純文字；工具結果截短，太長只留後面
     static func render(_ messages: [[String: Any]], model: String) -> String {
+        render(messages, model: model, redactPrivate: false)
+    }
+
+    private static func render(_ messages: [[String: Any]], model: String, redactPrivate: Bool) -> String {
         func text(_ c: Any?) -> String {
             if let s = c as? String { return s }
             return (c as? [[String: Any]] ?? []).map { p in p["type"] as? String == "text" ? p["text"] as? String ?? "" : "（附了一張圖）" }.joined(separator: "\n")
         }
+        func filter(_ s: String) -> String {
+            redactPrivate ? PrivateSegments.redact(s) : s
+        }
         var parts: [String] = []
         for m in messages {
             switch m["role"] as? String {
-            case "user": parts.append("【使用者】\n" + text(m["content"]))
+            case "user": parts.append("【使用者】\n" + filter(text(m["content"])))
             case "assistant":
-                var s = text(m["content"])
-                if s == ack { continue }   // 壓縮後 codenv 自己補的那句，不是模型說的
+                let raw = text(m["content"])
+                if raw == ack { continue }   // 壓縮後 codenv 自己補的那句，不是模型說的
+                var s = filter(raw)
                 for c in m["tool_calls"] as? [[String: Any]] ?? [] {
                     let f = c["function"] as? [String: Any] ?? [:]
-                    s += "\n（用了工具 \(f["name"] as? String ?? "")：\(String((f["arguments"] as? String ?? "").prefix(300)))）"
+                    s += "\n（用了工具 \(f["name"] as? String ?? "")：\(String(filter(f["arguments"] as? String ?? "").prefix(300)))）"
                 }
                 parts.append("【\(model)】\n" + s.trimmingCharacters(in: .whitespacesAndNewlines))
             case "tool":
-                let r = text(m["content"])
+                let r = filter(text(m["content"]))
                 parts.append("【工具結果】\n" + (r.count > 1500 ? String(r.prefix(1500)) + "…（截短）" : r))
             default: break
             }
@@ -97,9 +113,9 @@ enum LocalCompact {
     private static let fake: Bool = CommandLine.arguments.contains("--state-dir") && CommandLine.arguments.contains("--local-compact-fake")
 
     /// 請 Claude 整理摘要。done(摘要, 失敗原因)，在主執行緒回呼
-    /// 真的送給 claude 的內容：render 之後一律先遮金鑰（07-32）；單元測試直接驗這個
+    /// 真的送給 claude 的內容：render 之後一律先遮私人段落與金鑰（07-32）；單元測試直接驗這個
     static func outgoingInput(_ messages: [[String: Any]], model: String) -> String {
-        KeyScan.redact(render(messages, model: model))
+        KeyScan.redact(render(messages, model: model, redactPrivate: true))
     }
 
     /// 設定裡選的壓縮模型（haiku／sonnet；off 回 nil＝不送出去）
@@ -132,7 +148,17 @@ enum LocalCompact {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/zsh")
             p.arguments = ["-l", "-c", "exec claude " + args.map(q).joined(separator: " ")]
-            p.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            if let state = ClaudeTestRoots.state {
+                guard let cli = ClaudeEnvironment.cli else {
+                    DispatchQueue.main.async { done(nil, "未指定測試 CLI") }
+                    return
+                }
+                p.executableURL = URL(fileURLWithPath: cli)
+                p.arguments = args
+                p.currentDirectoryURL = state
+            } else {
+                p.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            }
             var env: [String: String] = [:]
             for kv in Workspace.environment() { if let i = kv.firstIndex(of: "=") { env[String(kv[..<i])] = String(kv[kv.index(after: i)...]) } }
             p.environment = env

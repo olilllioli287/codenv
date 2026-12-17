@@ -97,7 +97,12 @@ enum CodeRunner {
 
     /// 只檢查、不執行。背景跑，做完回主執行緒：(狀態, 錯誤／警告, 給人看的訊息)
     /// 訊息照舊版整理過：只留自己檔案的部分、「檔名:行:字:」換成「第 N 行：」、有 error 時先藏 warning、最後附中文提示
-    static func check(file: String, _ done: @escaping (CheckStatus, [CodeDiagnostic], String) -> Void) {
+    static func check(
+        file: String,
+        environment extraEnvironment: [String: String] = [:],
+        baseEnvironment: [String: String]? = nil,
+        _ done: @escaping (CheckStatus, [CodeDiagnostic], String) -> Void
+    ) {
         let dir = (file as NSString).deletingLastPathComponent
         let name = (file as NSString).lastPathComponent
         let arg = name.hasPrefix("-") ? "./" + name : name      // 檔名以 - 開頭（-o.cpp）會被 gcc／python 當成選項
@@ -107,15 +112,17 @@ enum CodeRunner {
             var text: String
             if isPython(file) {
                 // .pyc 放暫存資料夾，作業資料夾不會多出 __pycache__
-                let (code, out) = shell(["python3", "-m", "py_compile", arg], dir: dir, env: ["PYTHONPYCACHEPREFIX": NSTemporaryDirectory()])
+                // -I：不把作業資料夾放進模組搜尋路徑（不然同名的 py_compile.py 會被執行）；-I 也忽略 PYTHON* 環境變數，所以快取位置用 -X 給
+                let (code, out) = shell(["python3", "-I", "-X", "pycache_prefix=" + NSTemporaryDirectory(), "-m", "py_compile", arg],
+                                        dir: dir, env: extraEnvironment, baseEnvironment: baseEnvironment)
                 status = code == 0 ? .ok : .failed
                 (diags, text) = code == 0 ? ([], "") : parsePython(out)
             } else if isC(file) {
-                let (code, out) = shell(["gcc"] + gccFlags + ["-fsyntax-only", arg], dir: dir)
+                let (code, out) = shell(["gcc"] + gccFlags + ["-fsyntax-only", arg], dir: dir, env: extraEnvironment, baseEnvironment: baseEnvironment)
                 status = code == 0 ? .ok : .failed
                 (diags, text) = parseGcc(out, file: name, failed: code != 0)
             } else if isCppSource(file) || isHeader(file) {
-                let (code, out) = shell(["g++"] + gppFlags + ["-fsyntax-only", arg], dir: dir)
+                let (code, out) = shell(["g++"] + gppFlags + ["-fsyntax-only", arg], dir: dir, env: extraEnvironment, baseEnvironment: baseEnvironment)
                 status = code == 0 ? .ok : .failed
                 (diags, text) = parseGcc(out, file: name, failed: code != 0)
             } else {
@@ -127,14 +134,26 @@ enum CodeRunner {
     }
 
     /// 跑一個指令，拿到結束代碼和輸出（stdout＋stderr）
-    private static func shell(_ args: [String], dir: String, env extra: [String: String] = [:]) -> (Int32, String) {
+    private static let shellTimeout: TimeInterval = 300
+    private static let shellOutputLimit = 16 * 1024 * 1024
+
+    static func shell(
+        _ args: [String],
+        dir: String,
+        env extra: [String: String] = [:],
+        timeout: TimeInterval = shellTimeout,
+        outputLimit: Int = shellOutputLimit,
+        baseEnvironment: [String: String]? = nil
+    ) -> (Int32, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         p.arguments = args
         p.currentDirectoryURL = URL(fileURLWithPath: dir)
-        var env: [String: String] = [:]
-        for kv in Workspace.environment() {
-            if let i = kv.firstIndex(of: "=") { env[String(kv[..<i])] = String(kv[kv.index(after: i)...]) }
+        var env: [String: String] = baseEnvironment ?? [:]
+        if baseEnvironment == nil {
+            for kv in Workspace.environment() {
+                if let i = kv.firstIndex(of: "=") { env[String(kv[..<i])] = String(kv[kv.index(after: i)...]) }
+            }
         }
         // 把偵測到的工具所在資料夾加到 PATH 最前面，避免找不到或打到 /usr/bin 替身
         let curPath = env["PATH"] ?? ""
@@ -149,9 +168,69 @@ enum CodeRunner {
         p.standardOutput = pipe
         p.standardError = pipe
         do { try p.run() } catch { return (-1, L("開不了 \(args[0])：\(error.localizedDescription)")) }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+
+        let pid = p.processIdentifier
+        let lock = NSLock()
+        var captured = Data()
+        var truncated = false
+        var timedOut = false
+        var readerFinished = false
+        let readerDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            let fd = pipe.fileHandleForReading.fileDescriptor
+            var buffer = [UInt8](repeating: 0, count: 1 << 16)
+            while true {
+                let count = read(fd, &buffer, buffer.count)
+                if count > 0 {
+                    lock.lock()
+                    let remaining = max(0, outputLimit - captured.count)
+                    captured.append(contentsOf: buffer.prefix(min(count, remaining)))
+                    let overLimit = count > remaining
+                    if overLimit { truncated = true }
+                    lock.unlock()
+                    if overLimit {
+                        _ = killpg(pid, SIGTERM)
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { _ = killpg(pid, SIGKILL) }
+                    }
+                    continue
+                }
+                if count < 0 && errno == EINTR { continue }
+                break
+            }
+            lock.lock()
+            readerFinished = true
+            lock.unlock()
+            readerDone.signal()
+        }
+        let timeoutWork = DispatchWorkItem {
+            lock.lock()
+            let shouldStop = p.isRunning || !readerFinished
+            if shouldStop { timedOut = true }
+            lock.unlock()
+            if shouldStop {
+                _ = killpg(pid, SIGTERM)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { _ = killpg(pid, SIGKILL) }
+            }
+        }
+        // A short startup allowance keeps an injected sub-second deadline from killing a process before it runs.
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 0.5, execute: timeoutWork)
         p.waitUntilExit()
-        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+        _ = readerDone.wait(timeout: .now() + timeout + 2)
+        timeoutWork.cancel()
+        lock.lock()
+        let data = captured
+        let wasTruncated = truncated
+        let didTimeOut = timedOut
+        lock.unlock()
+        var output = String(decoding: data, as: UTF8.self)
+        let notice = didTimeOut ? L("\n（執行逾時，已停止）") : wasTruncated ? L("\n（輸出已截斷）") : ""
+        if !notice.isEmpty {
+            let noticeBytes = Data(notice.utf8)
+            let suffix = Data(noticeBytes.prefix(max(0, outputLimit)))
+            let prefix = Data(data.prefix(max(0, outputLimit - suffix.count)))
+            output = String(decoding: (prefix + suffix).prefix(max(0, outputLimit)), as: UTF8.self)
+        }
+        return (p.terminationStatus, output)
     }
 
     /// g++ 的訊息：每則第一行是「檔名:行:字: error: 說明」
@@ -403,10 +482,21 @@ final class RunPanel: NSView, LocalProcessTerminalViewDelegate {
     /// 因輸出超過上限自動停掉（不一定是無限迴圈，也可能是正常的大量輸出）
     private(set) var stoppedForOutputLimit = false
     /// 每次 launch 加一：停止後的保底收尾只收當次，不會誤收之後重開的那一次
-    private var runGeneration = 0
+    var runGeneration = 0
+    private let processStarter: ((String, [String], [String]) -> Void)?
+    private let sessionBusyOverride: (() -> Bool)?
+    private let processEnvironment: [String]?
 
-    init(theme: Theme) {
+    init(
+        theme: Theme,
+        processStarter: ((String, [String], [String]) -> Void)? = nil,
+        sessionBusy: (() -> Bool)? = nil,
+        processEnvironment: [String]? = nil
+    ) {
         self.theme = theme
+        self.processStarter = processStarter
+        self.sessionBusyOverride = sessionBusy
+        self.processEnvironment = processEnvironment
         super.init(frame: .zero)
         terminal.processDelegate = self
         terminal.optionAsMetaKey = false
@@ -460,7 +550,7 @@ final class RunPanel: NSView, LocalProcessTerminalViewDelegate {
     }
 
     /// SwiftTerm 的 session 還沒交回來（行程樹還沒收乾淨，或收完的回呼還在路上）：這段時間 startProcess 會被拒絕
-    private var sessionBusy: Bool { terminal.process.running || terminal.process.windingDown }
+    private var sessionBusy: Bool { sessionBusyOverride?() ?? (terminal.process.running || terminal.process.windingDown) }
 
     private func launch(_ cmd: String, logPath: String, file: String) {
         currentFile = file
@@ -471,11 +561,20 @@ final class RunPanel: NSView, LocalProcessTerminalViewDelegate {
         try? FileManager.default.removeItem(atPath: logPath)
         terminal.resetToInitialState()
         terminal.feed(text: "\u{1b}[2J\u{1b}[H")
-        var env = Workspace.environment()
+        var env = processEnvironment ?? Workspace.environment()
         env.append("COLORTERM=truecolor")
         runGeneration += 1
         isRunning = true
-        terminal.startProcess(executable: "/bin/zsh", args: ["-fc", cmd], environment: env, execName: nil, currentDirectory: nil)
+        if let processStarter {
+            processStarter("/bin/zsh", ["-fc", cmd], env)
+        } else {
+            if case .failure(let error) = terminal.process.startProcessChecked(
+                executable: "/bin/zsh", args: ["-fc", cmd], environment: env, execName: nil, currentDirectory: nil
+            ) {
+                terminal.feed(text: "\r\n\(L("程式啟動失敗："))\(error)\r\n")
+                processFailedToStart(source: terminal, error: error)
+            }
+        }
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self, self.isRunning else { return }
             if let sz = (try? FileManager.default.attributesOfItem(atPath: logPath)[.size] as? NSNumber)?.uint64Value,
@@ -528,7 +627,7 @@ final class RunPanel: NSView, LocalProcessTerminalViewDelegate {
     /// SwiftTerm 已經交回 session、或沒有下一次要跑 → 直接收尾（沒有下一次時舊的 processTerminated 之後才到也無妨：isRunning 已是 false，會被擋掉）。
     /// 舊 session 還沒交回、又有下一次要跑 → 不能現在開（startProcess 會被拒絕、之後遲到的 processTerminated 還會被當成新那次結束），
     /// 等 processTerminated 來了由 processEnded 開，期間每 0.5 秒再看一次
-    private func settleAfterStop(generation gen: Int) {
+    func settleAfterStop(generation gen: Int) {
         guard isRunning, runGeneration == gen else { return }
         if pending != nil && sessionBusy {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.settleAfterStop(generation: gen) }
@@ -605,10 +704,18 @@ final class RunPanel: NSView, LocalProcessTerminalViewDelegate {
     }
 
     // MARK: LocalProcessTerminalViewDelegate
+    func simulateFailedStartForTest() {
+        processFailedToStart(source: terminal, error: .forkFailed(EAGAIN))
+    }
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func processFailedToStart(source: TerminalView, error: LocalProcessError) {
+        guard source === terminal else { return }
+        processEnded(exitCode: -1)
+    }
     func processTerminated(source: TerminalView, exitCode: Int32?) {
+        guard source === terminal, !sessionBusy else { return }
         processEnded(exitCode: exitCode)
     }
 }

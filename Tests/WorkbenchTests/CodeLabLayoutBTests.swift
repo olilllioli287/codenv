@@ -162,12 +162,12 @@ final class CodeLabLayoutBTests: XCTestCase {
     // MARK: - Prefs 預設值（無存值為 below／右，有存值不改）
 
     func testPrefsDefaultsAndPreservesStoredValues() {
-        let suite = "codenv-test-codelab-layoutb-\(UUID().uuidString)"
+        let suite = temporaryTestSuiteName("codelab-layoutb")
         guard let defaults = UserDefaults(suiteName: suite) else {
             XCTFail("無法建立暫存 UserDefaults suite")
             return
         }
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { removeTestSuiteFile(suite) }
 
         // 確認 Mode.below 的 rawValue 為 1
         XCTAssertEqual(CodeLabView.Mode.below.rawValue, 1)

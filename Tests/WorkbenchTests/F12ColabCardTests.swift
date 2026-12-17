@@ -8,14 +8,14 @@ final class F12ColabCardTests: XCTestCase {
 
     override func tearDown() {
         for suite in isolatedSuites {
-            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            removeTestSuiteFile(suite)
         }
         isolatedSuites.removeAll()
         super.tearDown()
     }
 
     private func makeIsolatedDefaults() -> UserDefaults {
-        let suite = "com.local.aiworkbench.unit.f12colab.\(UUID().uuidString)"
+        let suite = temporaryTestSuiteName("f12colab")
         isolatedSuites.append(suite)
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)

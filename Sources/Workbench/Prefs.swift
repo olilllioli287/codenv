@@ -17,6 +17,16 @@ final class Prefs: ObservableObject {
     @Published var permissionMode: String? { didSet { d.set(permissionMode ?? "", forKey: "permissionMode") } }
     /// 總指揮派工卡住處理各階段的間隔；階段為基準、2 倍、3 倍（分鐘）
     @Published var commanderStuckMinutes: Int { didSet { d.set(commanderStuckMinutes, forKey: "commanderStuckMinutes") } }
+    static let chiefIdleMinutesKey = "chiefIdleMinutes"
+    static let defaultChiefIdleMinutes = AppDefaults.chiefIdleMinutes
+    /// 非目前 Session 總指揮的閒置回收門檻（分鐘）；預設 45，不合法值（<= 0 或非數字）一律退回 45。
+    @Published var chiefIdleMinutes: Int {
+        didSet {
+            let valid = chiefIdleMinutes > 0 ? chiefIdleMinutes : Self.defaultChiefIdleMinutes
+            if chiefIdleMinutes != valid { chiefIdleMinutes = valid }
+            d.set(valid, forKey: Self.chiefIdleMinutesKey)
+        }
+    }
     /// 非 --wait 派工完成或出錯時主動通知派工者；預設開啟。
     @Published var commanderCompletionNotices: Bool { didSet { d.set(commanderCompletionNotices, forKey: "commanderCompletionNotices") } }
     /// 舊單一值 key（已遷移至 4 引擎各自 key，保留常數供一次性遷移與測試驗證）
@@ -161,6 +171,9 @@ final class Prefs: ObservableObject {
     @Published var sendWithEnter: Bool { didSet { d.set(sendWithEnter, forKey: "sendWithEnter") } }
     /// 回答完在輸入框用灰字猜你下一句（Tab 採用），跟 Claude Code 一樣
     @Published var promptSuggestions: Bool { didSet { d.set(promptSuggestions, forKey: "promptSuggestions") } }
+    static let showThinkingKey = "showThinking"
+    /// 聊天室是否顯示灰色的「思考中的說明」區塊（含無文字的 Thinking…／Thought 小標）；預設關，切換即時生效，不刪除紀錄。
+    @Published var showThinking: Bool { didSet { d.set(showThinking, forKey: Self.showThinkingKey) } }
     /// 帶 --chrome：Claude 能透過 Chrome 擴充功能（Claude in Chrome）操作你的 Chrome；-p 模式不會吃 iTerm 那邊的預設，要自己帶
     @Published var claudeInChrome: Bool { didSet { d.set(claudeInChrome, forKey: "claudeInChrome") } }
     @Published var artifacts: Bool { didSet { d.set(artifacts, forKey: "artifacts") } }
@@ -179,21 +192,24 @@ final class Prefs: ObservableObject {
     /// 本機模型壓縮要請誰整理：haiku（預設，維持原行為）／sonnet／off（不送出去，資料不離開本機；超過門檻也不壓縮）。
     /// 不論選哪個，送出前都會先遮掉金鑰（KeyScan.redact）；選 haiku／sonnet 對話內容會經 claude 送到 Anthropic
     @Published var localCompactModel: String { didSet { d.set(localCompactModel, forKey: "localCompactModel") } }
-    /// 闔蓋時中斷聊天室但保持醒著（30 分鐘後睡眠）；沒設定或由舊版「做完這一段」遷來時預設開。
-    @Published var lidInterruptOnClose: Bool {
-        didSet { d.set(lidInterruptOnClose, forKey: "lidInterruptOnClose") }
+    static let externalModelServerURLKey = "externalModelServerURL"
+    static let defaultExternalModelServerURL = ExternalModelServer.defaultBaseURL
+    /// 外部本機 OpenAI 相容伺服器位址（預設 Strata http://127.0.0.1:8080/v1；只接受 loopback http://）
+    @Published var externalModelServerURL: String { didSet { d.set(externalModelServerURL, forKey: Self.externalModelServerURLKey) } }
+    static let externalServerStartTimeoutSecondsKey = "externalServerStartTimeoutSeconds"
+    static let defaultExternalServerStartTimeoutSeconds = 180
+    static let externalServerStartTimeoutRange = 30...900
+    static func clampExternalServerStartTimeout(_ seconds: Int) -> Int {
+        min(externalServerStartTimeoutRange.upperBound, max(externalServerStartTimeoutRange.lowerBound, seconds))
     }
-    /// 舊「做完這一段」模式開關（00.07.11 起停用，永遠視為 false；保留屬性供既有參考／測試編譯相容）。
-    @Published var lidKeepWorking: Bool {
+    /// 外部伺服器（預設 Strata）自動啟動等待上限（秒）；預設 180，範圍 30…900。
+    @Published var externalServerStartTimeoutSeconds: Int {
         didSet {
-            if lidKeepWorking { lidKeepWorking = false }
-            d.set(false, forKey: "lidKeepWorking")
+            let clamped = Self.clampExternalServerStartTimeout(externalServerStartTimeoutSeconds)
+            if externalServerStartTimeoutSeconds != clamped { externalServerStartTimeoutSeconds = clamped }
+            d.set(clamped, forKey: Self.externalServerStartTimeoutSecondsKey)
         }
     }
-    /// 合蓋接實體外接螢幕時，工作完成且 HID 閒置 10 分鐘後交還風扇並主動睡眠
-    @Published var lidExternalIdleSleep: Bool { didSet { d.set(lidExternalIdleSleep, forKey: "lidExternalIdleSleep") } }
-    /// 闔蓋時收到停止指示的聊天室，開蓋後通知繼續；預設開
-    @Published var lidResumeNotifyEnabled: Bool { didSet { d.set(lidResumeNotifyEnabled, forKey: "lidResumeNotifyEnabled") } }
     /// 網頁外掛的總開關：只切換呈現與執行中的網頁，不改聊天室、掛件或版面資料。
     @Published var webFeaturesEnabled: Bool {
         didSet {
@@ -211,6 +227,8 @@ final class Prefs: ObservableObject {
     /// NotebookLM 網頁換皮（NotebookSkin.swift）：預設關
     @Published var notebookSkin: Bool { didSet { d.set(notebookSkin, forKey: "notebookSkin"); BrowserPane.setNotebookSkin(notebookSkin) } }
     @Published var geminiCmdEnter: Bool { didSet { d.set(geminiCmdEnter, forKey: "geminiCmdEnter"); BrowserPane.setGeminiKeys(geminiCmdEnter) } }
+    /// 自動封存久沒碰的聊天室（預設關）
+    @Published var autoArchive: Bool { didSet { d.set(autoArchive, forKey: "autoArchive") } }
     /// 幾天沒碰收進封存
     @Published var archiveDays: Int { didSet { d.set(archiveDays, forKey: "archiveDays") } }
     /// 封存摘要本機模型不可用或忙碌時是否改用 agy Hydrogen（使用聊天額度池）；預設開，關閉時只用本機模型
@@ -272,43 +290,6 @@ final class Prefs: ObservableObject {
         return nil
     }
 
-    enum LidModeSelection { case interrupt, keepWorking }
-
-    /// 00.07.11 相容包裝：已移除舊「做完這一段」模式與互斥切換；lidKeepWorking 一律寫回 false。
-    @discardableResult
-    static func applyLidModeSelection(_ selection: LidModeSelection, isOn: Bool,
-                                      currentInterrupt: Bool, currentKeepWorking: Bool,
-                                      defaults: UserDefaults) -> (interrupt: Bool, keepWorking: Bool) {
-        let interrupt: Bool
-        switch selection {
-        case .interrupt:
-            interrupt = isOn
-        case .keepWorking:
-            interrupt = currentInterrupt
-        }
-        defaults.set(interrupt, forKey: "lidInterruptOnClose")
-        defaults.set(false, forKey: "lidKeepWorking")
-        return (interrupt, false)
-    }
-
-    /// 00.07.11 遷移：lidKeepWorking 一律視為 false；未設定或從 lidKeepWorking=true 遷來者開啟 lidInterruptOnClose，明確設為 false 者維持 false。
-    static func initialLidModeValues(defaults d: UserDefaults) -> (interrupt: Bool, keepWorking: Bool) {
-        let requestedKeep = Self.boolPref(d, "lidKeepWorking") ?? false
-        let interruptWasExplicit = d.object(forKey: "lidInterruptOnClose") != nil
-        let requestedInterrupt = Self.boolPref(d, "lidInterruptOnClose")
-        let initialInterrupt: Bool
-        if requestedKeep {
-            initialInterrupt = true
-            d.set(true, forKey: "lidInterruptOnClose")
-            d.set(false, forKey: "lidKeepWorking")
-        } else if interruptWasExplicit {
-            initialInterrupt = requestedInterrupt ?? false
-        } else {
-            initialInterrupt = true
-        }
-        return (initialInterrupt, false)
-    }
-
     static func initialCodeLabLayout(defaults d: UserDefaults) -> Int {
         if let v = Self.intPref(d, "codeLabLayout"), CodeLabView.Mode(rawValue: v) != nil {
             return v
@@ -316,8 +297,39 @@ final class Prefs: ObservableObject {
         return CodeLabView.Mode.below.rawValue
     }
 
+    /// 驗證並正規化總指揮閒置回收分鐘數：僅接受正整數（Int、非布林整數 NSNumber、純整數字串），其餘（nil、<= 0、布林、小數、非數字）一律退回 45。
+    static func normalizedChiefIdleMinutes(from raw: Any?) -> Int {
+        guard let raw else { return defaultChiefIdleMinutes }
+        if raw is Bool { return defaultChiefIdleMinutes }
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return defaultChiefIdleMinutes }
+            let value = num.doubleValue
+            guard value.isFinite, value.rounded() == value, value >= 1, value <= Double(Int.max) else {
+                return defaultChiefIdleMinutes
+            }
+            return Int(value)
+        }
+        if let i = raw as? Int {
+            return i > 0 ? i : defaultChiefIdleMinutes
+        }
+        if let s = raw as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let i = Int(trimmed), i > 0 { return i }
+            return defaultChiefIdleMinutes
+        }
+        return defaultChiefIdleMinutes
+    }
+
+    static func initialChiefIdleMinutes(defaults d: UserDefaults) -> Int {
+        normalizedChiefIdleMinutes(from: d.object(forKey: chiefIdleMinutesKey))
+    }
+
     static func initialCodeLabAIOnRight(defaults d: UserDefaults) -> Bool {
         Self.boolPref(d, "codeLabAIOnRight") ?? true
+    }
+
+    static func initialShowThinking(defaults d: UserDefaults) -> Bool {
+        Self.boolPref(d, showThinkingKey) ?? false
     }
 
     private init() {
@@ -329,6 +341,7 @@ final class Prefs: ObservableObject {
         defaultEffort = d.string(forKey: "defaultEffort")
         permissionMode = d.object(forKey: "permissionMode") == nil ? "auto" : d.string(forKey: "permissionMode").flatMap { $0.isEmpty ? nil : $0 }
         commanderStuckMinutes = min(180, max(1, Self.intPref(d, "commanderStuckMinutes") ?? 5))
+        chiefIdleMinutes = Self.initialChiefIdleMinutes(defaults: d)
         commanderCompletionNotices = Self.boolPref(d, "commanderCompletionNotices") ?? true
         let allowCommanderArgDomain = AppDefaults.testSuiteName != nil
         let loadedCommanderPermissions = Self.loadAndMigrateCommanderChatPermissions(
@@ -342,6 +355,7 @@ final class Prefs: ObservableObject {
         commanderChatPermissionAgy = loadedCommanderPermissions[.agy] ?? nil
         sendWithEnter = d.bool(forKey: "sendWithEnter")
         promptSuggestions = d.object(forKey: "promptSuggestions") as? Bool ?? true
+        showThinking = Self.initialShowThinking(defaults: d)
         claudeInChrome = d.object(forKey: "claudeInChrome") as? Bool ?? true
         artifacts = d.object(forKey: "artifacts") as? Bool ?? true
         reconnectOnLaunch = d.object(forKey: "reconnectOnLaunch") as? Bool ?? true
@@ -353,16 +367,16 @@ final class Prefs: ObservableObject {
         localCompactTokens = d.object(forKey: "localCompactTokens") as? Int ?? 400_000
         let storedCompactModel = d.string(forKey: "localCompactModel")
         localCompactModel = ["haiku", "sonnet", "off"].contains(storedCompactModel ?? "") ? storedCompactModel! : "haiku"
-        let initialLidModes = Self.initialLidModeValues(defaults: d)
-        lidKeepWorking = initialLidModes.keepWorking
-        lidInterruptOnClose = initialLidModes.interrupt
-        lidExternalIdleSleep = d.object(forKey: "lidExternalIdleSleep") as? Bool ?? true
-        lidResumeNotifyEnabled = d.object(forKey: "lidResumeNotifyEnabled") as? Bool ?? AppDefaults.lidResumeNotifyEnabled
+        externalModelServerURL = d.string(forKey: Self.externalModelServerURLKey) ?? Self.defaultExternalModelServerURL
+        externalServerStartTimeoutSeconds = Self.clampExternalServerStartTimeout(
+            Self.intPref(d, Self.externalServerStartTimeoutSecondsKey) ?? Self.defaultExternalServerStartTimeoutSeconds
+        )
         webFeaturesEnabled = d.bool(forKey: "webFeaturesEnabled")
         browserEngine = d.string(forKey: "browserEngine") ?? "webkit"
         geminiCmdEnter = d.object(forKey: "geminiCmdEnter") as? Bool ?? true
         geminiSkin = d.object(forKey: "geminiSkin") as? Bool ?? false
         notebookSkin = d.object(forKey: "notebookSkin") as? Bool ?? false
+        autoArchive = d.object(forKey: "autoArchive") as? Bool ?? false
         archiveDays = d.object(forKey: "archiveDays") as? Int ?? 7
         archiveSummaryUseAgy = Self.boolPref(d, "archiveSummaryUseAgy") ?? true
         archiveSummaryByEngine = d.object(forKey: "archiveSummaryByEngine") as? Bool ?? true

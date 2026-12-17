@@ -18,7 +18,7 @@ enum McpMode: String, CaseIterable {
     static let liteKeep = ["deja"]
 
     /// 測試用：換掉讀 MCP 設定的檔案（正式為 ~/.claude.json）
-    static var userConfigPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(".claude.json")
+    static var userConfigPath: String = (Edition.home.path as NSString).appendingPathComponent(".claude.json")
 
     var label: String {
         switch self {

@@ -74,6 +74,28 @@ struct KeyVaultPage: View {
     }
 }
 
+enum KeyVaultPageInput {
+    enum SaveAction: Equatable {
+        case ignore
+        case save(String)
+        case confirmOverwrite(String)
+    }
+
+    /// 欄位文字變動時是否視為一次貼上長字串（以單次新增字數判定，逐字打字與退格不觸發）
+    static func shouldAutoSave(previous: String, current: String) -> Bool {
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 16 else { return false }
+        return current.count - previous.count >= 16
+    }
+
+    /// 決定存檔動作：空白忽略；尚無金鑰直接存檔；已有金鑰需先確認覆蓋
+    static func saveAction(rawInput: String, hasExistingKey: Bool) -> SaveAction {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .ignore }
+        return hasExistingKey ? .confirmOverwrite(trimmed) : .save(trimmed)
+    }
+}
+
 private struct KeyRow: View {
     let info: KeyRowInfo
     let rev: Int            // 變了就重畫（狀態重新讀鑰匙圈）；不換 id，所以列裡的錯誤說明（例如備份項目的名稱）不會被清掉
@@ -81,7 +103,7 @@ private struct KeyRow: View {
     @State private var paste = ""
     @State private var result: String?
     @State private var testing = false
-    enum Pending { case delete, adopt }
+    enum Pending { case delete, adopt, overwrite }
     @State private var pending: Pending?
     @State private var error: String?
     @State private var adopting = false
@@ -104,8 +126,8 @@ private struct KeyRow: View {
             HStack {
                 SecureField(L("貼上新金鑰（貼上後立刻存進鑰匙圈）"), text: $paste)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit(save)
-                    .onChange(of: paste) { new in if new.count >= 16 { save() } }     // 一次貼進一長串＝貼上；逐字打的要按 Enter
+                    .onSubmit { save() }
+                    .onChange(of: paste) { old, new in if KeyVaultPageInput.shouldAutoSave(previous: old, current: new) { save() } }     // 一次貼進一長串＝貼上；逐字打的要按 Enter
                 Button(L("存")) { save() }.disabled(paste.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             if st.exists && st.last4 == nil {
@@ -120,17 +142,37 @@ private struct KeyRow: View {
             if let r = result { Text(r).font(.caption).foregroundStyle(.secondary) }
         }
         .padding(.vertical, 2)
-        .confirmationDialog(pending == .adopt ? L("把「\(info.name)」重新存成 codenv 擁有？") : L("刪除「\(info.name)」的金鑰？"),
+        .confirmationDialog(pendingTitle,
                             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } })) {
-            if pending == .adopt {
+            switch pending {
+            case .adopt:
                 Button(L("重新存")) { adopt() }
-            } else {
+            case .overwrite:
+                Button(L("覆蓋"), role: .destructive) { commitSave(paste) }
+            case .delete:
                 Button(L("刪除"), role: .destructive) { KeyVault.delete(service: info.id); result = nil; onChange() }
+            case nil:
+                EmptyView()
             }
             Button(L("取消"), role: .cancel) {}
         } message: {
-            Text(pending == .adopt ? L("codenv 會先讀出金鑰（可能跳一次授權框，按「永遠允許」）、備份、刪掉原本那筆、再自己寫回去；中途失敗時金鑰會留在備份項目裡。")
-                                   : L("鑰匙圈裡的這一筆會被刪掉，沒辦法還原；要再用得重新貼上。"))
+            Text(pendingMessage)
+        }
+    }
+
+    private var pendingTitle: String {
+        switch pending {
+        case .adopt: return L("把「\(info.name)」重新存成 codenv 擁有？")
+        case .overwrite: return L("「\(info.name)」已經有一把金鑰了，要換成這一把嗎？")
+        case .delete, nil: return L("刪除「\(info.name)」的金鑰？")
+        }
+    }
+
+    private var pendingMessage: String {
+        switch pending {
+        case .adopt: return L("codenv 會先讀出金鑰（可能跳一次授權框，按「永遠允許」）、備份、刪掉原本那筆、再自己寫回去；中途失敗時金鑰會留在備份項目裡。")
+        case .overwrite: return L("舊的會被覆蓋，沒辦法還原。")
+        case .delete, nil: return L("鑰匙圈裡的這一筆會被刪掉，沒辦法還原；要再用得重新貼上。")
         }
     }
 
@@ -145,7 +187,19 @@ private struct KeyRow: View {
     }
 
     private func save() {
-        let k = paste.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingKey = KeyVault.status(service: info.id).exists
+        switch KeyVaultPageInput.saveAction(rawInput: paste, hasExistingKey: existingKey) {
+        case .ignore:
+            return
+        case .save(let k):
+            commitSave(k)
+        case .confirmOverwrite:
+            pending = .overwrite
+        }
+    }
+
+    private func commitSave(_ raw: String) {
+        let k = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return }
         paste = ""                                       // 先清空欄位，金鑰不留在畫面狀態裡
         if let e = KeyVault.set(service: info.id, key: k) { error = e; return }

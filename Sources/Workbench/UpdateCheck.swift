@@ -53,13 +53,97 @@ final class UpdateCheck: ObservableObject {
         return false
     }
 
+    private static func repoParts(_ repo: String?) -> (owner: String, name: String)? {
+        guard let repo else { return nil }
+        let parts = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let owner = String(parts[0]), name = String(parts[1])
+        guard !owner.isEmpty, !name.isEmpty,
+              owner != ".", owner != "..", name != ".", name != ".." else { return nil }
+        return (owner, name)
+    }
+
+    /// 驗證不含路徑穿越與編碼斜線的路徑段；開頭必須為 "/"。
+    private static func validatedPathSegments(_ components: URLComponents) -> [String]? {
+        guard components.path.hasPrefix("/") else { return nil }
+        let encodedPath = components.percentEncodedPath.lowercased()
+        guard !encodedPath.contains("\\"),
+              !encodedPath.contains("%2f"),
+              !encodedPath.contains("%5c") else { return nil }
+        let segments = components.path.dropFirst()
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard !segments.contains("."), !segments.contains(".."),
+              !segments.contains(where: { $0.contains("/") || $0.contains("\\") }) else { return nil }
+        return segments
+    }
+
+    /// 驗證下載頁面網址：只允許本專案 GitHub repo 的 https 網址，其餘回 nil。
+    static func validatedReleaseURL(_ url: URL?, expectedRepo: String? = Edition.updateRepo) -> URL? {
+        guard let url,
+              let repo = repoParts(expectedRepo),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "github.com",
+              components.user == nil, components.password == nil, components.port == nil,
+              let segments = validatedPathSegments(components),
+              segments.count >= 2,
+              segments[0].caseInsensitiveCompare(repo.owner) == .orderedSame,
+              segments[1].caseInsensitiveCompare(repo.name) == .orderedSame else {
+            return nil
+        }
+        return url
+    }
+
+    private static func isOfficialAPIResponseURL(_ url: URL?, expectedRepo: String?) -> Bool {
+        guard let url,
+              let repo = repoParts(expectedRepo),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "api.github.com",
+              components.user == nil, components.password == nil, components.port == nil,
+              let segments = validatedPathSegments(components) else { return false }
+        // repo 改名或轉移後，GitHub API 會轉到 /repositories/<id>/releases/latest（同一台主機）：舊版安裝要靠它才查得到更新
+        if segments.count == 4, segments[0].lowercased() == "repositories", !segments[1].isEmpty, segments[1].allSatisfy(\.isNumber),
+           segments[2].lowercased() == "releases", segments[3].lowercased() == "latest" { return true }
+        guard segments.count == 5,
+              segments[0].lowercased() == "repos",
+              segments[1].caseInsensitiveCompare(repo.owner) == .orderedSame,
+              segments[2].caseInsensitiveCompare(repo.name) == .orderedSame,
+              segments[3].lowercased() == "releases",
+              segments[4].lowercased() == "latest" else {
+            return false
+        }
+        return true
+    }
+
+    /// 驗證並解析 GitHub releases/latest 的 HTTP 回應；非測試模式須符合官方 API 端點與 HTTPS。
+    static func parseHTTPResponse(
+        data: Data?,
+        response: HTTPURLResponse?,
+        expectedRepo: String? = Edition.updateRepo,
+        allowCustomHost: Bool = false
+    ) -> Release? {
+        guard let data, let response, response.statusCode == 200 else { return nil }
+        if !allowCustomHost, !isOfficialAPIResponseURL(response.url, expectedRepo: expectedRepo) {
+            return nil
+        }
+        return parse(data, expectedRepo: expectedRepo)
+    }
+
     /// GitHub releases/latest 的回應 → Release
     static func parse(_ data: Data) -> Release? {
+        parse(data, expectedRepo: Edition.updateRepo)
+    }
+
+    static func parse(_ data: Data, expectedRepo: String?) -> Release? {
         guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tag = j["tag_name"] as? String, parts(tag) != nil else { return nil }
         var v = tag
         if v.hasPrefix("v") || v.hasPrefix("V") { v.removeFirst() }
-        return Release(tag: tag, version: v, notes: (j["body"] as? String) ?? "", url: (j["html_url"] as? String).flatMap(URL.init(string:)))
+        let rawURL = (j["html_url"] as? String).flatMap(URL.init(string:))
+        return Release(tag: tag, version: v, notes: (j["body"] as? String) ?? "", url: validatedReleaseURL(rawURL, expectedRepo: expectedRepo))
     }
 
     // MARK: 開始
@@ -123,19 +207,19 @@ final class UpdateCheck: ObservableObject {
 
     private func fetch(_ done: @escaping (Release?) -> Void) {
         if let f = feedFile {
-            DispatchQueue.global().async { done((try? Data(contentsOf: URL(fileURLWithPath: f))).flatMap(Self.parse)) }
+            DispatchQueue.global().async { done((try? Data(contentsOf: URL(fileURLWithPath: f))).flatMap { Self.parse($0) }) }
             return
         }
         guard let repo = Edition.updateRepo,
               let url = URL(string: feedURL ?? "https://api.github.com/repos/\(repo)/releases/latest") else { done(nil); return }
+        let allowCustomHost = feedURL != nil
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("codenv", forHTTPHeaderField: "User-Agent")
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForResource = 20      // 整個請求最多 20 秒，不會卡住讓 checking 一直是 true
         URLSession(configuration: cfg).dataTask(with: req) { data, resp, _ in
-            guard let data, (resp as? HTTPURLResponse)?.statusCode == 200 else { return done(nil) }
-            done(Self.parse(data))
+            done(Self.parseHTTPResponse(data: data, response: resp as? HTTPURLResponse, expectedRepo: repo, allowCustomHost: allowCustomHost))
         }.resume()
     }
 
@@ -164,8 +248,9 @@ final class UpdateCheck: ObservableObject {
         log("answer \(choice ?? "")")
         switch choice {
         case "下載":
-            if answer == nil, let u = rel.url ?? URL(string: "https://github.com/\(Edition.updateRepo ?? "")/releases/latest") { NSWorkspace.shared.open(u) }
-            else { log("open \(rel.url?.absoluteString ?? "")") }
+            let validated = Self.validatedReleaseURL(rel.url)
+            if answer == nil, let u = validated ?? Self.validatedReleaseURL(URL(string: "https://github.com/\(Edition.updateRepo ?? "")/releases/latest")) { NSWorkspace.shared.open(u) }
+            else { log("open \(validated?.absoluteString ?? "")") }
         case "略過":
             setSkipped(rel.tag)
             available = nil

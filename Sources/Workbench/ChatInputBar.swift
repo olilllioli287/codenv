@@ -1024,6 +1024,17 @@ final class UsageGlanceStrip: NSView, NSViewToolTipOwner {
         let level: String
     }
     private struct Cell { let icon: NSImageView; let columns: [Column] }
+    private var readyForUsage = false
+    var accountID: UUID? {
+        didSet {
+            readyForUsage = true
+            sub = nil
+            poll = nil
+            rebuild()
+        }
+    }
+    private var poll: AnyCancellable?
+    private let accountNote = NSTextField(labelWithString: "")
     private var cells: [Cell] = []
     private var tier = Tier.normal
     private var shown = 0
@@ -1034,8 +1045,11 @@ final class UsageGlanceStrip: NSView, NSViewToolTipOwner {
     override init(frame: NSRect) {
         super.init(frame: frame)
         // UsageMonitor 每次改值都重畫（objectWillChange 在改之前發，所以等下一輪再讀）
-        sub = UsageMonitor.shared.objectWillChange.sink { [weak self] _ in DispatchQueue.main.async { self?.rebuild() } }
-        rebuild()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.readyForUsage else { return }
+            self.readyForUsage = true
+            self.rebuild()
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -1056,7 +1070,33 @@ final class UsageGlanceStrip: NSView, NSViewToolTipOwner {
     }
 
     private func rebuild() {
-        rebuild(groups: UsageMonitor.shared.glance)
+        guard readyForUsage else { return }
+        accountNote.removeFromSuperview()
+        if let accountID {
+            let usage = ClaudeAccountUsage.shared
+            if sub == nil {
+                sub = usage.objectWillChange.receive(on: RunLoop.main).sink { [weak self] in self?.rebuild() }
+                poll = Timer.publish(every: 5, on: .main, in: .common).autoconnect().sink { [weak self] _ in
+                    guard let self, self.window?.isVisible == true, !self.isHiddenOrHasHiddenAncestor else { return }
+                    usage.refresh(accountID)
+                }
+                usage.refresh(accountID)
+            }
+            let groups = UsageMonitor.glance(for: accountID)
+            rebuild(groups: groups)
+            guard groups.isEmpty else { return }
+            accountNote.stringValue = usage.snapshot(for: accountID).isLoading ? "載入中" : "無法取得"
+            accountNote.font = Self.rowLabelFont
+            accountNote.textColor = fg.withAlphaComponent(0.65)
+            accountNote.frame = bounds
+            accountNote.autoresizingMask = [.width, .height]
+            addSubview(accountNote)
+            return
+        }
+        if sub == nil {
+            sub = UsageMonitor.shared.objectWillChange.sink { [weak self] _ in DispatchQueue.main.async { self?.rebuild() } }
+        }
+        rebuild(groups: UsageMonitor.glance(for: accountID))
     }
 
     private func rebuild(groups: [UsageGlanceGroup]) {
@@ -1067,6 +1107,7 @@ final class UsageGlanceStrip: NSView, NSViewToolTipOwner {
         }
         let textColor = fg.withAlphaComponent(0.5)
         cells = groups.map { g in
+            let isStaleGroup = (g.staleText != nil)
             let iv = NSImageView()
             // 圖示不自己畫：Claude／Codex 用面板那套（Resources/icons），agy 讀使用者裝的 Antigravity.app 去背；取不到就退回 SF Symbols
             if let gl = AppIcons.glyph(for: g.key) {
@@ -1080,21 +1121,34 @@ final class UsageGlanceStrip: NSView, NSViewToolTipOwner {
                     .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
                 iv.contentTintColor = fg.withAlphaComponent(0.55)
             }
+            iv.alphaValue = isStaleGroup ? 0.45 : 1.0
             addSubview(iv)
             let columns = g.items.map { it -> Column in
-                let remaining = it.bucket?.remaining
+                let isExpiredReset = it.bucket?.isExpiredReset == true
+                let remaining: Int? = isExpiredReset ? nil : it.bucket?.remaining
                 let label = NSTextField(labelWithString: it.short ?? it.what)
                 label.textColor = textColor
                 label.alignment = .center
                 label.lineBreakMode = .byClipping
                 let value = NSTextField(labelWithString: remaining.map { "\($0)%" } ?? "—")
-                value.textColor = remaining.map { UsageGlanceStrip.levelColor($0) } ?? textColor
+                value.textColor = isStaleGroup
+                    ? textColor
+                    : (remaining.map { UsageGlanceStrip.levelColor($0) } ?? textColor)
                 value.alignment = .center
                 value.lineBreakMode = .byClipping
                 addSubview(label); addSubview(value)
+                let level: String
+                if remaining == nil {
+                    level = "none"
+                } else if isStaleGroup {
+                    level = "stale"
+                } else {
+                    level = UsageGlanceStrip.levelName(remaining!)
+                }
                 return Column(label: label, value: value, labelText: label.stringValue, valueText: value.stringValue,
-                              level: remaining.map { UsageGlanceStrip.levelName($0) } ?? "none")
+                              level: level)
             }
+            // 不在額度列後面加顯示「N 小時前」的獨立文字欄；過期狀態改由整組圖示／數字變灰與滑過提示（tip）保留。
             return Cell(icon: iv, columns: columns)
         }
         needsLayout = true
@@ -1293,7 +1347,7 @@ final class ChatInputBar: NSView {
     /// 模型按鈕左邊的權限模式（按一下或 ⇧ Tab 換下一個）
     let modeButton = NSButton()
     var onCycleMode: (() -> Void)?
-    var onSelectBypassMode: (() -> Void)?
+    var onSelectPermissionMode: ((String) -> Void)?
     /// no：這則訊息裡的第幾張圖，文字裡用 [Image #no] 標出位置（跟 Claude Code 一樣）
     private var attachments: [(data: Data, mediaType: String, image: NSImage, no: Int, edited: Bool)] = []
     var draftImages: [DraftPersistence.Image] {
@@ -1467,9 +1521,15 @@ final class ChatInputBar: NSView {
         modeButton.action = #selector(cycleModePressed)
         modeButton.toolTip = PermissionMode.tooltip(engine: permissionEngine, mode: permissionModeValue)
         modeButton.menu = NSMenu()
-        let bypass = NSMenuItem(title: L("⏵⏵ 全部不問"), action: #selector(selectBypassMode), keyEquivalent: "")
-        bypass.target = self; bypass.attributedTitle = NSAttributedString(string: bypass.title, attributes: [.foregroundColor: NSColor.systemRed])
-        modeButton.menu?.addItem(bypass)
+        for mode in PermissionMode.cycle {
+            let item = NSMenuItem(title: PermissionMode.label(mode), action: #selector(selectPermissionMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode
+            if mode == "bypassPermissions" {
+                item.attributedTitle = NSAttributedString(string: item.title, attributes: [.foregroundColor: NSColor.systemRed])
+            }
+            modeButton.menu?.addItem(item)
+        }
         box.addSubview(modeButton)
         statusDivider.wantsLayer = true
         box.addSubview(statusDivider)
@@ -1582,6 +1642,7 @@ final class ChatInputBar: NSView {
         permissionMode = permissionModeValue
     }
 
+    var modeAppliesAfterTurn = false
     private var permissionModeValue = "default"
     private var permissionEngine: PermissionMode.Engine = .claude
     /// 目前的權限模式；換了就重畫按鈕（顏色照 Claude Code：改檔不問紫、只規劃青、自動橘）
@@ -1589,6 +1650,15 @@ final class ChatInputBar: NSView {
         get { permissionModeValue }
         set {
             permissionModeValue = newValue
+            for item in modeButton.menu?.items ?? [] {
+                guard let mode = item.representedObject as? String else { continue }
+                item.state = mode == newValue ? .on : .off
+                let suffix = modeAppliesAfterTurn && mode == newValue ? L("（本輪結束後套用）") : ""
+                item.title = PermissionMode.label(mode, engine: permissionEngine) + suffix
+                if mode == "bypassPermissions" {
+                    item.attributedTitle = NSAttributedString(string: item.title, attributes: [.foregroundColor: NSColor.systemRed])
+                }
+            }
             let color: NSColor
             switch newValue {
             case "acceptEdits": color = .systemPurple
@@ -1597,8 +1667,8 @@ final class ChatInputBar: NSView {
             case "bypassPermissions": color = .systemRed
             default: color = modelButton.contentTintColor ?? .secondaryLabelColor
             }
-            modeButton.attributedTitle = NSAttributedString(string: PermissionMode.label(newValue, engine: permissionEngine), attributes: [.font: NSFont.systemFont(ofSize: 12 * UIScale.shared.f, weight: .medium), .foregroundColor: color])
-            modeButton.toolTip = PermissionMode.tooltip(engine: permissionEngine, mode: newValue)
+            modeButton.attributedTitle = NSAttributedString(string: PermissionMode.label(newValue, engine: permissionEngine) + (modeAppliesAfterTurn ? L("（待生效）") : ""), attributes: [.font: NSFont.systemFont(ofSize: 12 * UIScale.shared.f, weight: .medium), .foregroundColor: color])
+            modeButton.toolTip = (modeAppliesAfterTurn ? L("本輪結束後套用") + "\n" : "") + PermissionMode.tooltip(engine: permissionEngine, mode: newValue)
             needsLayout = true
         }
     }
@@ -1613,9 +1683,16 @@ final class ChatInputBar: NSView {
     var permissionButtonText: String { modeButton.attributedTitle.string }
     var permissionButtonTip: String { modeButton.toolTip ?? "" }
     @objc private func cycleModePressed() { onCycleMode?() }
-    @objc private func selectBypassMode() { onSelectBypassMode?() }
+    @objc private func selectPermissionMode(_ sender: NSMenuItem) {
+        if let mode = sender.representedObject as? String { onSelectPermissionMode?(mode) }
+    }
 
     private var modelTitleText = ""
+    /// 模型按鈕的滑鼠停留提示（外部模型把完整 id 放在這裡）
+    var modelButtonToolTip: String {
+        get { modelButton.toolTip ?? "" }
+        set { modelButton.toolTip = newValue }
+    }
     /// 模型按鈕上的字，例如「Opus 5.5」
     var modelTitle: String {
         get { modelTitleText }
@@ -1700,8 +1777,14 @@ final class ChatInputBar: NSView {
     @objc private func saveKeyFromPanel() {
         guard !rejectMutationDuringKeyScan() else { return }
         guard let popup = keyServicePopup else { return }
-        let item = KeyService.everything[popup.indexOfSelectedItem]
-        let result = KeyVaultPaste.save(keySecret, service: KeyVault.service(item.id))
+        let selectedIndex = popup.indexOfSelectedItem
+        guard selectedIndex >= 0, selectedIndex < KeyService.everything.count else { return }
+        let item = KeyService.everything[selectedIndex]
+        let result = KeyVaultPaste.save(
+            keySecret,
+            service: KeyVault.service(item.id),
+            confirmOverwrite: { _ in Self.confirmKeyOverwrite(label: item.name) }
+        )
         if let error = result.error { keyErrorLabel?.stringValue = error; return }
         if let placeholder = result.placeholder {
             textView.insertText(placeholder, replacementRange: textView.selectedRange())
@@ -1709,6 +1792,19 @@ final class ChatInputBar: NSView {
             keyTextView?.string = ""; keyTextView = nil
             keyPanel?.close(); keyPanel = nil; keySecret = ""
         }
+    }
+
+    private static func confirmKeyOverwrite(label: String) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("「\(label)」已經有一把金鑰了，要換成這一把嗎？")
+        alert.informativeText = L("舊的會被覆蓋，沒辦法還原。")
+        let cancel = alert.addButton(withTitle: L("取消"))
+        cancel.keyEquivalent = "\u{1b}"
+        let overwrite = alert.addButton(withTitle: L("覆蓋"))
+        overwrite.keyEquivalent = ""
+        overwrite.hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     /// 整體文字大小

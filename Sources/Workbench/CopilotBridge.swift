@@ -70,6 +70,9 @@ final class CopilotBridge {
     let transcriptURL: URL
     let model: String
     var mode: String? { didSet { if mode != oldValue { applyMode() } } }
+    // 測試可注入暫存 session 儲存；正式呼叫維持 appDefaults。
+    private let loadSessionID: () -> String?
+    private let saveSessionID: (String) -> Void
     /// 寫一行 JSON-RPC 給 copilot（ChatSession 給的，不經過翻譯）
     var send: (([String: Any]) -> Void)?
     /// 交給畫面的事件（Claude 格式）
@@ -80,6 +83,30 @@ final class CopilotBridge {
     private var sessionID: String?
     private var loading = false                         // session/load 重播中：這段的 session/update 不要
     private var busy = false                            // 有一個 session/prompt 還沒回
+    /// 只撤回還在排隊的訊息。出列後由引擎接手。
+    func removeQueuedMessage(id: String) -> Bool {
+        let id = id.lowercased()
+        guard let index = queue.firstIndex(where: { $0.uuid == id }) else { return false }
+        queue.remove(at: index)
+        return true
+    }
+
+    #if DEBUG
+    private var sendForTest: ((String) -> Void)?
+    var queuedMessageIDsForTest: [String] { queue.map(\.uuid) }
+
+    func beginBusyTurnForTest(_ send: @escaping (String) -> Void) {
+        sessionID = "test"
+        busy = true
+        sendForTest = send
+    }
+
+    func finishBusyTurnForTest() {
+        busy = false
+        next()
+    }
+    #endif
+
     private var queue: [(uuid: String, prompt: [[String: Any]], msg: [String: Any])] = []
     private var approvals: [String: (id: Any, options: [[String: Any]])] = [:]   // 畫面上的 request_id → copilot 請求的 id、選項
     private var open: (id: String, kind: String, text: String)?                  // 正在串流的文字或思考
@@ -87,31 +114,23 @@ final class CopilotBridge {
     private var toolOutput: [String: String] = [:]
     private var toolDone: Set<String> = []
     private var started = Date()
+    private var startupFailure: String?
+    var onStartupFailure: (() -> Void)?
 
-    func pendingForLidInterrupt() -> [LidQueuedMessage] {
-        queue.map { LidQueuedMessage(id: $0.uuid, text: LidQueuedMessage.text(in: $0.msg)) }
-    }
-
-    func clearForLidInterrupt() { queue.removeAll() }
-
-    /// 隔離闔蓋探針：建立正在等待一輪回覆、並有下一則排隊的橋接狀態，不啟動 Copilot 程序。
-    func prepareForLidInterruptProbe(queued: [LidQueuedMessage]) {
-        sessionID = "lid-probe-session"
-        loading = false
-        busy = true
-        nextID = 1
-        calls = [1: "session/prompt"]
-        queue = queued.map { item in
-            let message: [String: Any] = ["role": "user", "content": item.text]
-            return (item.id.lowercased(), Self.prompt(message), message)
-        }
-    }
-
-    init(session: UUID, directory: String, model: String, transcriptURL: URL? = nil) {
+    init(
+        session: UUID,
+        directory: String,
+        model: String,
+        transcriptURL: URL? = nil,
+        loadSessionID: (() -> String?)? = nil,
+        saveSessionID: ((String) -> Void)? = nil
+    ) {
         self.session = session
         self.directory = directory
         self.model = model
         self.transcriptURL = transcriptURL ?? Self.transcript(for: session)
+        self.loadSessionID = loadSessionID ?? { Self.sessionID(for: session) }
+        self.saveSessionID = saveSessionID ?? { Self.setSessionID($0, for: session) }
     }
 
     // MARK: 送進去
@@ -128,6 +147,10 @@ final class CopilotBridge {
             guard let msg = obj["message"] as? [String: Any] else { return }
             if let s = msg["content"] as? String, s == "/effort" || s.hasPrefix("/effort ") { return }   // /effort 之類是給 Claude 的
             let uuid = (obj["uuid"] as? String)?.lowercased() ?? UUID().uuidString.lowercased()
+            if let startupFailure {
+                reportFailedMessage((uuid, Self.prompt(msg), msg), reason: startupFailure)
+                return
+            }
             queue.append((uuid, Self.prompt(msg), msg))   // 真的送出（next）時才寫紀錄：排隊時就記會排在上一輪回答前面
             next()
         case "control_response":
@@ -144,6 +167,17 @@ final class CopilotBridge {
 
     /// 停止這一輪（Esc）：還在等的權限一併回「取消」
     func interrupt() {
+        if sessionID == nil || loading {
+            let cancelled = queue
+            queue.removeAll()
+            if cancelled.isEmpty {
+                emit?(["type": "result", "subtype": "stopped", "stopped": true, "is_error": false,
+                       "result": L("已停止"), "duration_ms": 0])
+            } else {
+                for item in cancelled { reportCancelledMessage(item) }
+            }
+            return
+        }
         guard let s = sessionID, busy else { return }
         for (_, a) in approvals { send?(["jsonrpc": "2.0", "id": a.id, "result": ["outcome": ["outcome": "cancelled"]]]) }
         approvals.removeAll()
@@ -154,6 +188,8 @@ final class CopilotBridge {
     func steer(_ uuid: String) {
         guard let i = queue.firstIndex(where: { $0.uuid == uuid.lowercased() }) else { return }
         queue.insert(queue.remove(at: i), at: 0)
+        // 還在開（沒有 session、或重播中）：沒有可停的一輪，排到最前面就好；呼叫 interrupt 會把這則一起取消
+        guard sessionID != nil, !loading else { return }
         interrupt()
     }
 
@@ -161,6 +197,9 @@ final class CopilotBridge {
     private func next() {
         guard let s = sessionID, !busy, !loading, !queue.isEmpty else { return }
         let q = queue.removeFirst()
+        #if DEBUG
+        if let sendForTest { sendForTest(q.uuid); return }
+        #endif
         record(["type": "user", "message": q.msg])
         busy = true
         started = Date()
@@ -220,8 +259,11 @@ final class CopilotBridge {
     private func reply(_ method: String, _ r: [String: Any]?, _ err: [String: Any]?) {
         switch method {
         case "initialize":
-            if let err { fail(L("Copilot 開不起來：") + (err["message"] as? String ?? "")); return }
-            if let s = Self.sessionID(for: session) {
+            if let err {
+                failStartup(L("Copilot 開不起來：") + Self.errorMessage(err))
+                return
+            }
+            if let s = loadSessionID() {
                 loading = true
                 call("session/load", ["sessionId": s, "cwd": directory, "mcpServers": []])
             } else {
@@ -232,13 +274,17 @@ final class CopilotBridge {
             if let err {
                 // 接不回去（例如紀錄被刪了）：開一段新的
                 if method == "session/load" { call("session/new", ["cwd": directory, "mcpServers": []]) }
-                else { fail(L("Copilot 開不了對話：") + (err["message"] as? String ?? "")) }
+                else { failStartup(L("Copilot 開不了對話：") + Self.errorMessage(err)) }
                 return
             }
-            let s = r?["sessionId"] as? String ?? Self.sessionID(for: session)
-            guard let s else { return }
+            let s = (r?["sessionId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? loadSessionID().flatMap { $0.isEmpty ? nil : $0 }
+            guard let s else {
+                failStartup(L("Copilot 開不了對話：") + L("回覆缺少 sessionId"))
+                return
+            }
             sessionID = s
-            Self.setSessionID(s, for: session)
+            saveSessionID(s)
             if mode == "plan" { applyMode() }
             emit?(["type": "system", "subtype": "init", "model": "copilot-" + model, "cwd": directory, "session_id": session.uuidString.lowercased()])
             next()
@@ -266,9 +312,63 @@ final class CopilotBridge {
 
     private func ms() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
 
+    private static func errorMessage(_ error: [String: Any]) -> String {
+        guard let message = error["message"] as? String,
+              !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return L("發生錯誤") }
+        return message
+    }
+
     /// 這一輪還沒開始就失敗：畫面上收尾
     private func fail(_ msg: String) {
         emit?(["type": "result", "subtype": "error_during_execution", "is_error": true, "result": msg, "duration_ms": 0])
+    }
+
+    private func failStartup(_ message: String) {
+        startupFailure = message
+        calls.removeAll()
+        sessionID = nil
+        loading = false
+        busy = false
+        let queued = queue
+        queue.removeAll()
+        if queued.isEmpty {
+            let result: [String: Any] = [
+                "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "result": message, "duration_ms": 0,
+            ]
+            record(result)
+            emit?(result)
+        } else {
+            for item in queued { reportFailedMessage(item, reason: message) }
+        }
+        onStartupFailure?()
+    }
+
+    private func reportFailedMessage(
+        _ item: (uuid: String, prompt: [[String: Any]], msg: [String: Any]),
+        reason: String
+    ) {
+        record(["type": "user", "message": item.msg])
+        emit?(["type": "user", "isReplay": true, "uuid": item.uuid, "message": ["role": "user", "content": []]])
+        let result: [String: Any] = [
+            "type": "result", "subtype": "error_during_execution", "is_error": true,
+            "result": reason, "duration_ms": 0,
+        ]
+        record(result)
+        emit?(result)
+    }
+
+    private func reportCancelledMessage(
+        _ item: (uuid: String, prompt: [[String: Any]], msg: [String: Any])
+    ) {
+        record(["type": "user", "message": item.msg])
+        emit?(["type": "user", "isReplay": true, "uuid": item.uuid, "message": ["role": "user", "content": []]])
+        let result: [String: Any] = [
+            "type": "result", "subtype": "stopped", "stopped": true, "is_error": false,
+            "result": L("已停止"), "duration_ms": 0,
+        ]
+        record(result)
+        emit?(result)
     }
 
     private func request(_ method: String, _ id: Any, _ p: [String: Any]) {
@@ -285,7 +385,8 @@ final class CopilotBridge {
         let (name, input) = tool(tc, fallback: tools[callID])
         tools[callID] = (name, input)
         // 不用問的模式：全部允許、自動；接受修改＝讀檔、改檔直接允許，跑指令還是問
-        if mode == "bypassPermissions" || mode == "auto" || (mode == "acceptEdits" && ["read", "edit", "search"].contains(kind)) {
+        if mode == "bypassPermissions" || mode == "auto"
+            || (mode == "acceptEdits" && ["read", "edit", "search"].contains(kind) && isWorkspaceRequest(tc, kind: kind)) {
             answer(id, options, "allow_once")
             return
         }
@@ -386,6 +487,7 @@ final class CopilotBridge {
                 let (old, new) = CodexBridge.sides(Self.body(diff))
                 return old.isEmpty ? ("Write", ["file_path": path, "content": new]) : ("Edit", ["file_path": path, "old_string": old, "new_string": new])
             }
+
             if let patch = raw as? String { return Self.patchTool(patch) }
             return fallback ?? ("Edit", ["file_path": path ?? ""])
         case "search":
@@ -395,6 +497,61 @@ final class CopilotBridge {
         default:
             return fallback ?? (tc["title"] as? String ?? "tool", args)
         }
+    }
+
+    private func isWorkspaceRequest(_ toolCall: [String: Any], kind: String) -> Bool {
+        let paths = Self.permissionPaths(toolCall)
+        if paths.isEmpty { return kind == "search" }
+        let workspace = URL(fileURLWithPath: directory).standardizedFileURL.resolvingSymlinksInPath().path
+        let prefix = workspace.hasSuffix("/") ? workspace : workspace + "/"
+        return paths.allSatisfy { path in
+            let expanded = (path as NSString).expandingTildeInPath
+            let target: URL
+            if let parsed = URL(string: expanded), parsed.isFileURL, expanded.hasPrefix("file:") {
+                target = parsed
+            } else {
+                target = URL(fileURLWithPath: expanded, relativeTo: URL(fileURLWithPath: directory))
+            }
+            let resolved = target.standardizedFileURL.resolvingSymlinksInPath().path
+            return resolved == workspace || resolved.hasPrefix(prefix)
+        }
+    }
+
+    private static func permissionPaths(_ toolCall: [String: Any]) -> [String] {
+        let pathKeys: Set<String> = ["path", "filename", "file_name", "file_path", "uri"]
+        var paths: [String] = []
+
+        func appendPatchPaths(_ patch: String) {
+            for line in patch.split(separator: "\n") {
+                let value = String(line)
+                for prefix in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ", "+++ b/", "--- a/"] where value.hasPrefix(prefix) {
+                    let path = String(value.dropFirst(prefix.count))
+                    if path != "/dev/null" { paths.append(path) }
+                }
+            }
+        }
+
+        func collect(_ value: Any, key: String? = nil) {
+            if let text = value as? String {
+                if let key, pathKeys.contains(key.lowercased()), !text.isEmpty {
+                    paths.append(text)
+                } else if key == "patch" || key == "diff" || key == nil {
+                    appendPatchPaths(text)
+                }
+                return
+            }
+            if let values = value as? [Any] {
+                for item in values { collect(item, key: key) }
+                return
+            }
+            if let object = value as? [String: Any] {
+                for (childKey, child) in object { collect(child, key: childKey) }
+            }
+        }
+
+        collect(toolCall["rawInput"])
+        collect(toolCall["locations"])
+        return paths
     }
 
     /// git diff 去掉檔頭（diff --git、index、---、+++），留下 @@ 之後的

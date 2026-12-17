@@ -138,7 +138,9 @@ final class KaggleQuotaCache {
     func getOrFetch(now: Date, fetch: () -> (Data?, String?)) -> Result {
         condition.lock()
         while inFlight { condition.wait() }
-        if let entry, now.timeIntervalSince(entry.timestamp) >= 0, now.timeIntervalSince(entry.timestamp) < Self.ttl {
+        if let entry, now.timeIntervalSince(entry.timestamp) >= 0, now.timeIntervalSince(entry.timestamp) < Self.ttl,
+           // 快取後又跨過重置點就重查一次（新紀錄的時間晚於重置點，同一點不會再觸發）
+           !entry.rows.contains(where: { row in row.refreshAt.map { $0 > entry.timestamp && $0 <= now } ?? false }) {
             let result = Result(rows: entry.rows, error: entry.error, timestamp: entry.timestamp, cached: true)
             condition.unlock()
             return result
@@ -619,12 +621,8 @@ enum ExtraKeyPools {
         let notes: [String]
         let metrics: ExtraKeyPoolMetrics?
         if !result.rows.isEmpty {
-            notes = result.rows.map { row in
-                let remaining = String(format: "%.2f", row.remaining)
-                let total = String(format: "%.2f", row.total)
-                let refresh = UsageMonitor.validResetDate(row.refreshAt).map { "，下次重置 \(PoolUsageSnapshot.shortDateTime($0))" } ?? ""
-                return "每週 \(row.resource) 剩 \(remaining)／\(total) 小時\(refresh)"
-            }
+            let now = src.now()
+            notes = result.rows.map { kaggleNote($0, now: now) }
             metrics = nil
         } else {
             notes = ["查不到（\(result.error ?? "無額度資料")）"]

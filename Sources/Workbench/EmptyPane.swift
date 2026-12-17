@@ -92,7 +92,7 @@ extension MainWindowController {
         if groups.isEmpty {
             for p in store.projects { m.addItem(projectItem(p.id, group: nil, slot: slot)) }
         } else {
-            for t in store.groupTree() {
+            for t in store.groupTree() where !(store.isVocabSaveProtected && store.isInVocabGroup(t.group.id)) {
                 let g = t.group
                 let item = NSMenuItem(title: String(repeating: "　", count: t.depth) + g.name, action: nil, keyEquivalent: "")
                 let sub = NSMenu()
@@ -158,6 +158,11 @@ extension MainWindowController {
 
     /// 在那個資料夾開新聊天室放進空格子（選了組就歸那組）
     func fillEmpty(_ slot: UUID?, newIn pid: UUID, group: UUID?) {
+        if store.isVocabSaveProtected {
+            if let group, store.isInVocabGroup(group) { return }
+            if let defaultGroup = store.project(pid)?.groupID, store.isInVocabGroup(defaultGroup) { return }
+            if store.area == Store.vocabArea { return }
+        }
         let c = store.createConversation(in: pid, draft: true)
         if let group, store.groupOf(c) != group { store.move(c.id, toGroup: group) }
         fillEmpty(slot, with: c.id)
@@ -166,6 +171,7 @@ extension MainWindowController {
     /// 把某段聊天放進空格子（原本擺在別處會搬過來）
     func fillEmpty(_ slot: UUID?, with conv: UUID) {
         guard Prefs.shared.webFeaturesEnabled || store.conversation(conv)?.isBrowser != true else { return }
+        if store.isVocabSaveProtected && store.area == Store.vocabArea { return }
         if let slot, store.locate(slot) != nil {
             store.unplace(conv)
             _ = store.replacePane(slot, with: conv)

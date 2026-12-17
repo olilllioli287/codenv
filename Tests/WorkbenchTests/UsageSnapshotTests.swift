@@ -24,12 +24,10 @@ final class UsageSnapshotTests: XCTestCase {
     }
 
     private func makeIsolatedDefaults() -> (UserDefaults, String) {
-        let suite = "com.local.aiworkbench.test.snap.\(UUID().uuidString)"
+        let suite = temporaryTestSuiteName("snap")
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
-        addTeardownBlock {
-            defaults.removePersistentDomain(forName: suite)
-        }
+        addTeardownBlock { removeTestSuiteFile(suite) }
         return (defaults, suite)
     }
 
@@ -171,8 +169,8 @@ final class UsageSnapshotTests: XCTestCase {
         XCTAssertNil(UsageSnapshotWriter.defaultFileURL(arguments: ["Workbench", "--state-dir", symlinkToFormal.path], environment: [:], formalSupportDir: formal, isXCTest: false))
         XCTAssertNil(UsageSnapshotWriter.defaultFileURL(arguments: ["Workbench", "--state-dir", symlinkToFormal.appendingPathComponent("uncreated/child").path], environment: [:], formalSupportDir: formal, isXCTest: false))
         XCTAssertNil(UsageSnapshotWriter.defaultFileURL(arguments: ["Workbench", "--state-dir", symlinkToFormalSub.path + "/.."], environment: [:], formalSupportDir: formal, isXCTest: false))
-        // 真實 Edition.supportDir 預設參數同樣拒寫（不讀寫磁碟，只驗證回傳 nil）
-        XCTAssertNil(UsageSnapshotWriter.defaultFileURL(arguments: ["Workbench", "--state-dir", Edition.supportDir.path], environment: [:], isXCTest: false))
+        // 真實 Edition.formalSupportDir 預設參數同樣拒寫（不讀寫磁碟，只驗證回傳 nil）
+        XCTAssertNil(UsageSnapshotWriter.defaultFileURL(arguments: ["Workbench", "--state-dir", Edition.formalSupportDir.path], environment: [:], isXCTest: false))
 
         // 帶 --state-dir 卻缺值／空字串／接另一個 --flag：一律回 nil，絕不退回正式路徑
         XCTAssertNil(UsageSnapshotWriter.defaultFileURL(arguments: ["Workbench", "--state-dir"], environment: [:], formalSupportDir: formal, isXCTest: false))
@@ -907,6 +905,68 @@ final class UsageSnapshotTests: XCTestCase {
             let agyTotal = try XCTUnwrap(pools.first { ($0["id"] as? String) == "agy-total" })
             XCTAssertEqual(agyTotal["status"] as? String, "no_data")
             XCTAssertTrue((agyTotal["rows"] as? [[String: Any]])?.isEmpty == true)
+        }
+
+        // 子情境 3：historyStatus == .corrupt（Syrtis 讀不到）→ agy-total.excluded 寫 syrtis_unreadable（與上面 .stale 的 syrtis_stale 區分）
+        do {
+            let (defaults, _) = makeIsolatedDefaults()
+            let monitor = UsageMonitor.makeForUnitTest()
+            monitor.agySwapMode = true
+            monitor.syrtisReadResult = SyrtisReadResult(
+                enabled: true,
+                historyStatus: .corrupt,
+                matchStateFile: nil,
+                accountResults: [:],
+                conflictAccounts: [],
+                historyMtime: nil
+            )
+            monitor.agySwapAccounts = [
+                AgySwapAccountDisplay(
+                    name: "acct-a",
+                    isActive: true,
+                    state: .live,
+                    readAt: recent,
+                    ageText: "剛剛",
+                    buckets: [UsageBucket(label: "Gemini 每週", used: 20, resets: "", resetAt: resetAt)],
+                    source: "mac",
+                    loginInvalid: false
+                ),
+                AgySwapAccountDisplay(
+                    name: "acct-b",
+                    isActive: false,
+                    state: .never,
+                    readAt: nil,
+                    ageText: "還沒讀過",
+                    buckets: [],
+                    source: nil,
+                    loginInvalid: false
+                ),
+                AgySwapAccountDisplay(
+                    name: "acct-inv",
+                    isActive: false,
+                    state: .invalid,
+                    readAt: nil,
+                    ageText: "登入失效",
+                    buckets: [],
+                    source: nil,
+                    loginInvalid: true
+                ),
+            ]
+            monitor.setReadMetadataForTest(agyReadAt: recent)
+
+            let snap = UsageSnapshotWriter.buildPayload(monitor: monitor, defaults: defaults, appVersion: "00.08.10", now: now)
+            let pools = try XCTUnwrap(snap["pools"] as? [[String: Any]])
+            let agyAccounts = try XCTUnwrap(pools.first { ($0["id"] as? String) == "agy-accounts" })
+            XCTAssertEqual(agyAccounts["syrtis_stale"] as? Bool, true)
+
+            let agyTotal = try XCTUnwrap(pools.first { ($0["id"] as? String) == "agy-total" })
+            XCTAssertEqual(agyTotal["status"] as? String, "ok")
+            let excluded = try XCTUnwrap(agyTotal["excluded"] as? [[String: Any]])
+            let reasonByName = Dictionary(uniqueKeysWithValues: excluded.compactMap { item -> (String, String)? in
+                guard let name = item["name"] as? String, let reason = item["reason"] as? String else { return nil }
+                return (name, reason)
+            })
+            XCTAssertEqual(reasonByName, ["acct-b": "syrtis_unreadable", "acct-inv": "invalid"])
         }
     }
 
@@ -1993,8 +2053,8 @@ final class UsageSnapshotTests: XCTestCase {
             )
         }
 
-        // 4) ~ 展開＋大小寫變體對照真實 Edition.supportDir（純字串判斷，不讀寫磁碟）
-        let lowerFormalName = Edition.supportDir.lastPathComponent.lowercased()
+        // 4) ~ 展開＋大小寫變體對照真實 Edition.formalSupportDir（純字串判斷，不讀寫磁碟）
+        let lowerFormalName = Edition.formalSupportDir.lastPathComponent.lowercased()
         let tildeLowerFormal = "~/Library/Application Support/\(lowerFormalName)"
         XCTAssertNil(
             UsageSnapshotWriter.defaultFileURL(
