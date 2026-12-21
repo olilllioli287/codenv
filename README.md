@@ -2,13 +2,13 @@
 
 English · [繁體中文](README.zh-TW.md)
 
-Open five Claude Code terminal tabs, and an hour later it’s hard to tell which one is still working, which one is waiting on you, or how much quota you have left. **codenv** is a native macOS app that brings them into one window: every chat is a real Claude Code conversation, and you can split panes side by side like a terminal.
+Open five Claude Code terminal tabs, and an hour later it’s hard to tell which one is still working, which one is waiting on you, or how much quota you have left. **codenv** is a native macOS app built around a “commander” for each project: you talk to one commander, and it opens chats, hands out work, and collects the results, while the right panel shows what every chat is doing and how much quota it has used. Every chat is a real Claude Code conversation, and you can still split panes side by side like a terminal when you need to.
 
 > codenv is a personal project and is not affiliated with Anthropic, OpenAI, GitHub, or Google.
 
-<img src="docs/img/commander-layout.png" alt="codenv commander layout: switch projects on the left, split chats in the middle, see every chat in the right panel" width="100%">
+<img src="docs/img/commander-layout.png" alt="codenv commander layout: switch projects on the left, the commander chat in the middle, every chat under it in the right panel" width="100%">
 
-<img src="docs/img/relation-graph.png" alt="Relationship graph in the right panel" width="340">
+<img src="docs/img/relation-graph.png" alt="F6 relationship graph: the commander in the middle, with its areas and chats around it" width="100%">
 
 ## What it solves
 

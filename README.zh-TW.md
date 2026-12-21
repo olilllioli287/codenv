@@ -2,13 +2,13 @@
 
 [English](README.md) · 繁體中文
 
-同時開五個 Claude Code 終端機分頁，過一小時往往就亂成一團——哪個正在跑、哪個卡在等你回答、額度還剩多少，完全看不出來。**codenv** 是一款 macOS 原生 App，把這些工作流收進同一個視窗：每個聊天室都是貨真價實的 Claude Code 對話，同時保留終端機般彈性的分格並排操作。
+同時開五個 Claude Code 終端機分頁，過一小時往往就亂成一團——哪個正在跑、哪個卡在等你回答、額度還剩多少，完全看不出來。**codenv** 是一款 macOS 原生 App，用「總指揮」管理一整個專案：你只要跟總指揮對話，它會替你開聊天室、派工、收回結果；右欄隨時看得到每個聊天室在做什麼、用了多少額度。每個聊天室都是貨真價實的 Claude Code 對話，需要時也能像終端機一樣分格並排。
 
 > **免責聲明**：codenv 為個人開發專案，與 Anthropic、OpenAI、GitHub、Google 皆無任何關聯。
 
-<img src="docs/img/commander-layout.png" alt="codenv 總指揮版面：左欄切換專案，中間分格聊天室，右欄看全部聊天室" width="100%">
+<img src="docs/img/commander-layout.png" alt="codenv 總指揮版面：左欄切換專案，中間是總指揮聊天室，右欄看底下全部聊天室" width="100%">
 
-<img src="docs/img/relation-graph.png" alt="右欄的關聯圖" width="340">
+<img src="docs/img/relation-graph.png" alt="F6 關聯圖：總指揮在中間，底下各區與聊天室圍成一圈" width="100%">
 
 ## 它解決什麼
 
