@@ -1224,7 +1224,9 @@ final class UsageMonitor: ObservableObject {
     private var testColabSnapshot: ColabSnapshot? = nil
 
     private convenience init() {
-        self.init(startMonitoring: !ClaudeEnvironment.testing)
+        // 只有單元測試（XCTest 的 unitRoot）不啟動監控；帶 --state-dir 的隔離實例要照常監控與刷新，
+        // 否則 F12／agy-swap 用量探針（C494、C499 等）在隔離實例永遠等不到刷新（12/16 f28a967b 誤把兩者一起擋掉）。
+        self.init(startMonitoring: ClaudeTestRoots.unitRoot == nil)
     }
 
     static func makeForUnitTest() -> UsageMonitor {
@@ -1708,7 +1710,7 @@ final class UsageMonitor: ObservableObject {
     }
 
     func refresh(includeExtraKeys: Bool = true) {
-        guard !ClaudeEnvironment.testing else { return }
+        guard ClaudeTestRoots.unitRoot == nil else { return }   // 單元測試不真的刷新；隔離實例（--state-dir）照常走假資料／測試路徑
         guard !loading else { return }
         if includeExtraKeys { refreshExtraKeyPools() }
         lastCoreAttemptAt = Date()

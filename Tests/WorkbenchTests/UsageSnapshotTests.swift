@@ -1198,6 +1198,29 @@ final class UsageSnapshotTests: XCTestCase {
         XCTAssertNotNil(loadedPools.first { ($0["id"] as? String) == "opencode" })
     }
 
+    /// Qwen 卡停用：快照裡的 qwen 池不可被誤標成錯誤（Codex 補審：要驗實際輸出的快照）。
+    func testDisabledQwenCardWritesNoErrorCodeToSnapshot() throws {
+        let monitor = UsageMonitor.makeForUnitTest()
+        let card = try XCTUnwrap(ExtraKeyPools.qwenPool(ExtraKeySources.fake([:])))
+        XCTAssertEqual(card.source, "已停用")
+        monitor.setExtraLoadedAtForTest(Date())
+        monitor.setExtraPoolsForTest(remote: [], local: [card])
+        let payload = UsageSnapshotWriter.buildPayload(monitor: monitor, now: Date())
+        let pools = try XCTUnwrap(payload["pools"] as? [[String: Any]])
+        let qwen = try XCTUnwrap(pools.first { ($0["id"] as? String) == "qwen" }, "快照應仍有 qwen 池")
+        XCTAssertNil(qwen["error_code"], "已停用不是錯誤：\(qwen)")
+    }
+
+    /// 單元測試（unitRoot != nil）的用量監控不真的刷新：不啟動額外池背景讀取（Codex 補審：守衛放寬後仍要有回歸驗證）。
+    func testUnitTestMonitorRefreshStaysInert() {
+        let monitor = UsageMonitor.makeForUnitTest()
+        monitor.refresh()
+        monitor.refresh(includeExtraKeys: true)
+        XCTAssertFalse(monitor.isExtraRefreshInFlight)
+        XCTAssertNil(monitor.extraLoadedAt)
+        XCTAssertFalse(monitor.loading)
+    }
+
     func testAllSourceMappingCases() {
         XCTAssertEqual(UsageSnapshotWriter.mapExtraPoolSource("鑰匙圈"), "keychain")
         XCTAssertEqual(UsageSnapshotWriter.mapExtraPoolSource("DeepSeek 官方 API"), "official-api")
@@ -1488,7 +1511,12 @@ final class UsageSnapshotTests: XCTestCase {
             return (id, p)
         })
         XCTAssertEqual((byID["deepseek"]?["metrics"] as? [String: Any])?["balances"] is [[String: Any]], true)
-        XCTAssertEqual((byID["qwen"]?["metrics"] as? [String: Any])?["spent_usd"] as? Double, 1.5)
+        XCTAssertEqual(byID["qwen"]?["status"] as? String, "no_data")
+        XCTAssertNil(byID["qwen"]?["error_code"])
+        let qwenMetrics = try XCTUnwrap(byID["qwen"]?["metrics"] as? [String: Any])
+        XCTAssertNil(qwenMetrics["spent_usd"])
+        XCTAssertNil(qwenMetrics["cap_usd"])
+        XCTAssertNil(qwenMetrics["call_count"])
         XCTAssertEqual((byID["groq"]?["metrics"] as? [String: Any])?["remaining_tpm"] as? Int, 5500)
         XCTAssertEqual((byID["nvidia"]?["metrics"] as? [String: Any])?["calls_today"] as? Int, 6)
         XCTAssertEqual((byID["ai-studio"]?["metrics"] as? [String: Any])?["last_429_metric"] as? String, "TPM")

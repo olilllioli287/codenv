@@ -255,6 +255,19 @@ final class Prefs: ObservableObject {
     @Published var customCode: [String: String] { didSet { d.set(customCode, forKey: "customCode") } }
     /// 聊天內容字型：terminal／system 保留舊設定；interface 跟著介面字型。
     @Published var chatFont: String { didSet { d.set(chatFont, forKey: "chatFont") } }
+    static let chatContentWidthKey = "chatContentWidth"
+    static let defaultChatContentWidth = 800
+    static let chatContentWidthFullWidth = 0
+    static let chatContentWidthRange = 640...1600
+    static let chatContentWidthStep = 20
+    /// 聊天內容最大寬度（px）：640…1600（步進 20），0 表示滿版（無上限）；預設 800。切換即時生效。
+    @Published var chatContentWidth: Int {
+        didSet {
+            let valid = Self.normalizedChatContentWidth(chatContentWidth)
+            if chatContentWidth != valid { chatContentWidth = valid }
+            d.set(valid, forKey: Self.chatContentWidthKey)
+        }
+    }
     /// 介面字型的 PostScript 名稱；空白或字型不存在時使用系統字型。
     @Published var interfaceFont: String { didSet { d.set(interfaceFont, forKey: "interfaceFont") } }
     /// 自動加入正在 tmux／iTerm 裡進行的對話（跟匯入視窗裡的同一個開關）
@@ -332,6 +345,53 @@ final class Prefs: ObservableObject {
         Self.boolPref(d, showThinkingKey) ?? false
     }
 
+    /// 驗證並清洗聊天內容寬度（px）：
+    /// - 0（或 "0"）表示滿版；
+    /// - 640…1600 原樣保留（浮點數四捨五入）；
+    /// - 0 以外的小於 640 正數夾到 640（絕不誤判為滿版 0）；
+    /// - 大於 1600 夾到 1600；
+    /// - nil、負數、布林、NaN／Infinity、非數字字串與其他型別一律退回預設 800。
+    static func normalizedChatContentWidth(from raw: Any?) -> Int {
+        guard let raw else { return defaultChatContentWidth }
+        if type(of: raw) == Bool.self { return defaultChatContentWidth }
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return defaultChatContentWidth }
+            let value = num.doubleValue
+            guard value.isFinite else { return defaultChatContentWidth }
+            if value == 0 {
+                return value.sign == .minus ? defaultChatContentWidth : chatContentWidthFullWidth
+            }
+            if value < 0 { return defaultChatContentWidth }
+            if value < Double(chatContentWidthRange.lowerBound) { return chatContentWidthRange.lowerBound }
+            if value > Double(chatContentWidthRange.upperBound) { return chatContentWidthRange.upperBound }
+            return Int(value.rounded())
+        }
+        if let i = raw as? Int {
+            return normalizedChatContentWidth(i)
+        }
+        if let s = raw as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("-") { return defaultChatContentWidth }
+            if let i = Int(trimmed) {
+                return normalizedChatContentWidth(i)
+            }
+            return defaultChatContentWidth
+        }
+        return defaultChatContentWidth
+    }
+
+    static func normalizedChatContentWidth(_ value: Int) -> Int {
+        if value == chatContentWidthFullWidth { return chatContentWidthFullWidth }
+        if value < 0 { return defaultChatContentWidth }
+        if value < chatContentWidthRange.lowerBound { return chatContentWidthRange.lowerBound }
+        if value > chatContentWidthRange.upperBound { return chatContentWidthRange.upperBound }
+        return value
+    }
+
+    static func initialChatContentWidth(defaults d: UserDefaults) -> Int {
+        normalizedChatContentWidth(from: d.object(forKey: chatContentWidthKey))
+    }
+
     private init() {
         // 舊版用同一個鍵記 home／codelab；這些舊值視為尚未選過側欄模式
         // 公版沒有私人的九個總指揮：預設用一般的樹狀側欄（使用者自己切到總指揮模式才會有）
@@ -399,6 +459,7 @@ final class Prefs: ObservableObject {
         agyEnabled = agy
         Self.syncAgyMarker(agy)
         chatFont = d.string(forKey: "chatFont") ?? "interface"
+        chatContentWidth = Self.initialChatContentWidth(defaults: d)
         let storedInterfaceFont = d.string(forKey: "interfaceFont")
         let initialInterfaceFont: String
         if storedInterfaceFont == InterfaceFont.legacyDefaultPostScriptName {

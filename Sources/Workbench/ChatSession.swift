@@ -1239,7 +1239,7 @@ final class ChatSession {
             case .success(let s):
                 wrap = s.prefix
                 env.merge(s.env) { $1 }
-                // 沙盒讀不到 AI 工作台資料夾，也就拿不到正式 token：發一把只屬於這段聊天室的 token（程序結束作廢），身分由伺服器綁定
+                // 沙盒讀不到 codenv 資料夾，也就拿不到正式 token：發一把只屬於這段聊天室的 token（程序結束作廢），身分由伺服器綁定
                 if let t = conversationTag, UUID(uuidString: t) != nil,
                    let tok = BrowserServer.shared.issueScopedToken(conv: t), !BrowserServer.shared.socketPath.isEmpty {
                     env["CODENV_SCOPED_TOKEN"] = tok

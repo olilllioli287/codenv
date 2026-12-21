@@ -25,7 +25,7 @@ enum ModelCarry {
         }
     }
 
-    /// 全文放哪：Application Support/AI 工作台/carry（不放專案資料夾，免得弄髒使用者的 repo）；測試 App 放 --state-dir 裡
+    /// 全文放哪：Application Support/<資料夾>/carry（不放專案資料夾，免得弄髒使用者的 repo）；測試 App 放 --state-dir 裡
     static let dir: URL = {
         let a = CommandLine.arguments
         if let i = a.firstIndex(of: "--state-dir"), i + 1 < a.count {
@@ -148,7 +148,7 @@ enum ModelCarry {
         return (try? doc.write(to: f, atomically: true, encoding: .utf8)) != nil
     }
 
-    /// 不是 Claude 的紀錄：看放在哪個資料夾（AI 工作台/agy、codex…）
+    /// 不是 Claude 的紀錄：看放在哪個資料夾（<資料夾>/agy、codex…）
     static func family(_ url: URL) -> String {
         ["agy": "Gemini", "codex": "Codex", "copilot": "Copilot", "local": "本機模型", "apple": "Apple 模型"][url.deletingLastPathComponent().lastPathComponent] ?? "前一個模型"
     }

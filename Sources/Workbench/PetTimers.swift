@@ -230,21 +230,24 @@ final class PetTimers: ObservableObject {
 
 struct PetTimersView: View {
     @ObservedObject var timers = PetTimers.shared
+    var defaults: UserDefaults = appDefaults
     static let rowH: CGFloat = 20
 
     var body: some View {
-        GeometryReader { geo in
-            let _ = timers.tick
-            let items = timers.model.items()
-            let visibleHeight = max(geo.size.height, CGFloat(items.count) * Self.rowH)
-            VStack(alignment: .leading, spacing: 0) {
-                Spacer(minLength: 0)
-                // 由下往上：最早開始的在最下面
-                ForEach(Array(items.reversed()), id: \.id) { row($0) }
+        if PetTimersHost.showsInSlot(defaults: defaults) {
+            GeometryReader { geo in
+                let _ = timers.tick
+                let items = timers.model.items()
+                let visibleHeight = max(geo.size.height, CGFloat(items.count) * Self.rowH)
+                VStack(alignment: .leading, spacing: 0) {
+                    Spacer(minLength: 0)
+                    // 由下往上：最早開始的在最下面
+                    ForEach(Array(items.reversed()), id: \.id) { row($0) }
+                }
+                .frame(maxWidth: .infinity, minHeight: visibleHeight, maxHeight: visibleHeight, alignment: .bottomLeading)
             }
-            .frame(maxWidth: .infinity, minHeight: visibleHeight, maxHeight: visibleHeight, alignment: .bottomLeading)
+            .padding(.leading, 8).padding(.bottom, 4)
         }
-        .padding(.leading, 8).padding(.bottom, 4)
     }
 
     private func row(_ it: TimerItem) -> some View {
@@ -274,39 +277,57 @@ struct PetTimersView: View {
 private extension JSONDecoder { static var progressHistory: JSONDecoder { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d } }
 private extension JSONEncoder { static var progressHistory: JSONEncoder { let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.prettyPrinted, .sortedKeys]; return e } }
 
-/// 放在 PetSlotView 左半；沒任務時整塊不吃滑鼠、不畫
+/// 放在 PetSlotView 左半；沒任務或 `petTimersInSlot` 關閉時整塊不吃滑鼠、不畫
 final class PetTimersHost: NSHostingView<PetTimersView> {
+    /// UserDefaults 旗標鍵名：是否在右欄桌寵空位顯示進度列（預設 false＝隱藏；只讀不寫入使用者偏好）
+    static let inSlotDefaultsKey = "petTimersInSlot"
+    /// 集中讀取 `petTimersInSlot` 旗標（預設 false＝隱藏；可注入 UserDefaults 供測試隔離）
+    static func showsInSlot(defaults: UserDefaults = appDefaults) -> Bool {
+        defaults.bool(forKey: inSlotDefaultsKey)
+    }
+
+    private let defaults: UserDefaults
     private var timerObservation: AnyCancellable?
     private var minimumHeight: CGFloat = 0
     /// 進度列的高度變了（任務增減）：桌寵空位關掉時，右欄上半要跟著讓出這塊（見 WindowHost.timersReserve）
     var onHeightChange: (() -> Void)?
     /// 桌寵空位關掉（高度 0）時，進度列自己撐出來要多高：右欄上半得讓出這塊，不然會蓋住最下面的 Ports 列
-    static func neededHeight(parentHeight: CGFloat) -> CGFloat {
-        neededHeight(taskCount: PetTimers.shared.model.tasks.count, parentHeight: parentHeight)
+    static func neededHeight(parentHeight: CGFloat, defaults: UserDefaults = appDefaults) -> CGFloat {
+        neededHeight(parentHeight: parentHeight, showsInSlot: showsInSlot(defaults: defaults))
     }
-    /// 沒任務時 0；有任務時一列一列加上邊距。WindowHost.timersReserve 與 resizeForTasks 必須共用這條算式：
-    /// 兩邊在「沒任務」時算出不同高度，會互相呼叫 layoutPetSlot／resizeForTasks 無限遞迴（00.08.10／00.08.11 啟動當機）
-    static func neededHeight(taskCount n: Int, parentHeight: CGFloat) -> CGFloat {
-        n == 0 ? 0 : min(parentHeight, CGFloat(n) * PetTimersView.rowH + 10)
+    static func neededHeight(parentHeight: CGFloat, showsInSlot: Bool) -> CGFloat {
+        neededHeight(taskCount: PetTimers.shared.model.tasks.count, parentHeight: parentHeight, showsInSlot: showsInSlot)
     }
-    /// layoutPetSlot 設的 frame 高度：空位關著（slotH == 0）時是進度列撐出的高度，否則至少 timerBase
-    static func layoutHeight(taskCount n: Int, timerBase: CGFloat, slotH: CGFloat, parentHeight: CGFloat) -> CGFloat {
-        max(timerBase, slotH == 0 ? neededHeight(taskCount: n, parentHeight: parentHeight) : 0)
+    /// 隱藏（`showsInSlot == false`）或沒任務時 0；顯示且有任務時一列一列加上邊距。WindowHost.timersReserve 與 resizeForTasks 必須共用這條算式：
+    /// 兩邊在「沒任務」或「隱藏」時算出不同高度，會互相呼叫 layoutPetSlot／resizeForTasks 無限遞迴（00.08.10／00.08.11 啟動當機）
+    static func neededHeight(taskCount n: Int, parentHeight: CGFloat, showsInSlot: Bool = showsInSlot()) -> CGFloat {
+        guard showsInSlot, n > 0 else { return 0 }
+        return min(parentHeight, CGFloat(n) * PetTimersView.rowH + 10)
     }
-    /// resizeForTasks 想要的高度：不小於 minimumHeight，也不超過父視圖
-    static func wantedHeight(taskCount n: Int, minimumHeight: CGFloat, parentHeight: CGFloat) -> CGFloat {
-        min(parentHeight, max(minimumHeight, neededHeight(taskCount: n, parentHeight: parentHeight)))
+    /// layoutPetSlot 設的 frame 高度：空位關著（slotH == 0）時是進度列撐出的高度，否則至少 timerBase（隱藏時與 0 任務完全相同）
+    static func layoutHeight(taskCount n: Int, timerBase: CGFloat, slotH: CGFloat, parentHeight: CGFloat, showsInSlot: Bool = showsInSlot()) -> CGFloat {
+        max(timerBase, slotH == 0 ? neededHeight(taskCount: n, parentHeight: parentHeight, showsInSlot: showsInSlot) : 0)
+    }
+    /// resizeForTasks 想要的高度：不小於 minimumHeight，也不超過父視圖（隱藏時與 0 任務完全相同）
+    static func wantedHeight(taskCount n: Int, minimumHeight: CGFloat, parentHeight: CGFloat, showsInSlot: Bool = showsInSlot()) -> CGFloat {
+        min(parentHeight, max(minimumHeight, neededHeight(taskCount: n, parentHeight: parentHeight, showsInSlot: showsInSlot)))
     }
     required init(rootView: PetTimersView) {
+        self.defaults = rootView.defaults
         super.init(rootView: rootView)
+        isHidden = !Self.showsInSlot(defaults: defaults)
         timerObservation = PetTimers.shared.$tick.receive(on: RunLoop.main).sink { [weak self] _ in self?.resizeForTasks() }
     }
     @MainActor required dynamic init?(coder: NSCoder) { fatalError() }
-    override func hitTest(_ point: NSPoint) -> NSView? { PetTimers.shared.isEmpty ? nil : super.hitTest(point) }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        (!Self.showsInSlot(defaults: defaults) || PetTimers.shared.isEmpty) ? nil : super.hitTest(point)
+    }
     func setMinimumHeight(_ height: CGFloat) { minimumHeight = height; resizeForTasks() }
     private func resizeForTasks() {
+        let visible = Self.showsInSlot(defaults: defaults)
+        isHidden = !visible
         guard let parent = superview else { return }
-        let wanted = Self.wantedHeight(taskCount: PetTimers.shared.model.tasks.count, minimumHeight: minimumHeight, parentHeight: parent.bounds.height)
+        let wanted = Self.wantedHeight(taskCount: PetTimers.shared.model.tasks.count, minimumHeight: minimumHeight, parentHeight: parent.bounds.height, showsInSlot: visible)
         guard abs(frame.height - wanted) > 0.5 else { return }
         frame.size.height = wanted
         onHeightChange?()

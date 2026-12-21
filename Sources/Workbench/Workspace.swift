@@ -685,7 +685,7 @@ extension Workspace {
         return L("\(title)：Claude 回答中")
     }
 
-    /// 這段對話現在用的不是 Claude：把它用過的非 Claude 紀錄整理成 AI 工作台/transcripts/<聊天室名稱>.md
+    /// 這段對話現在用的不是 Claude：把它用過的非 Claude 紀錄整理成 <資料夾>/transcripts/<聊天室名稱>.md
     func updateTranscript(_ id: UUID, done: ((URL?) -> Void)? = nil) {
         guard let p = panes[id] as? ChatPane, let c = store.conversation(id) else { done?(nil); return }
         let s = p.session

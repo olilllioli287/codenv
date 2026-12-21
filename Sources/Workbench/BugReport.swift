@@ -583,10 +583,10 @@ enum BugReportStore {
         guard let stateURL = stateDirFromArguments(arguments) else {
             return .success(())
         }
-        if isSymlinkPath(stateURL) || UsageSnapshotWriter.isInsideFormalSupportDir(stateURL.appendingPathComponent("collab.json"), formalSupportDir: formalSupportDir) {
+        if isSymlinkPath(stateURL) || UsageSnapshotWriter.isInsideAnyFormalSupportDir(stateURL.appendingPathComponent("collab.json"), primary: formalSupportDir) {
             return .failure(.writeFailed("測試 --state-dir 為符號連結或指向正式支援目錄，已拒絕寫入"))
         }
-        if UsageSnapshotWriter.isInsideFormalSupportDir(targetFile, formalSupportDir: formalSupportDir) {
+        if UsageSnapshotWriter.isInsideAnyFormalSupportDir(targetFile, primary: formalSupportDir) {
             return .failure(.writeFailed("目標路徑落入正式支援目錄，已拒絕寫入"))
         }
         if !isInsideDirectory(targetFile, root: stateURL) {
@@ -610,7 +610,7 @@ enum BugReportStore {
                !envCollab.isEmpty {
                 let candidate = URL(fileURLWithPath: (envCollab as NSString).expandingTildeInPath)
                 if isInsideDirectory(candidate, root: stateURL),
-                   !UsageSnapshotWriter.isInsideFormalSupportDir(candidate, formalSupportDir: formal) {
+                   !UsageSnapshotWriter.isInsideAnyFormalSupportDir(candidate, primary: formal) {
                     return candidate
                 }
             }
@@ -993,14 +993,14 @@ enum BugReport {
         let fm = FileManager.default
         // 紅線：拒絕 symlink stateDir、拒絕落入正式支援目錄、拒絕把輸出 JSON 寫到 stateDir 之外
         if BugReportStore.isSymlinkPath(stateDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(stateDir.appendingPathComponent("collab.json"), formalSupportDir: Edition.formalSupportDir) {
+            || UsageSnapshotWriter.isInsideAnyFormalSupportDir(stateDir.appendingPathComponent("collab.json"), primary: Edition.formalSupportDir) {
             FileHandle.standardError.write(Data("codenv：--bug-report-probe 拒絕指向正式支援目錄或符號連結的 --state-dir\n".utf8))
             return false
         }
         let outURL = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath)
         if BugReportStore.isSymlinkPath(outURL)
             || !BugReportStore.isInsideDirectory(outURL, root: stateDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(outURL, formalSupportDir: Edition.formalSupportDir) {
+            || UsageSnapshotWriter.isInsideAnyFormalSupportDir(outURL, primary: Edition.formalSupportDir) {
             FileHandle.standardError.write(Data("codenv：--bug-report-probe 輸出路徑必須位於 --state-dir 內且不得為符號連結\n".utf8))
             return false
         }
@@ -1018,7 +1018,7 @@ enum BugReport {
             // 1. 驗證 --state-dir 隔離（使用傳入的模擬 formalSupportDir，全程絕不指到使用者真實正式看板）
             let resolved = BugReportStore.resolvedCollabFile(formalSupportDir: formalSupportDir)
             let insideState = BugReportStore.isInsideDirectory(resolved, root: stateDir)
-            let insideFormal = UsageSnapshotWriter.isInsideFormalSupportDir(resolved, formalSupportDir: formalSupportDir)
+            let insideFormal = UsageSnapshotWriter.isInsideAnyFormalSupportDir(resolved, primary: formalSupportDir)
                 || UsageSnapshotWriter.isInsideFormalSupportDir(resolved, formalSupportDir: Edition.formalSupportDir)
             report["resolvedCollabFile"] = resolved.path
             report["insideStateDir"] = insideState

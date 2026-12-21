@@ -144,6 +144,53 @@ struct ExternalVocabAdapter: VocabSourceAdapter {
         return pid
     }
 
+    // EV_CLEAR 讓 EOF 只喚醒一次。即使孫行程仍持有寫端，也能獨立等到主行程退出。
+    private final class AdapterEvents: Sendable {
+        private let queue: Int32
+
+        init(fd: Int32, pid: pid_t) throws {
+            queue = kqueue()
+            guard queue >= 0 else { throw VocabError.failed }
+            var changes = [
+                kevent(ident: UInt(fd), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD | EV_CLEAR),
+                       fflags: 0, data: 0, udata: nil),
+                kevent(ident: 0, filter: Int16(EVFILT_USER), flags: UInt16(EV_ADD | EV_CLEAR),
+                       fflags: 0, data: 0, udata: nil),
+                kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT),
+                       fflags: NOTE_EXIT, data: 0, udata: nil)
+            ]
+            // 快速退出的子行程可能已無法註冊，接下來的 waitid 仍會取得退出狀態。
+            if kevent(queue, &changes, 3, nil, 0, nil) < 0 && errno != ESRCH {
+                throw VocabError.failed
+            }
+        }
+
+        deinit { close(queue) }
+
+        func wait(until deadline: ContinuousClock.Instant) async throws {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    // 阻塞等待交給 GCD，避免佔用 Swift 並行執行緒。
+                    DispatchQueue.global().async { [self] in
+                        let remaining = max(.zero, ContinuousClock.now.duration(to: deadline)).components
+                        var timeout = timespec(tv_sec: Int(remaining.seconds),
+                                               tv_nsec: Int(remaining.attoseconds / 1_000_000_000))
+                        var event = kevent()
+                        if kevent(queue, nil, 0, &event, 1, &timeout) < 0 && errno != EINTR {
+                            continuation.resume(throwing: VocabError.failed)
+                        } else {
+                            continuation.resume()
+                        }
+                    }
+                }
+            } onCancel: { [self] in
+                var wake = kevent(ident: 0, filter: Int16(EVFILT_USER), flags: 0,
+                                  fflags: UInt32(NOTE_TRIGGER), data: 0, udata: nil)
+                while kevent(queue, &wake, 1, nil, 0, nil) < 0 && errno == EINTR {}
+            }
+        }
+    }
+
     private func run() async throws -> Data {
         let pipe = Pipe()
         let fd = pipe.fileHandleForReading.fileDescriptor
@@ -156,6 +203,8 @@ struct ExternalVocabAdapter: VocabSourceAdapter {
         try pipe.fileHandleForWriting.close()
         var info = siginfo_t()
         let deadline = ContinuousClock.now + .seconds(timeout)
+        let events = try AdapterEvents(fd: fd, pid: pid)
+        defer { withExtendedLifetime(pipe) {} }
         var output = Data()
         var buffer = [UInt8](repeating: 0, count: 65536)
         while true {
@@ -175,7 +224,7 @@ struct ExternalVocabAdapter: VocabSourceAdapter {
             if n < 0 && errno == EINTR { continue }
             if n < 0 && errno != EAGAIN { throw VocabError.failed }
             if info.si_pid == pid { break }
-            try await Task.sleep(for: .milliseconds(5))
+            try await events.wait(until: deadline)
         }
         guard info.si_code == CLD_EXITED else { throw VocabError.failed }
         switch info.si_status {

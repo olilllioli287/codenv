@@ -2,7 +2,7 @@
 
 English · [繁體中文](README.zh-TW.md)
 
-Five Claude Code terminal tabs open at once, and an hour later you can’t tell which one is working, which one is waiting for your answer, or how much quota is left. codenv is a native macOS app that puts them in one window: every chat is a real Claude Code conversation, and you can split panes side by side like a terminal.
+Open five Claude Code terminal tabs, and an hour later it’s hard to tell which one is still working, which one is waiting on you, or how much quota you have left. **codenv** is a native macOS app that brings them into one window: every chat is a real Claude Code conversation, and you can split panes side by side like a terminal.
 
 > codenv is a personal project and is not affiliated with Anthropic, OpenAI, GitHub, or Google.
 
@@ -12,97 +12,110 @@ Five Claude Code terminal tabs open at once, and an hour later you can’t tell 
 
 ## What it solves
 
-- **One “commander” per project**: click to switch in the sidebar; the right panel (Windows / Files / Git / History / Board) shows every chat under that project, with full-text search across past conversations.
-- **Commanders can delegate**: they open chats, rename them, switch models, and message other chats then read the reply (`codenv-todo new / rename / model / send / last …`, built in, no extra install). They can also open Codex or Copilot chats that don’t use your Claude quota (`--engine`).
-- **Usage you can see**: remaining 5-hour and weekly quota for Claude and Codex under the input box and in the sidebar footer, plus a “usage sprint” card that nudges you to spend leftover quota before it resets.
-- **Relationship graph and “areas”**: group chats into nested areas and see how they relate in the right panel or the large F6 graph.
-- **Floating terminal (F5)**: run commands without leaving the chat; closing it keeps the process running.
-- **Light on memory, careful with data**: per-chat MCP full / lite / none, idle chats shut down automatically; drafts, the outbox, and model-switch handoffs are protected, and on failure the old chat is left untouched.
+### Project orchestration and navigation
 
-## Turning on commanders
+- **One “commander” per project**: Switch projects from the sidebar (or cycle with `⌃ Tab` / `⌃ ⇧ Tab`). The right panel (Windows / Files / Git / History / Board) lists every chat under that project and supports full-text search across past conversations.
+- **Commander delegation**: Commanders can open chats, rename them, switch models, message other chats, and read replies using built-in commands (`codenv-todo new / rename / model / send / last …`, no extra install required). They can also launch Codex or Copilot chats (`--engine`) without using your Claude quota. In unattended mode, new chat creation is capped at 10 per hour; any extras go to a pending-decision list.
+- **Relationship graph, “areas,” and timeline**: Group chats into nested areas and view how they relate in the right panel or the full F6 graph. Create a new chat directly by right-clicking in the graph or clicking `＋` in list mode. The right panel’s clock tab shows a message timeline for the current chat—click any tick to jump straight there.
+- **Floating terminal (F5)**: Run commands without leaving your chat; closing the terminal leaves the process running.
 
-The sidebar starts as the classic tree. Go to Settings (⌘ ,) → Appearance (外觀) → Interface → Sidebar (左欄) and choose “Commanders (總指揮)”, then click ＋ next to “Commanders” (or the “New commander” button on the empty state). Fill in a name, pick the groups it covers (or create a new group tied to a folder), and choose a single-project or multi-project type.
+### Quota, accounts, and models
 
-## Open-source projects used and referenced
+- **Visible usage and multi-account Claude**: See remaining 5-hour and weekly quotas for Claude and Codex under the input box and in the sidebar footer, plus a “usage sprint” card that nudges you to spend leftover quota before it resets. Under Settings → “Claude Accounts (Claude 帳號)”, you can assign an account per chat, switch accounts manually (copying the conversation and backing up any existing file with the same name), or enable three per-chat auto-switch toggles (off by default): weekly quota exhausted, 5-hour all-model quota exhausted, or daily weekly usage up by 12 percentage points. When triggered, a chat switches to a backup account and automatically switches back once the original recovers and the chat is idle (click “Continue” to resume after switching). Commanders that hit their 5-hour limit resume automatically after reset, and weekly quota limit states persist across app restarts.
+- **Auto-detected model menus and local external servers**: Codex and agy chats query their CLIs at launch and once a day for available models and reasoning efforts (with a “Re-detect” button under Settings → Chat), marking removed selected models as deprecated instead of silently replacing them. The Local tab detects local OpenAI-compatible servers and supports file reading plus confirmation-gated file writes/edits and command execution, protected by Claude Code `PreToolUse` hooks and `permissions.deny`.
 
-- [Claude Code](https://github.com/anthropics/claude-code): the heart of the app; each chat is a Claude Code conversation.
-- [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm): terminal pane (MIT, stored in `vendor/`; modifications are recorded in `vendor/PATCHES.md`).
-- [marked](https://github.com/markedjs/marked), [highlight.js](https://github.com/highlightjs/highlight.js): Markdown and code highlighting in the chat interface.
-- [Monaco Editor](https://github.com/microsoft/monaco-editor): editor for the coding practice area.
-- [Codex CLI](https://github.com/openai/codex), [GitHub Copilot CLI](https://github.com/github/copilot-cli): optional alternative models.
-- [mlx-lm](https://github.com/ml-explore/mlx-lm), [mlx-vlm](https://github.com/Blaizzy/mlx-vlm): run local models on Mac.
-- [tmux](https://github.com/tmux/tmux): keyboard shortcuts and the “Session → Window → Pane” structure follow tmux conventions.
-- [codenv_old](https://github.com/olilllioli287/codenv_old): predecessor to this app, a work environment assembled with vim and tmux.
-- [claude-code-image-shelf](https://github.com/olilllioli287/claude-code-image-shelf): image annotation tool used for image editing in chats.
+### Workspace, extras, and reliability
+
+- **Chat controls and layout**: `/mcp` shows each MCP server’s status and errors and lets you reconnect individual servers. Chat content width is configurable (640–1600 px or full width; default 800 px) with horizontal scroll shadows for wide tables. Your own messages include a copy button, `⌃ Enter` lets you interject in a working agy chat, a Settings toggle controls thinking commentary (off by default), and held cross-chat messages appear for manual approval or rejection.
+- **Wrap-up countdown**: Next to “present (人在)” in the sidebar, set a countdown before stepping away. Chats receive periodic reminders to wrap up while auto-nudges and auto-resumes pause, and unfinished chats remain listed once time is up until you acknowledge them.
+- **Vocabulary learning area**: Open it from the left icon bar for a chat on the left and flashcards on the right, complete with a deck wall, front/back review, rating keys (`←` `↓` `→`), proficiency prefill, and daily new-card rules. New cards auto-pronounce on the front (can be turned off in Settings), and a sample deck is provided when no external source is available.
+- **Light on memory, careful with data, and tighter security**: Per-chat MCP modes (full / lite / none) and automatic shutdown for idle chats keep overhead low. Chats are not auto-archived by default (can be enabled in Settings, with unarchive and batch-archive commands available). Drafts, the outbox, and model-switch handoffs are protected so a failure leaves the old chat untouched, and the chat web view automatically reloads if its web process crashes. Link handling, sandboxing, and key-overwrite confirmation are tightened, and secret masking in error reports is expanded.
 
 ## Requirements
 
-- macOS 14 or later, Apple Silicon
-- [Claude Code](https://claude.com/claude-code) installed and signed in (you can run `claude` in Terminal)
+- macOS 14 or later (Apple Silicon)
+- A Windows version is in development and coming later
+- [Claude Code](https://claude.com/claude-code) installed and signed in (you should be able to run `claude` in Terminal)
 - Optional: Codex CLI, GitHub Copilot CLI, local MLX models
 
 ## Installation
 
-1. Download `codenv-<version>.dmg` from [Releases](https://github.com/olilllioli287/codenv/releases/latest), then drag codenv into “Applications.”
-2. The app uses a temporary (ad-hoc) signature and is not signed by an Apple Developer. On macOS 15 and later, right-click → “Open” no longer bypasses Gatekeeper. Try to open it once (it will be blocked), then go to “System Settings → Privacy & Security,” scroll down to codenv and click “Open Anyway”; or run `xattr -cr /Applications/codenv.app` in Terminal.
-3. Because it uses a temporary signature, **macOS treats it as a different app each time you install a new version**. Permissions you’ve granted (such as Full Disk Access) may need to be granted again after updating.
+1. Download `codenv-<version>.dmg` from [Releases](https://github.com/olilllioli287/codenv/releases/latest) and drag codenv into “Applications.”
+2. Follow the first-launch steps below to get past macOS Gatekeeper.
 
-## First launch with a temporary signature
+### First launch with a temporary signature
 
-codenv is signed with an ad-hoc (temporary) signature instead of an Apple Developer ID, so macOS blocks it the first time.
+codenv is signed with an ad-hoc (temporary) signature instead of an Apple Developer ID, so macOS blocks it the first time you open it.
 
-1. Drag codenv into “Applications” and open it once. macOS says it cannot verify the app — close that message.
-2. On macOS 15 and later: open “System Settings → Privacy & Security,” scroll down to the codenv message and click “Open Anyway,” then confirm with your password. On macOS 14: right-click (or Control-click) codenv → “Open” → “Open.”
-3. Or, in Terminal: `xattr -cr /Applications/codenv.app`, then open it normally.
-4. Every new version looks like a different app to macOS, so repeat steps 1–3 after each update.
+1. Open codenv from “Applications” once. macOS will block it and say it cannot verify the app—close that message.
+2. **macOS 15 and later** (right-click → “Open” no longer bypasses Gatekeeper): open “System Settings → Privacy & Security,” scroll down to the codenv message, click “Open Anyway,” and confirm with your password. **macOS 14**: right-click (or Control-click) codenv → “Open” → “Open.”
+3. Alternatively, run `xattr -cr /Applications/codenv.app` in Terminal, then open it normally.
+4. Because it uses a temporary signature, **macOS treats each new version as a different app**. Repeat steps 1–3 after every update, and note that permissions you’ve granted (such as Full Disk Access) may need to be granted again.
 
-## Features that need tools or accounts you may not have
+## Turning on commanders
 
-codenv started as one person’s daily tool, so a few features use extras that are not part of the download. Nothing here is required to chat with Claude Code.
-
-| Feature | What it needs | Without it |
-|---|---|---|
-| Multi-account agy usage (reading other signed-in agy accounts, including ones kept in containers) | An `agy-swap` helper and container setup on your own machine | The usage card falls back to the single `agy` account you are signed in with. If `agy` is not installed, agy chats, suggestions and its usage are not available (see the agy section) |
-| Extra usage cards (DeepSeek, Qwen, NVIDIA, AI Studio, Kaggle, Groq…) | Your own API keys saved in the macOS Keychain (Settings) | A card only appears once its key exists; no key, no card. A few cards also read a small helper script in `~/.local/bin` and may show no data if it is missing |
-| Colab status | The official Colab CLI at `~/.local/bin/colab` | No Colab status is shown |
-| Command-line tools (`codenv-todo`, `codenv-browser`…) | Nothing: they are bundled inside the app and work in chats | Settings → “Install command-line tools” only adds optional shortcuts under `~/.local/bin` |
-| Author-only scripts (shared queue locks, review helpers…) | Not part of codenv | codenv never needs them |
-
-## Update reminder
-
-codenv checks GitHub Releases for a new version 30 seconds after launch, then every 24 hours. You can also click “Check for updates (檢查更新)” in settings. It sends a regular request to `api.github.com` without any user data or identifier. You can turn this feature off with “Automatic update checks (自動檢查更新)” in settings. The app won’t replace itself: when a new version is available, it only displays the release notes; clicking the button opens the download page.
-
-## Reporting a problem
-
-“Report a problem… (回報問題…)” is available in settings and the menu. You can email codenvstudio@gmail.com or open a GitHub issue. Error logs are not attached by default; to attach them, select the option yourself. Usernames in file paths are replaced before anything is attached.
-
-## agy (Google Antigravity CLI) — please read before using
-
-Gemini chats, gray next-message suggestions, usage checks, and the Board feature that lets Claude hand work to agy all use codenv to call Google’s `agy`. Google’s official FAQ (<https://antigravity.google/docs/faq/>) says two different things:
-
-1. Using agy’s sign-in to run third-party software (such as Claude Code or OpenCode) violates the Terms of Service and may get your account suspended. codenv does not do this: it never reads or reuses your sign-in; it only calls the official `agy -p`.
-
-   > Using third-party software, tools, or services to access Antigravity is a violation of our Terms of Service … Such actions can result in suspension or termination of your account.
-
-2. `agy -p` is meant for direct scripting and CI. Wrapping agy inside a third-party coding agent or app is “not supported” under consumer plans. The codenv features above fall into this category.
-
-   > Antigravity CLI headless mode (`agy -p`) is intended for direct scripting and CI workflows. Wrapping `agy` inside third-party coding agents or applications, or automating account rotation, is not supported under consumer plans.
-
-This feature is **on by default**. If codenv finds `agy` installed on your Mac, it shows a one-time reminder card (buttons “Got it” and “Go to Settings”) that says what codenv uses agy for, that Google’s consumer plans do not support this use, and where to turn it off. To turn it off at any time: Settings (⌘ ,) → Chat (對話) → agy. Please verify the actual situation yourself in related articles and Google’s latest statements; codenv does not guarantee your account will be safe, you accept the risk, and codenv does not attempt to hide itself.
-
-## Building from source
-
-```bash
-git clone https://github.com/olilllioli287/codenv.git
-cd codenv-public
-./build.sh                                           # build, ad-hoc sign, install to ~/Applications/codenv.app
-CODENV_SIGN_IDENTITY="My Certificate" ./build.sh   # sign with your own certificate (permissions survive rebuilds)
-```
+The sidebar starts in classic tree view. Go to Settings (⌘ ,) → Appearance (外觀) → Interface → Sidebar (左欄) and choose “Commanders (總指揮)”, then click ＋ next to “Commanders” (or the “New commander” button on the empty state). Give it a name, pick the groups it covers (or create a new group tied to a folder), and choose a single-project or multi-project type.
 
 ## Optional helper commands
 
 `codenv-todo` (commander delegation and the shared collaboration board), `codenv-browser` (reads web content from browser panes), and `memory-check` are bundled inside the app, and chats started by codenv already have them on their `PATH`. To use them from your own terminal, open Settings → Data (資料) and click “Install to ~/.local/bin”.
 
+## Features that need extra tools or accounts
+
+codenv started as one person’s daily tool, so a few features rely on extras that aren’t part of the download. None of them are required to chat with Claude Code.
+
+| Feature | What it needs | Without it |
+|---|---|---|
+| Multi-account agy usage (reading other signed-in agy accounts, including ones kept in containers) | An `agy-swap` helper and container setup on your own machine. The author has also released a standalone agy account-switching tool at [agy-account-swap](https://github.com/olilllioli287/agy-account-swap) (use at your own risk; see that repo’s README for details) | The usage card falls back to the single `agy` account you are signed in with. If `agy` is not installed, agy chats, suggestions, and usage are not available (see the agy section) |
+| Extra usage cards (DeepSeek, Qwen, NVIDIA, AI Studio, Kaggle, Groq…) | Your own API keys saved in the macOS Keychain (Settings) | Cards only appear once their keys exist; no key, no card. A few cards also read a small helper script in `~/.local/bin` and may show no data if it is missing |
+| Colab status | The official Colab CLI at `~/.local/bin/colab` | No Colab status is shown |
+| Command-line tools (`codenv-todo`, `codenv-browser`…) | Nothing—they are bundled inside the app and work in chats | Settings → “Install command-line tools” only adds optional shortcuts under `~/.local/bin` |
+| Author-only scripts (shared queue locks, review helpers…) | Not part of codenv | codenv never needs them |
+
+## agy (Google Antigravity CLI) — please read before using
+
+Gemini chats, gray next-message suggestions, usage checks, and the Board feature that lets Claude hand work to agy all work by having codenv call Google’s `agy`. Google’s official FAQ (<https://antigravity.google/docs/faq/>) draws two distinctions:
+
+1. Using agy’s sign-in to run third-party software (such as Claude Code or OpenCode) violates the Terms of Service and may get your account suspended. codenv does not do this: it never reads or reuses your sign-in and only invokes the official `agy -p`.
+
+   > Using third-party software, tools, or services to access Antigravity is a violation of our Terms of Service … Such actions can result in suspension or termination of your account.
+
+2. `agy -p` is intended for direct scripting and CI. Wrapping agy inside a third-party coding agent or app is “not supported” under consumer plans—and the codenv features above fall into that category.
+
+   > Antigravity CLI headless mode (`agy -p`) is intended for direct scripting and CI workflows. Wrapping `agy` inside third-party coding agents or applications, or automating account rotation, is not supported under consumer plans.
+
+This feature is **on by default**. If codenv detects `agy` installed on your Mac, it shows a one-time reminder card (buttons “Got it” and “Go to Settings”) explaining what codenv uses agy for, that Google’s consumer plans do not support this use, and where to turn it off. You can turn it off at any time under Settings (⌘ ,) → Chat (對話) → agy. Please verify the current situation yourself in related articles and Google’s latest statements; codenv does not guarantee your account will remain safe, you accept the risk, and codenv does not attempt to hide itself.
+
+## Update checks
+
+codenv checks GitHub Releases for a new version 30 seconds after launch, then every 24 hours. You can also check manually via “Check for updates (檢查更新)” in Settings. It sends a plain request to `api.github.com` without any user data or identifier, and you can turn it off with “Automatic update checks (自動檢查更新)” in Settings. The app never replaces itself: when a new version is available, it only displays the release notes, and clicking the button opens the download page.
+
+## Reporting a problem
+
+Open “Report a problem… (回報問題…)” in Settings or the menu to email codenvstudio@gmail.com or file a GitHub issue. Error logs are not attached by default—you have to select the option yourself. Before anything is attached, usernames in file paths are replaced, and common sensitive data (such as environment variable / JSON passwords, keys, JWTs, connection strings with credentials, and multi-line private keys) are masked.
+
+## Building from source
+
+```bash
+git clone https://github.com/olilllioli287/codenv.git
+cd codenv
+./build.sh                                           # build, ad-hoc sign, install to ~/Applications/codenv.app
+CODENV_SIGN_IDENTITY="My Certificate" ./build.sh   # sign with your own certificate (permissions survive rebuilds)
+```
+
+## Open-source projects used and referenced
+
+- [Claude Code](https://github.com/anthropics/claude-code): the core of the app; each chat is a Claude Code conversation.
+- [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm): terminal pane (MIT, stored in `vendor/`; modifications are recorded in `vendor/PATCHES.md`).
+- [marked](https://github.com/markedjs/marked), [highlight.js](https://github.com/highlightjs/highlight.js): Markdown rendering and syntax highlighting in the chat interface.
+- [Monaco Editor](https://github.com/microsoft/monaco-editor): editor for the coding practice area.
+- [Codex CLI](https://github.com/openai/codex), [GitHub Copilot CLI](https://github.com/github/copilot-cli): optional alternative models.
+- [mlx-lm](https://github.com/ml-explore/mlx-lm), [mlx-vlm](https://github.com/Blaizzy/mlx-vlm): running local models on Mac.
+- [tmux](https://github.com/tmux/tmux): inspiration for the keyboard shortcuts and the “Session → Window → Pane” structure.
+- [codenv_old](https://github.com/olilllioli287/codenv_old): predecessor to this app, a work environment assembled with vim and tmux.
+- [claude-code-image-shelf](https://github.com/olilllioli287/claude-code-image-shelf): image annotation tool used for image editing in chats.
+
 ## License
 
 MIT (see `LICENSE`). Third-party code in `vendor/` and `Resources/` retains its original license.
+

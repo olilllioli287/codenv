@@ -661,6 +661,7 @@ struct RPWindowsTab: View {
     @ObservedObject private var ports = PortsMonitor.shared
     @ObservedObject private var colab = ColabMonitor.shared
     @ObservedObject private var stuck = CommanderStuck.shared
+    @ObservedObject private var petProgress = PetProgressMirror.shared
     @StateObject private var progress = RunningActivityProgressModel()
     @State private var colabOpen = false
     @State private var archivedOpen = false
@@ -887,10 +888,36 @@ struct RPWindowsTab: View {
 
     // 正在跑（沿用 ActivityBlock）：有任務才展開
     @ViewBuilder private var running: some View {
-        let ids = RunningActivitySummary.visibleChatIDs(store)
-        let aggregated = RunningActivitySummary.aggregatedEntries(store: store)
-        let n = RunningActivitySummary.activeChatCount(ids, store: store) + aggregated.count
-        let open = runOpen ?? (n > 0)
+        let hasSelectedChat = store.selected.flatMap(store.conversation) != nil
+        let ids = hasSelectedChat ? RunningActivitySummary.visibleChatIDs(store) : []
+        let partition = PetProgressStateMachine.partition(
+            tasks: petProgress.tasks,
+            store: store,
+            activity: activity,
+            visibleChatIDs: ids
+        )
+        let rawAggregated = hasSelectedChat ? RunningActivitySummary.aggregatedEntries(store: store) : []
+        let aggregated = PetProgressStateMachine.visibleAggregatedEntries(rawAggregated) { activity.running($0) }
+        let hiddenWatchOnlyChats = RunningPanelHeaderLogic.hiddenWatchOnlyChatCount(
+            visibleChatIDs: ids,
+            isIdle: { (store.status[$0] ?? .idle) == .idle },
+            runningItems: { activity.running($0) },
+            hasAttachedLongTask: { !partition.attachedTasks(for: $0).isEmpty }
+        )
+        let attachedOnlyIdleChats = RunningPanelHeaderLogic.attachedOnlyIdleChatCount(
+            visibleChatIDs: ids,
+            isIdle: { (store.status[$0] ?? .idle) == .idle },
+            runningItems: { activity.running($0) },
+            hasAttachedLongTask: { !partition.attachedTasks(for: $0).isEmpty }
+        )
+        let n = RunningPanelHeaderLogic.totalCount(
+            activeChats: RunningActivitySummary.activeChatCount(ids, store: store),
+            hiddenWatchOnlyChats: hiddenWatchOnlyChats,
+            attachedOnlyIdleChats: attachedOnlyIdleChats,
+            aggregatedCount: aggregated.count,
+            longTaskCount: partition.sectionCount
+        )
+        let open = RunningPanelHeaderLogic.isExpanded(userOverride: runOpen, totalCount: n)
         VStack(alignment: .leading, spacing: 0) {
             Button { runOpen = !open } label: {
                 HStack(spacing: 4) {
@@ -903,7 +930,17 @@ struct RPWindowsTab: View {
             }
             .buttonStyle(.plain)
             if open {
-                ScrollView(.vertical) { ActivityBlock(store: store, progress: progress, aggregated: aggregated).padding(.horizontal, 10).padding(.bottom, 4) }
+                ScrollView(.vertical) {
+                    ActivityBlock(
+                        store: store,
+                        progress: progress,
+                        aggregated: aggregated,
+                        petProgress: petProgress,
+                        partition: partition,
+                        showsLongTasks: true
+                    )
+                        .padding(.horizontal, 10).padding(.bottom, 4)
+                }
                     .frame(maxHeight: .infinity, alignment: .top)
                     .onAppear { progress.refresh(RunningActivitySummary.ownEntries(store: store) + RunningActivitySummary.aggregatedEntries(store: store)) }
                     .onReceive(progressTick) { _ in

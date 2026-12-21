@@ -512,10 +512,51 @@ struct DataPage: View {
     }
 }
 
-/// 外觀頁多的那幾項：介面文字大小、顏色
+/// 外觀頁多的那幾項：介面文字大小、聊天內容寬度、顏色
 struct InterfacePrefs: View {
     @ObservedObject var scale = UIScale.shared
     @ObservedObject var p = Prefs.shared
+    @State private var lastCustomChatWidth: Int = {
+        let w = Prefs.shared.chatContentWidth
+        return w == Prefs.chatContentWidthFullWidth ? Prefs.defaultChatContentWidth : w
+    }()
+
+    private var isChatFullWidth: Bool {
+        p.chatContentWidth == Prefs.chatContentWidthFullWidth
+    }
+
+    private var chatWidthSliderBinding: Binding<Double> {
+        Binding(
+            get: {
+                Double(isChatFullWidth ? lastCustomChatWidth : p.chatContentWidth)
+            },
+            set: { raw in
+                let step = Double(Prefs.chatContentWidthStep)
+                let snapped = Int((raw / step).rounded() * step)
+                let clamped = min(Prefs.chatContentWidthRange.upperBound, max(Prefs.chatContentWidthRange.lowerBound, snapped))
+                lastCustomChatWidth = clamped
+                p.chatContentWidth = clamped
+            }
+        )
+    }
+
+    private var chatFullWidthBinding: Binding<Bool> {
+        Binding(
+            get: { isChatFullWidth },
+            set: { full in
+                if full {
+                    if !isChatFullWidth { lastCustomChatWidth = p.chatContentWidth }
+                    p.chatContentWidth = Prefs.chatContentWidthFullWidth
+                } else {
+                    let restored = lastCustomChatWidth == Prefs.chatContentWidthFullWidth
+                        ? Prefs.defaultChatContentWidth
+                        : lastCustomChatWidth
+                    p.chatContentWidth = Prefs.normalizedChatContentWidth(restored)
+                }
+            }
+        )
+    }
+
     var body: some View {
         Section(L("介面")) {
             Picker(L("左欄"), selection: $p.sidebarMode) {
@@ -535,6 +576,26 @@ struct InterfacePrefs: View {
                 Text(L("跟終端機一樣（字型、粗細、大小）")).tag("terminal")
                 Text(L("系統字型")).tag("system")
             }
+            HStack {
+                Text(L("聊天內容寬度"))
+                Slider(
+                    value: chatWidthSliderBinding,
+                    in: Double(Prefs.chatContentWidthRange.lowerBound)...Double(Prefs.chatContentWidthRange.upperBound),
+                    step: Double(Prefs.chatContentWidthStep)
+                )
+                .disabled(isChatFullWidth)
+                Text(isChatFullWidth ? L("滿版") : "\(p.chatContentWidth) px")
+                    .monospacedDigit()
+                    .frame(minWidth: 68, alignment: .trailing)
+                Toggle(L("滿版"), isOn: chatFullWidthBinding)
+                    .toggleStyle(.checkbox)
+                Button(L("預設")) {
+                    lastCustomChatWidth = Prefs.defaultChatContentWidth
+                    p.chatContentWidth = Prefs.defaultChatContentWidth
+                }
+            }
+            Text(L("寬表格可以調寬；勾選「滿版」會讓內容貼滿聊天格（預設 800 px，已開著的聊天室會立即更新）。"))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Picker(L("語言"), selection: $p.language) {
                 Text(L("跟系統")).tag("system")
                 Text(L("繁體中文")).tag("zh")

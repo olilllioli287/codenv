@@ -237,21 +237,93 @@ final class SessionActivity: ObservableObject {
         var scannedConsumed: Bool = false
     }
 
-    /// 丟到背景跑的 Bash：事件只給描述，指令本身只有 tool_use 看得到；先記下「描述 → 指令」，背景清單出現時拿來判斷有沒有叫外部模型
-    private var backgroundCommands: [UUID: [String: String]] = [:]
+    enum BackgroundCommandEntry: Equatable {
+        case unique(String)
+        /// 同一描述對應過多個不同指令，但所有候選指令皆以 `pet-progress watch` 開頭（例如反覆重啟的 watch）。
+        /// 一旦混入任何非 watch 指令立刻降級為 `.ambiguous`，守住「寧可不隱藏也不誤藏一般工作」。
+        case watchOnlyAmbiguous
+        case ambiguous
+    }
+
+    private static let canonicalWatchCommand = "pet-progress watch"
+
+    /// 丟到背景跑的 Bash：事件只給描述，指令本身只有 tool_use 看得到；先記下「描述 → 指令」，背景清單出現時拿來判斷有沒有叫外部模型與 watch 隱藏。
+    /// 若同一描述對應過不同指令：全部都是 `pet-progress watch` 時維持 `.watchOnlyAmbiguous`（精確命中才可隱藏）；混入任何非 watch 指令則標為 `.ambiguous`（查表回 nil，寧可不隱藏也不誤藏）。
+    private var backgroundCommands: [UUID: [String: BackgroundCommandEntry]] = [:]
     /// Bash tool_use 的 timeout（毫秒已換算為秒）：依提交順序保存，讓同描述的並行背景 Bash 依序配對不互蓋
     private var backgroundTimeouts: [UUID: [BackgroundTimeoutRecord]] = [:]
     /// 子代理：描述 → 它的模型標籤（子代理丟到背景之後，背景清單只剩描述，標籤靠這個找回來）
     private var agentTags: [UUID: [String: String]] = [:]
 
-    /// 背景清單的描述 → 當初的指令：先找同名描述；沒寫描述的指令，背景清單給的是指令開頭（可能截斷、只有第一行），比開頭
-    static func lookupCommand(_ desc: String, in m: [String: String]) -> String? {
-        if let c = m[desc] { return c }
+    static func recordBackgroundCommand(_ command: String, forKey key: String, in map: inout [String: BackgroundCommandEntry]) {
+        guard !key.isEmpty, !command.isEmpty else { return }
+        switch map[key] {
+        case nil:
+            map[key] = .unique(command)
+        case .unique(let existing) where existing == command:
+            break
+        case .unique(let existing):
+            if PetProgressStateMachine.isPetProgressWatchCommand(existing),
+               PetProgressStateMachine.isPetProgressWatchCommand(command) {
+                map[key] = .watchOnlyAmbiguous
+            } else {
+                map[key] = .ambiguous
+            }
+        case .watchOnlyAmbiguous:
+            if !PetProgressStateMachine.isPetProgressWatchCommand(command) {
+                map[key] = .ambiguous
+            }
+        case .ambiguous:
+            break
+        }
+    }
+
+    /// 背景清單的描述 → 當初的指令：先找同名描述；同名描述對應過不同指令時，僅在所有候選皆為 `pet-progress watch` 時回傳代表指令，其餘視為有歧義回傳 nil。
+    /// 沒寫描述的指令，背景清單給的是指令開頭（可能截斷、只有第一行），比對前綴時若命中歧義描述鍵，一律回傳 nil。
+    static func lookupCommand(_ desc: String, in m: [String: BackgroundCommandEntry]) -> String? {
+        if let entry = m[desc] {
+            switch entry {
+            case .unique(let c): return c
+            case .watchOnlyAmbiguous: return canonicalWatchCommand
+            case .ambiguous: return nil
+            }
+        }
         // 換行、連續空白一律當一個空格比（背景清單可能把多行指令攤成一行）
         func flat(_ s: String) -> String { s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
         let head = flat(desc.trimmingCharacters(in: CharacterSet(charactersIn: "…").union(.whitespacesAndNewlines)))
         guard head.count >= 8 else { return nil }
-        return m.values.first { flat($0).hasPrefix(head) }
+        var matched: String?
+        var multipleMatched = false
+        var allMatchedAreWatch = true
+        for (key, entry) in m {
+            switch entry {
+            case .unique(let c):
+                let commandHit = flat(c).hasPrefix(head)
+                guard commandHit || flat(key).hasPrefix(head) else { continue }
+                let isWatch = PetProgressStateMachine.isPetProgressWatchCommand(c)
+                // 只靠「描述鍵」命中的 watch 不能當隱藏依據：按 Ctrl+B 由前景轉背景的工作不會記進對照表，
+                // 若它的描述剛好與先前某個 watch 的描述共用前綴，單靠描述鍵會把它誤判成 watch（寧可不隱藏）
+                if isWatch && !commandHit { continue }
+                if let prev = matched {
+                    if prev != c {
+                        multipleMatched = true
+                        allMatchedAreWatch = allMatchedAreWatch && isWatch
+                    }
+                } else {
+                    matched = c
+                    allMatchedAreWatch = isWatch
+                }
+            case .watchOnlyAmbiguous:
+                // 只剩描述鍵，無法排除共用前綴、由 Ctrl+B 轉背景的非 watch 工作。
+                if flat(key).hasPrefix(head) { return nil }
+            case .ambiguous:
+                if flat(key).hasPrefix(head) { return nil }
+            }
+        }
+        if multipleMatched {
+            return allMatchedAreWatch ? canonicalWatchCommand : nil
+        }
+        return matched
     }
 
     private static func timeoutRecordMatches(_ rec: BackgroundTimeoutRecord, desc: String, command: String?, head: String) -> Bool {
@@ -316,7 +388,7 @@ final class SessionActivity: ObservableObject {
             var tokens = c.split(whereSeparator: { " \t".contains($0) }).map(String.init)
             // 跳過 VAR=值、sudo、time、nohup、exec、env 這些前綴
             while let t = tokens.first, (t.contains("=") && !t.hasPrefix("-") && !t.hasPrefix("/")) || ["sudo", "time", "nohup", "exec", "env", "command"].contains(t) { tokens.removeFirst() }
-            guard let head = tokens.first.map({ ($0 as NSString).lastPathComponent }) else { continue }
+            guard let head = tokens.first.map({ ($0.trimmingCharacters(in: CharacterSet(charactersIn: "'\"")) as NSString).lastPathComponent }) else { continue }
             switch head {
             case "agy", "agyp":
                 if let m = value(after: ["--model", "-m"], in: c) {
@@ -353,11 +425,20 @@ final class SessionActivity: ObservableObject {
                     return name.lowercased().hasPrefix("gemini") ? name : "Gemini " + name
                 }
                 return "Gemini"
-            case "python", "python3", "mlx_lm", "mlx_vlm":
+            case "gdock":
+                return "Gemini 桌面版"
+            case let h where h == "mlx_lm" || h == "mlx_vlm" || ProcessScan.isPythonInterpreter(h):
                 if c.contains("mlx_vlm") || c.contains("mlx_lm") { return L("本機") }
-                // 用 python 起的 muse2api 服務：命令列第一個程式檔就是它才算（grep muse2api 這種只是提到名字的不算）
-                if let script = tokens.dropFirst().first(where: { !$0.hasPrefix("-") }),
+                // 用 python 起的 muse2api 服務：命令列第一個程式檔就是它才算（grep muse2api 這種只是提到名字的不算）。維持原規則，不排除 -c／-m 之後的參數
+                let pyArgs = Array(tokens.dropFirst())
+                if let script = pyArgs.first(where: { !$0.hasPrefix("-") }),
                    ["muse2api", "muse2api.py"].contains((script as NSString).lastPathComponent) { return "Muse" }
+                // gdock（Gemini 桌面版）：同樣看第一個程式檔，但 -c／-m 之後的參數不算腳本（python -m gdock、python -c gdock 只是提到名字）
+                if let i = pyArgs.firstIndex(where: { !$0.hasPrefix("-") }),
+                   !(i > 0 && ["-c", "-m"].contains(pyArgs[i - 1])) {
+                    let scriptName = (pyArgs[i].trimmingCharacters(in: CharacterSet(charactersIn: "'\"")) as NSString).lastPathComponent
+                    if scriptName == "gdock" { return "Gemini 桌面版" }
+                }
                 // 實際的啟動方式（museapi 的說明裡寫的）：.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 18610；Muse 服務固定用 18610 埠
                 if c.contains("uvicorn"), c.range(of: #"--port(?:\s+|=)18610(?:\s|$)"#, options: .regularExpression) != nil { return "Muse" }
             default: break
@@ -520,10 +601,30 @@ final class SessionActivity: ObservableObject {
     /// 每格 claude 的 pid（ChatPane 登記；沒有就不掃）
     private var pidProviders: [UUID: () -> Int32?] = [:]
     /// Claude 主程序結束後仍保留最後的 PID；背景子程序的 CLAUDE_PID 環境變數仍用它來辨認所屬聊天室。
-    private var lastClaudePIDs: [UUID: Int32] = [:]
+    private(set) var lastClaudePIDs: [UUID: Int32] = [:]
     private var scanTimer: Timer?
     private let scanQueue = DispatchQueue(label: "scan-processes", qos: .utility)
     private var scanning = false
+
+    /// 純查詢：依已登記的 `pidProviders` 現值與唯讀的 `lastClaudePIDs` 反查所屬聊天室 ID（不寫入狀態、不建立第二套對照表；對不到回 `nil`）。
+    /// - 查找順序：先檢查所有已登記 `pidProviders` 的即時現值；找不到再唯讀檢查 `lastClaudePIDs`。
+    /// - 同一 PID 同時出現在某聊天室即時現值與另一聊天室歷史值時，即時現值優先。
+    /// - 若某聊天室目前已有不同的即時正值 PID，略過其尚未被 `scanNow` 覆寫的舊 `lastClaudePIDs`。
+    func conversationID(forClaudePID pid: Int32) -> UUID? {
+        guard pid > 0 else { return nil }
+        let registeredIDs = pidProviders.keys.sorted { $0.uuidString < $1.uuidString }
+        var livePIDByChat: [UUID: Int32] = [:]
+        for id in registeredIDs {
+            guard let current = pidProviders[id]?(), current > 0 else { continue }
+            if current == pid { return id }
+            livePIDByChat[id] = current
+        }
+        for id in lastClaudePIDs.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard livePIDByChat[id] == nil, lastClaudePIDs[id] == pid else { continue }
+            return id
+        }
+        return nil
+    }
 
     private var stopHandlers: [UUID: (String) -> Void] = [:]
     func register(_ id: UUID, pid: @escaping () -> Int32?, stopTask: ((String) -> Void)? = nil) {
@@ -546,15 +647,43 @@ final class SessionActivity: ObservableObject {
     }
     static let scanInterval: TimeInterval = 4
 
-    /// 掃一次：沒有任何 claude 在跑就不讀程序表
-    func scanNow() {
-        guard !ClaudeEnvironment.testing else { return }
-        guard !scanning else { return }
+    /// 供 `scanNow` 與單元測試共用：依已登記的 `pidProviders` 更新 `lastClaudePIDs` 並組出本次掃描的 `pid -> 聊天室` 對照。
+    func collectScanOwners() -> [Int32: UUID] {
         var owners: [Int32: UUID] = [:]
         for (id, f) in pidProviders {
             if let p = f() { lastClaudePIDs[id] = p }
             if let p = lastClaudePIDs[id] { owners[p] = id }
         }
+        return owners
+    }
+
+    /// 供 `scanNow` 與單元測試共用：將單次程序掃描結果依既有項目與 timeout 記錄寫入 `scanned`
+    func applyScanResults(_ found: [Int32: [ScannedProcess]], owners: [Int32: UUID]) {
+        var next: [UUID: [RunningItem]] = [:]
+        for (pid, id) in owners where self.pidProviders[id] != nil {   // 掃描途中被取消登記的不寫回
+            let old = Dictionary((self.scanned[id] ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            var recs = self.backgroundTimeouts[id] ?? []
+            let hadRecs = self.backgroundTimeouts[id] != nil
+            let sortedFound = (found[pid] ?? []).sorted {
+                $0.started != $1.started ? $0.started < $1.started : $0.pid < $1.pid
+            }
+            next[id] = sortedFound.map { p in
+                let key = "proc-\(p.pid)-\(Int(p.started.timeIntervalSince1970 * 1_000_000))"
+                if let existing = old[key] { return existing }
+                return RunningItem(id: key, text: p.command, since: p.started, background: true, kind: "bash", pid: p.pid,
+                                   tag: Self.externalModel(in: p.command) ?? (p.command.split(separator: " ").first.map { ($0 as NSString).lastPathComponent }),
+                                   timeoutSeconds: Self.consumeScannedTimeout(p.command, command: p.command, from: &recs))
+            }
+            if hadRecs { self.backgroundTimeouts[id] = recs }
+        }
+        if next != self.scanned { self.scanned = next }
+    }
+
+    /// 掃一次：沒有任何 claude 在跑就不讀程序表
+    func scanNow() {
+        guard !ClaudeEnvironment.testing else { return }
+        guard !scanning else { return }
+        let owners = collectScanOwners()
         guard !owners.isEmpty else {
             if !scanned.isEmpty { scanned = [:] }
             return
@@ -566,24 +695,7 @@ final class SessionActivity: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.scanning = false
-                var next: [UUID: [RunningItem]] = [:]
-                for (pid, id) in owners where self.pidProviders[id] != nil {   // 掃描途中被取消登記的不寫回
-                    let old = Dictionary((self.scanned[id] ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-                    var recs = self.backgroundTimeouts[id] ?? []
-                    let hadRecs = self.backgroundTimeouts[id] != nil
-                    let sortedFound = (found[pid] ?? []).sorted {
-                        $0.started != $1.started ? $0.started < $1.started : $0.pid < $1.pid
-                    }
-                    next[id] = sortedFound.map { p in
-                        let key = "proc-\(p.pid)-\(Int(p.started.timeIntervalSince1970 * 1_000_000))"
-                        if let existing = old[key] { return existing }
-                        return RunningItem(id: key, text: p.command, since: p.started, background: true, kind: "bash", pid: p.pid,
-                                           tag: Self.externalModel(in: p.command) ?? (p.command.split(separator: " ").first.map { ($0 as NSString).lastPathComponent }),
-                                           timeoutSeconds: Self.consumeScannedTimeout(p.command, command: p.command, from: &recs))
-                    }
-                    if hadRecs { self.backgroundTimeouts[id] = recs }
-                }
-                if next != self.scanned { self.scanned = next }
+                self.applyScanResults(found, owners: owners)
             }
         }
     }
@@ -695,7 +807,8 @@ final class SessionActivity: ObservableObject {
                             var m = backgroundCommands[id] ?? [:]
                             if m.count > 100 { m.removeAll() }
                             // 沒寫描述的：背景清單拿指令開頭當描述，先用整段指令當 key，查的時候比開頭（Self.lookupCommand）
-                            m[(input["description"] as? String) ?? command] = command
+                            let descKey = (rawDesc?.isEmpty == false ? rawDesc! : command)
+                            Self.recordBackgroundCommand(command, forKey: descKey, in: &m)
                             backgroundCommands[id] = m
                         }
                         continue
@@ -733,8 +846,9 @@ final class SessionActivity: ObservableObject {
                     guard let tid = t["task_id"] as? String, t["ambient"] as? Bool != true else { return nil }
                     let type = t["task_type"] as? String ?? ""
                     let desc = (t["description"] as? String) ?? type
-                    // 背景指令：用事件給的指令（有的話），不然用先前記下的「描述 → 指令」，最後才用描述本身
-                    let command = (t["command"] as? String) ?? old[tid]?.command ?? Self.lookupCommand(desc, in: backgroundCommands[id] ?? [:]) ?? desc
+                    // 背景指令：用事件給的指令（有的話），不然用先前記下的「描述 → 指令」；僅真正的指令寫入 RunningItem.command
+                    let explicitCommand = (t["command"] as? String) ?? old[tid]?.command ?? Self.lookupCommand(desc, in: backgroundCommands[id] ?? [:])
+                    let command = explicitCommand ?? desc
                     let outputPath = ["output_file", "output_path", "outputFile", "outputPath"]
                         .compactMap { t[$0] as? String }
                         .first { Self.isLocalProgressPath($0, project: directory) }
@@ -758,7 +872,7 @@ final class SessionActivity: ObservableObject {
                                        kind: kind,
                                        tag: type == "local_bash" ? Self.externalModel(in: command) : (type == "local_agent" ? old[tid]?.tag ?? agentTags[id]?[desc] ?? L("同上") : nil),
                                        progressFilePath: outputPath,
-                                       command: kind == "bash" ? command : nil,
+                                       command: kind == "bash" ? explicitCommand : nil,
                                        timeoutSeconds: timeoutSeconds,
                                        timeoutIsDefault: timeoutIsDefault)
                 }
@@ -980,17 +1094,90 @@ struct ActivityBlock: View {
     @ObservedObject var store: Store
     @ObservedObject var activity: SessionActivity
     @ObservedObject var progress: RunningActivityProgressModel
+    @ObservedObject var petProgress: PetProgressMirror
     private let precomputedAggregated: [RunningActivityEntry]?
+    private let precomputedPartition: PetProgressPartition?
+    private let showsLongTasks: Bool
     private let tick = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
 
-    init(store: Store, activity: SessionActivity = .shared, progress: RunningActivityProgressModel = RunningActivityProgressModel(), aggregated: [RunningActivityEntry]? = nil) {
+    init(
+        store: Store,
+        activity: SessionActivity = .shared,
+        progress: RunningActivityProgressModel = RunningActivityProgressModel(),
+        aggregated: [RunningActivityEntry]? = nil,
+        petProgress: PetProgressMirror = .shared,
+        partition: PetProgressPartition? = nil,
+        showsLongTasks: Bool = false
+    ) {
         self.store = store
         self.activity = activity
         self.progress = progress
         self.precomputedAggregated = aggregated
+        self.petProgress = petProgress
+        self.precomputedPartition = partition
+        self.showsLongTasks = showsLongTasks
     }
 
-    var body: some View {
+    /// 依 `showsLongTasks` 決定是否啟用 `pet-progress watch` 隱藏規則：
+    /// 用量欄（`showsLongTasks == false`）無長任務區可替代，不隱藏 `pet-progress watch` 列；僅右欄（`showsLongTasks == true`）啟用隱藏。
+    /// （註：`SessionActivity` 的背景指令歧義防呆屬共用查詢規則，用量欄與右欄皆適用。）
+    static func displayRunningItems(_ items: [RunningItem], showsLongTasks: Bool) -> [RunningItem] {
+        PetProgressStateMachine.visibleRunningItems(items, hideWatch: showsLongTasks)
+    }
+
+    static func displayAggregatedEntries(
+        _ entries: [RunningActivityEntry],
+        showsLongTasks: Bool,
+        runningItemsForConversation: (UUID) -> [RunningItem]
+    ) -> [RunningActivityEntry] {
+        PetProgressStateMachine.visibleAggregatedEntries(
+            entries,
+            hideWatch: showsLongTasks,
+            runningItemsForConversation: runningItemsForConversation
+        )
+    }
+
+    static func liveChatIDs(
+        visibleChatIDs: [UUID],
+        showsLongTasks: Bool,
+        isIdle: (UUID) -> Bool,
+        runningItems: (UUID) -> [RunningItem],
+        attachedLongTasks: (UUID) -> [PetProgressTask] = { _ in [] }
+    ) -> [UUID] {
+        visibleChatIDs.filter { id in
+            !isIdle(id)
+                || !displayRunningItems(runningItems(id), showsLongTasks: showsLongTasks).isEmpty
+                || (showsLongTasks && !attachedLongTasks(id).isEmpty)
+        }
+    }
+
+    private var resolvedPartition: PetProgressPartition {
+        guard showsLongTasks else { return .empty }
+        return precomputedPartition ?? PetProgressStateMachine.partition(
+            tasks: petProgress.tasks,
+            store: store,
+            activity: activity
+        )
+    }
+
+    @ViewBuilder var body: some View {
+        if showsLongTasks {
+            let partition = resolvedPartition
+            VStack(alignment: .leading, spacing: 6) {
+                selectedContent(partition: partition)
+                // 長任務區僅在右欄顯示，獨立於是否已選聊天室與既有 git refresh 週期
+                PetProgressSectionView(
+                    mirror: petProgress,
+                    sectionItems: partition.sectionItems,
+                    topPadding: store.selected.flatMap(store.conversation) == nil ? 6 : 0
+                )
+            }
+        } else {
+            selectedContent(partition: .empty)
+        }
+    }
+
+    @ViewBuilder private func selectedContent(partition: PetProgressPartition) -> some View {
         if let id = store.selected, let c = store.conversation(id) {
             let dir = store.workingDirectory(for: c)
             VStack(alignment: .leading, spacing: 6) {
@@ -1009,13 +1196,30 @@ struct ActivityBlock: View {
                 }
                 // 列這個分頁每一格在跑的，像終端機那樣用樹狀：main（主對話）、shell、agent
                 let ids = RunningActivitySummary.visibleChatIDs(store)
-                let live = ids.filter { (store.status[$0] ?? .idle) != .idle || !activity.running($0).isEmpty }
-                let aggregated = precomputedAggregated ?? RunningActivitySummary.aggregatedEntries(store: store)
+                let live = Self.liveChatIDs(
+                    visibleChatIDs: ids,
+                    showsLongTasks: showsLongTasks,
+                    isIdle: { (store.status[$0] ?? .idle) == .idle },
+                    runningItems: { activity.running($0) },
+                    attachedLongTasks: { partition.attachedTasks(for: $0) }
+                )
+                let rawAggregated = precomputedAggregated ?? RunningActivitySummary.aggregatedEntries(store: store)
+                let aggregated = Self.displayAggregatedEntries(rawAggregated, showsLongTasks: showsLongTasks) {
+                    activity.running($0)
+                }
                 if !live.isEmpty || !aggregated.isEmpty {
                     Text(L("正在跑")).font(InterfaceFont.swiftUIFont(size: 12 * s)).padding(.top, 4)
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        let nowMono = petProgress.monotonicSeconds(forTimelineDate: ctx.date)
                         VStack(alignment: .leading, spacing: 6) {
-                            ForEach(live, id: \.self) { tree($0, now: ctx.date) }
+                            ForEach(live, id: \.self) { chatID in
+                                tree(
+                                    chatID,
+                                    now: ctx.date,
+                                    attachedTasks: showsLongTasks ? partition.attachedTasks(for: chatID) : [],
+                                    nowMono: nowMono
+                                )
+                            }
                             ForEach(Array(aggregated.prefix(12))) { item in
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text("[\(item.chat)] \(item.kind): \(item.label)")
@@ -1053,21 +1257,23 @@ struct ActivityBlock: View {
         return ids.compactMap { store.conversation($0).map { store.workingDirectory(for: $0) } }.filter { seen.insert($0).inserted }
     }
 
-    /// 一格：標題（聊天室名字、用的模型、分支），底下 ├─ └─ 列 main、shell、agent。
+    /// 一格：標題（聊天室名字、用的模型、分支），底下 ├─ └─ 列 main、shell、agent，以及歸屬到這格的長任務子列。
     /// 每個項目最多三行（類型不要截成 sh…）：第一行類型或名字（main、shell、子代理的描述）
     /// 第二行小字：狀態 · 時間，右邊是用的模型（欄位太窄時先保留模型，狀態和時間可以被截）；第三行指令內容（滑鼠停上去看全文）
-    @ViewBuilder private func tree(_ id: UUID, now: Date) -> some View {
+    @ViewBuilder private func tree(_ id: UUID, now: Date, attachedTasks: [PetProgressTask], nowMono: TimeInterval) -> some View {
         let c = store.conversation(id)
         let st = store.status[id] ?? .idle
+        let visibleItems = Self.displayRunningItems(activity.running(id), showsLongTasks: showsLongTasks)
         let items: [(id: String, name: String, status: String, tag: String?, text: String?, since: Date?, item: RunningItem?)] =
             (st == .idle ? [] : [("main", "main", st == .waiting ? L("等你回覆") : L("工作中"), nil, nil, store.busySince[id], nil)])
-            + activity.running(id).map { it in
+            + visibleItems.map { it in
                 let oneLine = it.text.replacingOccurrences(of: "\n", with: " ")
                 // 子代理：描述就是名字（第一行）；指令：第一行 shell，內容放第三行
                 let waitingLabel = st == .idle && it.background ? L("等背景任務：\(it.tag ?? oneLine)") : (it.background ? L("背景") : L("執行中"))
                 return (it.id, it.kind == "agent" ? oneLine : (it.kind == "bash" ? "shell" : it.kind),
                         waitingLabel, it.tag, it.kind == "agent" ? nil : oneLine, it.since, it)
             }
+        let totalRows = items.count + attachedTasks.count
         let backgroundCount = items.filter { $0.item?.background == true }.count
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 6) {
@@ -1081,7 +1287,7 @@ struct ActivityBlock: View {
                 }
             }
             ForEach(Array(items.enumerated()), id: \.element.id) { i, l in
-                let last = i == items.count - 1
+                let last = i == totalRows - 1
                 let pad = last ? "   " : "│  "
                 let isBgShell = BackgroundShellProgress.isBackgroundShell(l.item)
                 let showHalo = BackgroundShellProgress.shouldShowHalo(item: l.item, stopping: activity.stopping)
@@ -1168,6 +1374,48 @@ struct ActivityBlock: View {
                 }
                 }
                 .opacity(l.item.map { activity.stopping.contains($0.id) } == true ? 0.35 : 1)
+            }
+            ForEach(Array(attachedTasks.enumerated()), id: \.element.id) { idx, task in
+                let last = (items.count + idx) == totalRows - 1
+                let pad = last ? "   " : "│  "
+                let snap = PetProgressStateMachine.displaySnapshot(for: task, nowMono: nowMono)
+                VStack(alignment: .leading, spacing: 2.5) {
+                    HStack(alignment: .center, spacing: 0) {
+                        Text(last ? "└─ " : "├─ ")
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        HStack(alignment: .center, spacing: 4) {
+                            if snap.isDone {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 10 * s))
+                                    .foregroundStyle(.green)
+                            }
+                            Text(snap.label)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .help(snap.label)
+                                .layoutPriority(1)
+                            Spacer(minLength: 4)
+                            Text(snap.statusText)
+                                .font(InterfaceFont.swiftUIFont(size: 9.5 * s, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(snap.isOverdue ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    if let ratio = snap.ratio {
+                        HStack(spacing: 0) {
+                            Text(pad)
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                            PetProgressBarView(ratio: ratio, isOverdue: snap.isOverdue, scale: s)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { store.show(id) }
+                .accessibilityIdentifier("petProgressAttachedRow-\(id.uuidString)-\(snap.id)")
             }
         }
     }

@@ -3125,12 +3125,21 @@ final class ChatGraphView: NSView {
 
     /// --dump-graph：節點與位置
     func dump() -> [String: Any] {
+        func cpuMs(since start: UInt64, count: Double = 1) -> Double {
+            let end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            guard start > 0, end > 0, end >= start else { return -1.0 }
+            return Double(end - start) / count / 1_000_000
+        }
+
         let saved = alpha; let savedNodes = nodes; alpha = 0
         let t0 = CACurrentMediaTime()
+        let stepCpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         for _ in 0..<20 { step() }
         let stepMs = (CACurrentMediaTime() - t0) / 20 * 1000
+        let stepCpuMs = cpuMs(since: stepCpuStart, count: 20)
         nodes = savedNodes; alpha = saved
         let d0 = CACurrentMediaTime()
+        let drawCpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         let rep = bitmapImageRepForCachingDisplay(in: bounds)
         if let rep {
             isDumping = true
@@ -3138,6 +3147,7 @@ final class ChatGraphView: NSView {
             isDumping = false
         }
         let drawMs = (CACurrentMediaTime() - d0) * 1000
+        let drawCpuMs = cpuMs(since: drawCpuStart)
         let labelWidthCap = maxNodeLabelWidth
         var minX = CGFloat.infinity, maxX = -CGFloat.infinity, minY = CGFloat.infinity, maxY = -CGFloat.infinity
         for n in nodes {
@@ -3292,6 +3302,7 @@ final class ChatGraphView: NSView {
          "edges": edgesOut,
          "dispatches": assignmentDispatches,
          "hoverCard": hoverCardOut,
+         "stepCpuMs": stepCpuMs, "drawCpuMs": drawCpuMs,
          "downs": dbgDowns, "lastHit": dbgHit, "stepMs": stepMs, "drawMs": drawMs, "scale": scale, "alpha": alpha, "timerRunning": timer != nil, "anyWorking": anyWorking]
         return out
     }

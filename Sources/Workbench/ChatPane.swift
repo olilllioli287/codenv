@@ -1227,7 +1227,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         scaleSink = UIScale.shared.$factor.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.applyScale() }
         // 輸入框下面那行的上下文大小：數字一變（回覆的 usage、壓縮完）就跟著更新
         ctxSink = ContextMonitor.shared.$tokens.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshContext() }
-        // 設定頁換了程式碼顏色、思考區塊顯示或程式碼區 AI 位置：馬上套用
+        // 設定頁換了程式碼顏色、思考區塊顯示、聊天內容寬度或程式碼區 AI 位置：馬上套用
         prefsSink = Prefs.shared.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1312,12 +1312,12 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         let now = Date()
         webCrashTimes = webCrashTimes.filter { now.timeIntervalSince($0) < 60 } + [now]
         guard webCrashTimes.count <= 3 else {
-            NSLog("AI 工作台：聊天網頁 1 分鐘內崩潰超過 3 次，不再自動重載")
+            NSLog("codenv：聊天網頁 1 分鐘內崩潰超過 3 次，不再自動重載")
             ready = false
             showCrashOverlay()      // 網頁已經是白的，提示要用原生元件顯示（lastNotices 要等網頁 ready 才會播，永遠看不到）
             return
         }
-        NSLog("AI 工作台：聊天網頁的 WebContent 程序結束了，重新載入")
+        NSLog("codenv：聊天網頁的 WebContent 程序結束了，重新載入")
         reloadWebAfterCrash(webView)
     }
 
@@ -1726,6 +1726,31 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         layoutSubtreeIfNeeded()
     }
 
+    /// 給 chat.js wb.setTheme 的 contentWidth 欄位：0 表示滿版，其餘為清洗後的 px 數值（640…1600）。
+    static func themeContentWidthValue(for rawWidth: Int) -> Int {
+        Prefs.normalizedChatContentWidth(rawWidth)
+    }
+
+    /// 組裝送進 chat.js wb.setTheme(...) 的基礎主題字典（純函式，供 applyTheme 與測試共用）。
+    static func baseThemePayload(
+        palette pal: Palette,
+        monoFont: NSFont,
+        dark: Bool,
+        showThinking: Bool,
+        contentWidth: Int
+    ) -> [String: Any] {
+        [
+            "fg": pal.fg.hex,
+            "bg": pal.bg.hex,
+            "ansi": pal.ansi.map(\.hex),
+            "monoFont": monoFont.fontName,
+            "monoSize": monoFont.pointSize,
+            "dark": dark,
+            "showThinking": showThinking,
+            "contentWidth": themeContentWidthValue(for: contentWidth),
+        ]
+    }
+
     func applyTheme(_ t: Theme) {
         codeLab?.applyTheme(t)
         theme = t
@@ -1736,9 +1761,13 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         if !pendingHeldPeers.isEmpty { refreshHeldPeerPanel() }
         refreshMode()
         let dark = darkAppearance
-        var obj: [String: Any] = ["fg": pal.fg.hex, "bg": pal.bg.hex, "ansi": pal.ansi.map(\.hex),
-                                  "monoFont": t.font.fontName, "monoSize": t.font.pointSize, "dark": dark,
-                                  "showThinking": Prefs.shared.showThinking]
+        var obj = Self.baseThemePayload(
+            palette: pal,
+            monoFont: t.font,
+            dark: dark,
+            showThinking: Prefs.shared.showThinking,
+            contentWidth: Prefs.shared.chatContentWidth
+        )
         // 對話文字跟終端機一樣：同一個字型、粗細；大小在預設的介面縮放下剛好等於終端機的點數
         let chatFont = Prefs.shared.chatFont
         let termText = chatFont == "terminal"
@@ -3549,7 +3578,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
             if let err {
                 let ns = err as NSError
                 let fn = Self.jsIdentifier(from: code)
-                NSLog("AI 工作台 JS 錯誤：\(fn)（\(ns.domain) \(ns.code)）")      // 不記程式碼本身：裡面有使用者的訊息、模型的回答
+                NSLog("codenv JS 錯誤：\(fn)（\(ns.domain) \(ns.code)）")      // 不記程式碼本身：裡面有使用者的訊息、模型的回答
                 EventLog.log("聊天畫面", "JS 執行錯誤：\(fn)（\(ns.domain) \(ns.code)）")
             }
         }
@@ -4041,7 +4070,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
     private var loadOlderGeneration: UInt64 = 0
     var hasOlderReaderForTest: Bool { older != nil }
     var hasMoreOlderForTest: Bool { older?.hasMore ?? false }
-    private let olderQueue = DispatchQueue(label: "AI 工作台 載入紀錄")
+    private let olderQueue = DispatchQueue(label: "codenv 載入紀錄")
     private var historySeenUserUUIDs = Set<String>()
     private var historySeenQueuedUUIDs = Set<String>()
 
@@ -4137,7 +4166,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
                         guard let self, let web, self.web === web, self.webDocId == docId else { return }
                         if let err {
                             let ns = err as NSError
-                            NSLog("AI 工作台 載入紀錄失敗：\(err.localizedDescription)")
+                            NSLog("codenv 載入紀錄失敗：\(err.localizedDescription)")
                             EventLog.log(L("聊天畫面"), L("載入紀錄失敗（\(ns.domain) \(ns.code)）"))
                         }
                         if more { self.js("wb.moreAbove()") }

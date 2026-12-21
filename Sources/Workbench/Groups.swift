@@ -314,7 +314,7 @@ extension Store {
         do { c = try JSONDecoder().decode(Classification.self, from: try Data(contentsOf: url)) }
         catch {
             let ns = error as NSError
-            NSLog("AI 工作台：分類檔讀不了：%@", "\(error)")
+            NSLog("codenv：分類檔讀不了：%@", "\(error)")
             EventLog.log(L("檔案"), L("classification.json 無法讀取（\(ns.domain) \(ns.code)）"))
             return
         }

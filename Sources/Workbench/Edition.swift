@@ -3,7 +3,7 @@ import Foundation
 /// 公版和私人版的差異，全部由 Info.plist 的 Codenv* 鍵決定（不開兩份程式碼，docs/public-spec.md）。
 /// 私人版的 Info.plist 帶原本的值，行為跟以前一模一樣；公版是匯出腳本（scripts/export-public.sh）把這些鍵改掉或刪掉：
 ///   CodenvEdition       "public"＝公版；沒有這個鍵＝私人版
-///   CodenvDataFolder    Application Support 底下放資料的資料夾名字（公版 codenv；沒有鍵＝AI 工作台）
+///   CodenvDataFolder    Application Support 底下放資料的資料夾名字（由 Info.plist 指定；公版為 codenv；沒有鍵則沿用舊名 AI 工作台）
 ///   CodenvAgyDefault    agy 功能預設開還是關（公版 true，第一次用前跳一次提醒；沒有鍵＝true）
 ///   CodenvUpdateRepo    更新提醒要查的 GitHub repo（owner/name）；沒有這個鍵＝完全不檢查更新
 ///   CodenvAutoApprove   看板「Claude 開的目標自動生效」預設開還是關（公版 false；沒有鍵＝true）
@@ -37,12 +37,59 @@ enum Edition {
 
     static let home = ClaudeTestRoots.unitRoot ?? FileManager.default.homeDirectoryForCurrentUser
 
+    /// Info.plist 原始設定的 CodenvDataFolder（不受 `--edition-plist` 覆寫影響，亦不觸發遷移）。
+    static var rawConfiguredDataFolderName: String? {
+        (Bundle.main.infoDictionary?["CodenvDataFolder"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// 目前套用中的 CodenvDataFolder 設定值（測試 App 帶 `--edition-plist` 時會吃覆寫；沒有鍵為 nil）。
+    static var configuredDataFolderName: String? { string("CodenvDataFolder") }
+
+    private static let effectiveFolderLock = NSLock()
+    private static var _effectiveDataFolderName: String?
+    /// 行程內唯一的有效資料夾名稱（僅於正式啟動由 DataFolderMigration 設定；未設定時退回 Info.plist 設定值）。
+    static var effectiveDataFolderName: String {
+        effectiveFolderLock.lock()
+        let value = _effectiveDataFolderName
+        effectiveFolderLock.unlock()
+        return value ?? configuredDataFolderName ?? "AI 工作台"
+    }
+    static func setEffectiveDataFolderName(_ name: String?) {
+        effectiveFolderLock.lock()
+        _effectiveDataFolderName = name
+        effectiveFolderLock.unlock()
+    }
+
+    private static var _testAppSupportRootOverride: URL?
+    /// 僅供單元測試（`ClaudeTestRoots.unitRoot != nil`）注入假 Application Support 根目錄以驗證 getter 無副作用。
+    static func withAppSupportRootForTest<T>(_ root: URL, _ body: () throws -> T) rethrows -> T {
+        precondition(ClaudeTestRoots.unitRoot != nil, "僅允許在單元測試環境覆寫 appSupportRoot")
+        effectiveFolderLock.lock()
+        let prev = _testAppSupportRootOverride
+        _testAppSupportRootOverride = root
+        effectiveFolderLock.unlock()
+        defer {
+            effectiveFolderLock.lock()
+            _testAppSupportRootOverride = prev
+            effectiveFolderLock.unlock()
+        }
+        return try body()
+    }
+
     /// ~/Library/Application Support/<資料夾>：state.json、各家紀錄、看板、排程都放這
     static var supportDir: URL { ClaudeTestRoots.unitRoot ?? formalSupportDir }
     /// 正式資料夾的真實位置，不隨單元測試重導向。只用來比對拒寫，不可當讀寫落點（落點用 supportDir）。
+    /// 注意：此 getter 絕不觸發遷移或建立資料夾。
     static var formalSupportDir: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(string("CodenvDataFolder") ?? "AI 工作台", isDirectory: true)
+        let base: URL
+        if ClaudeTestRoots.unitRoot != nil {
+            effectiveFolderLock.lock()
+            let override = _testAppSupportRootOverride
+            effectiveFolderLock.unlock()
+            base = override ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        } else {
+            base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        }
+        return base.appendingPathComponent(effectiveDataFolderName, isDirectory: true)
     }
     static func support(_ sub: String) -> URL { (ClaudeTestRoots.state ?? supportDir).appendingPathComponent(sub) }
 

@@ -19,7 +19,7 @@ UserDefaults.standard.register(defaults: [
     "NSQuitAlwaysKeepsWindows": false
 ])
 
-// AI 工作台：自己的 AI 工作環境。左邊照 Codex 的側欄（專案→對話），右邊每個對話一格跑 Claude Code 的終端機。
+// codenv：自己的 AI 工作環境。左邊照 Codex 的側欄（專案→對話），右邊每個對話一格跑 Claude Code 的終端機。
 // 不用 tmux：關掉 App 再開，用 Claude 的 --resume 接回同一段對話。
 // 測試用參數：--dump-theme、--dump-interface-font、--dump-font-list、--dump-input-metrics [--input-lines N] [--input-attach-image]、--state-dir <資料夾>（資料存到別的地方，不碰平常用的）、
 //   --background（開起來不搶焦點）、--send "秒數:文字"（幾秒後把文字送進目前那格，可以給好幾個；\r 代表 Enter）
@@ -96,6 +96,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store = Store()
         }
         EventLog.log(L("啟動"), L("codenv \(Edition.version.isEmpty ? "dev" : Edition.version)，\(Feedback.systemLine)，螢幕：\(EventLog.screensSummary())"))
+        if let migration = DataFolderMigration.startupOutcome, migration.status != .skipped {
+            EventLog.log(L("啟動"), "資料夾遷移：\(migration.status.rawValue)（使用 \(migration.effectiveFolderName)）— \(migration.message)")
+        }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             self?.recordScreenParameterChange()
         }
@@ -108,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 用量監視器（用量紀錄、額度快照都靠它）一啟動就建起來，不靠某個畫面剛好用到它才建：
         // 左下角改版後側欄不再碰它，沒有聊天輸入框的視窗就不會開始寫用量紀錄與額度快照（C74）。
         _ = UsageMonitor.shared
+        PetProgressMirror.startAtLaunch()
         appearance.onChange = { [weak self] in
             guard let self else { return }
             self.workspace.applyTheme(self.appearance.theme)
@@ -139,6 +143,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ModelCatalog.shared.start()
         // 公版 agy 預設開但提醒還沒看過：開 App、回到前景時跳一次（看板執行器沒領步驟、桌寵提醒的時候就是靠這個叫人回來看）
         DispatchQueue.main.async { Prefs.shared.checkAgyNotice() }
+        // 資料夾遷移異常／分裂等警告：寫入 EventLog 與 NSLog，並在互動正式模式於第一個視窗出現後以非強制 sheet 提示（測試／背景／單元測試不彈）
+        if let migration = DataFolderMigration.startupOutcome,
+           let warningMsg = migration.userWarningMessage,
+           !args.contains("--state-dir"),
+           !args.contains("--background"),
+           ClaudeTestRoots.unitRoot == nil {
+            let warningTitle = migration.userWarningTitle ?? L("資料資料夾注意事項")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let w = self?.main?.window else { return }
+                let a = NSAlert()
+                a.alertStyle = .warning
+                a.messageText = warningTitle
+                a.informativeText = warningMsg
+                a.addButton(withTitle: L("好"))
+                a.beginSheetModal(for: w)
+            }
+        }
         // 設定檔讀不到、這次不存檔：跳一次提示（測試實例只記 log，不跳視窗）
         if let problem = store.startupProblem {
             NSLog("codenv：%@", problem)
@@ -602,6 +623,9 @@ if let i = CommandLine.arguments.firstIndex(of: "--dump-history-records"), i + 1
     }
     exit(1)
 }
+
+// 正式啟動流程最前面（測試守衛與純邏輯探針皆已通過、尚未建立任何 Store／資料夾前）執行一次性資料夾遷移。
+DataFolderMigration.runStartupMigrationIfNeeded(arguments: CommandLine.arguments)
 
 let app = KeyStatsApp.shared   // 按鍵統計：按鍵先經過它（KeyStats.swift）
 let delegate = AppDelegate()

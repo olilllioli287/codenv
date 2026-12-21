@@ -8,7 +8,7 @@ import Darwin
 //   - 資料夾 0700、socket 和 token 檔 0600，每次啟動換一個隨機 token，請求要帶對才回
 //   - 只能讀：列出格子、網址、標題、文字、截圖；不能點、不能打字、不能跑 JS
 //   - 唯一的例外 wake（codenv-todo wake 用）：叫 codenv 把某段聊天室的 claude 程序開起來；只開程序，不送任何文字、不改模型或權限模式
-// 位置：~/Library/Application Support/AI 工作台/browser/（測試 App 在 --state-dir/browser）。
+// 位置：~/Library/Application Support/<資料夾>/browser/（測試 App 在 --state-dir/browser）。
 //   裡面 token＝這次的 token、socket＝socket 的路徑（路徑超過 sun_path 的 104 字元就改放 $TMPDIR 底下的 0700 資料夾）。
 // 協定：一行 JSON 請求 {"token","cmd":"ls|text|shot","pane":"名稱或 id 開頭","max":字數} → 一行 JSON 回應 {"ok":true,...} 或 {"ok":false,"error":"..."}
 

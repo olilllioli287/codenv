@@ -192,6 +192,11 @@ final class VocabCoreTests: XCTestCase {
 
     func testInheritedOutput() async throws {
         let adapter = ExternalVocabAdapter(name: "fake", root: root, timeout: 0.5)
+        // 寫端先關閉時，仍須等主行程退出才能判定結果。
+        try install("exec 1>&-\nexec /bin/sh -c 'exit 77'")
+        do { _ = try await adapter.sync(); XCTFail() }
+        catch { XCTAssertEqual(error as? VocabError, .credentials) }
+
         for code in [0, 77] {
             try install("/bin/sleep 5 &\necho $! > \"$3/pid\"\n" + payload() + "\nexit \(code)")
             do {

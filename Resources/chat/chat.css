@@ -69,7 +69,7 @@ code, pre, kbd { font-family: var(--mono); }
 
 /* --wb-pet-h／--wb-pet-w：右下角桌寵空位突出輸入框上方的高度、寬度（App 用 wb.setPetInset 設）。
    最底下多留這段，最新的字停在桌寵上面；對話區本身高度不變 */
-#wb-root { max-width: 800px; margin: 0 auto; padding: 22px 24px calc(28px + var(--wb-pet-h, 0px)); }
+#wb-root { max-width: var(--wb-max-w, 800px); margin: 0 auto; padding: 22px 24px calc(28px + var(--wb-pet-h, 0px)); }
 .log { display: flex; flex-direction: column; }
 
 /* ── 一輪對話 ── */
@@ -148,7 +148,23 @@ code, pre, kbd { font-family: var(--mono); }
 }
 
 /* 表格框用紫色：分頁底線那個顏色（主題的 ANSI 亮藍＝第 12 色，跟分頁列 accent 一樣）；裡面的格線淡一點 */
-.tbl { overflow-x: auto; margin: 0 0 0.9em; border: 1px solid var(--tab-accent); border-radius: 8px; }
+.tbl {
+  overflow-x: auto;
+  margin: 0 0 0.9em;
+  border: 1px solid var(--tab-accent);
+  border-radius: 8px;
+  /* 內容超出時左右緣顯示淡淡的捲動陰影提示可橫向捲動；未超出時被 local 遮罩蓋住不可見 */
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(to right, var(--bg) 35%, transparent),
+    linear-gradient(to left, var(--bg) 35%, transparent),
+    radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--fg) 16%, transparent), transparent),
+    radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--fg) 16%, transparent), transparent);
+  background-position: left center, right center, left center, right center;
+  background-size: 28px 100%, 28px 100%, 14px 100%, 14px 100%;
+  background-repeat: no-repeat;
+  background-attachment: local, local, scroll, scroll;
+}
 .md table { border-collapse: collapse; width: 100%; font-size: 0.93em; line-height: 1.55; }
 .md th, .md td { padding: 6px 12px; border-bottom: 1px solid var(--tab-accent-soft); text-align: left; vertical-align: top; }
 .md th { background: var(--surface); font-weight: 600; border-bottom-color: var(--tab-accent); white-space: nowrap; }

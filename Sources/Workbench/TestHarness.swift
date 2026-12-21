@@ -2551,7 +2551,7 @@ extension AppDelegate {
 }
 
 /// 測試啟動隔離守門（單一來源）：
-/// 1. 凡出現 `--state-dir`，值不得缺漏、空字串、全空白、以 `-` 開頭、為符號連結，或解析落入正式支援目錄（`AI 工作台`／`codenv`）。
+/// 1. 凡出現 `--state-dir`，值不得缺漏、空字串、全空白、以 `-` 開頭、為符號連結，或解析落入正式支援目錄（有效資料夾／舊名 `AI 工作台`／公版 `codenv`／Info.plist 原始設定值）。
 /// 2. 正式啟動不帶任何 `--` 開頭參數（白名單為空集合）；只要命令列出現任何 `--` 旗標（不含其值），
 ///    就必須同時有有效的 `--state-dir`，否則於任何 NSApplication／視窗／Store／EventLog 初始化前直接拒絕並退出。
 /// 3. 單破折號參數（`-NSAppSleepDisabled`、`-psn_…`、`-AppleLanguages` 等）一律放行，不算 `--` 參數。
@@ -2601,16 +2601,26 @@ enum TestHarnessStateDirGuard {
         return (st.st_mode & S_IFMT) == S_IFLNK
     }
 
-    static func formalSupportDirs(primary: URL = Edition.formalSupportDir) -> [URL] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let extra = [
-            home.appendingPathComponent("Library/Application Support/AI 工作台", isDirectory: true),
-            home.appendingPathComponent("Library/Application Support/codenv", isDirectory: true),
+    static func formalSupportDirs(
+        primary: URL = Edition.formalSupportDir,
+        appSupportRoot: URL? = nil,
+        rawConfiguredFolderName: String? = Edition.rawConfiguredDataFolderName
+    ) -> [URL] {
+        let resolvedRoot = appSupportRoot ?? primary.standardizedFileURL.deletingLastPathComponent()
+        var candidates: [URL] = [
+            primary,
+            resolvedRoot.appendingPathComponent("AI 工作台", isDirectory: true),
+            resolvedRoot.appendingPathComponent("codenv", isDirectory: true),
         ]
+        if let raw = rawConfiguredFolderName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            candidates.append(resolvedRoot.appendingPathComponent(raw, isDirectory: true))
+        }
         var seen: Set<String> = []
         var out: [URL] = []
-        for u in [primary] + extra {
-            let key = UsageSnapshotWriter.canonicalDirectoryPath(u).lowercased()
+        for u in candidates {
+            let key = u.standardizedFileURL.path
+                .precomposedStringWithCanonicalMapping
+                .folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
             if seen.insert(key).inserted { out.append(u) }
         }
         return out
@@ -2618,7 +2628,9 @@ enum TestHarnessStateDirGuard {
 
     static func validateStateDir(
         _ args: [String],
-        formalSupportDir: URL = Edition.formalSupportDir
+        formalSupportDir: URL = Edition.formalSupportDir,
+        appSupportRoot: URL? = nil,
+        rawConfiguredFolderName: String? = Edition.rawConfiguredDataFolderName
     ) -> Outcome {
         let tail = Array(args.dropFirst())
         var matched: URL? = nil
@@ -2641,10 +2653,13 @@ enum TestHarnessStateDirGuard {
                 if isSymlink(url) {
                     return .rejected("--state-dir 不可為符號連結：\(raw)")
                 }
-                for formal in formalSupportDirs(primary: formalSupportDir) {
-                    if UsageSnapshotWriter.isInsideFormalSupportDir(url, formalSupportDir: formal) {
-                        return .rejected("--state-dir 不可指向正式支援資料夾：\(raw)")
-                    }
+                if UsageSnapshotWriter.isInsideAnyFormalSupportDir(
+                    url,
+                    primary: formalSupportDir,
+                    appSupportRoot: appSupportRoot,
+                    rawConfiguredFolderName: rawConfiguredFolderName
+                ) {
+                    return .rejected("--state-dir 不可指向正式支援資料夾：\(raw)")
                 }
                 matched = url
                 i += 2
@@ -2683,9 +2698,16 @@ enum TestHarnessStateDirGuard {
 
     static func validateLaunchArguments(
         _ args: [String],
-        formalSupportDir: URL = Edition.formalSupportDir
+        formalSupportDir: URL = Edition.formalSupportDir,
+        appSupportRoot: URL? = nil,
+        rawConfiguredFolderName: String? = Edition.rawConfiguredDataFolderName
     ) -> Outcome {
-        switch validateStateDir(args, formalSupportDir: formalSupportDir) {
+        switch validateStateDir(
+            args,
+            formalSupportDir: formalSupportDir,
+            appSupportRoot: appSupportRoot,
+            rawConfiguredFolderName: rawConfiguredFolderName
+        ) {
         case .rejected(let why):
             return .rejected(why)
         case .allowed(let validDir):

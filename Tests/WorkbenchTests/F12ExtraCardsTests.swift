@@ -484,9 +484,7 @@ final class F12ExtraCardsTests: XCTestCase {
             ]
         ]
         let src = ExtraKeySources.fake(fakeRoot)
-        let cards = ExtraKeyPools.localPools(src)
-        XCTAssertEqual(cards.count, 1)
-        let card = try XCTUnwrap(cards.first)
+        let card = try XCTUnwrap(ExtraKeyPools.qwenPool(src, disabled: false))
         XCTAssertEqual(card.name, "Qwen")
         XCTAssertEqual(card.source, "本機帳本")
         XCTAssertTrue(card.buckets.isEmpty)
@@ -504,7 +502,7 @@ final class F12ExtraCardsTests: XCTestCase {
         let overSrc = ExtraKeySources.fake([
             "qwen": ["ledger": ["spent_usd": 12.5, "cap_usd": 10.0, "calls": [1, 2, 3, 4]]]
         ])
-        let overCard = try XCTUnwrap(ExtraKeyPools.qwenPool(overSrc))
+        let overCard = try XCTUnwrap(ExtraKeyPools.qwenPool(overSrc, disabled: false))
         XCTAssertNil(overCard.message)
         XCTAssertEqual(overCard.notes, [
             "已花 12.50／10.00 USD（本機上限，非帳戶餘額）",
@@ -514,12 +512,12 @@ final class F12ExtraCardsTests: XCTestCase {
 
     func testQwenLedgerMissingUnreadableMalformedAndInvalidValues() {
         // missing -> 不出卡
-        XCTAssertNil(ExtraKeyPools.qwenPool(ExtraKeySources.isolatedEmpty()))
-        XCTAssertNil(ExtraKeyPools.qwenPool(ExtraKeySources.fake([:])))
-        XCTAssertNil(ExtraKeyPools.qwenPool(ExtraKeySources.fake(["qwen": ["ledger": "missing"]])))
+        XCTAssertNil(ExtraKeyPools.qwenPool(ExtraKeySources.isolatedEmpty(), disabled: false))
+        XCTAssertNil(ExtraKeyPools.qwenPool(ExtraKeySources.fake([:]), disabled: false))
+        XCTAssertNil(ExtraKeyPools.qwenPool(ExtraKeySources.fake(["qwen": ["ledger": "missing"]]), disabled: false))
 
         // unreadable -> 「查不到帳本」
-        let unreadable = ExtraKeyPools.qwenPool(ExtraKeySources.fake(["qwen": ["ledger": "unreadable"]]))
+        let unreadable = ExtraKeyPools.qwenPool(ExtraKeySources.fake(["qwen": ["ledger": "unreadable"]]), disabled: false)
         XCTAssertEqual(unreadable?.name, "Qwen")
         XCTAssertEqual(unreadable?.source, "本機帳本")
         XCTAssertEqual(unreadable?.message, "查不到帳本")
@@ -546,7 +544,7 @@ final class F12ExtraCardsTests: XCTestCase {
         ]
         for bad in badLedgers {
             let src = ExtraKeySources.fake(["qwen": ["ledger": bad]])
-            let card = ExtraKeyPools.qwenPool(src)
+            let card = ExtraKeyPools.qwenPool(src, disabled: false)
             XCTAssertEqual(card?.message, "查不到帳本", "應歸為查不到帳本：\(bad)")
             XCTAssertTrue(card?.notes.isEmpty == true)
         }
@@ -559,6 +557,87 @@ final class F12ExtraCardsTests: XCTestCase {
         XCTAssertNil(ExtraKeyPools.formatQwenNotes(spentUSD: 1, capUSD: 0, callCount: 0))
         XCTAssertNil(ExtraKeyPools.formatQwenNotes(spentUSD: 1, capUSD: -1, callCount: 0))
         XCTAssertNil(ExtraKeyPools.formatQwenNotes(spentUSD: -1, capUSD: 10, callCount: 0))
+    }
+
+    func testQwenPoolDisabledByDefaultReturnsDisabledCardWithoutMetrics() throws {
+        XCTAssertTrue(ExtraKeyPools.qwenCardDisabled)
+        let fakeRoot: [String: Any] = [
+            "qwen": [
+                "ledger": [
+                    "spent_usd": 3.75,
+                    "cap_usd": 10.0,
+                    "calls": [["prompt": "PRIVATE_PROMPT_DISABLED"]],
+                ]
+            ]
+        ]
+        let src = ExtraKeySources.fake(fakeRoot)
+        let card = try XCTUnwrap(ExtraKeyPools.qwenPool(src))
+        XCTAssertEqual(card.name, "Qwen")
+        XCTAssertEqual(card.source, "已停用")
+        XCTAssertTrue(card.buckets.isEmpty)
+        XCTAssertEqual(card.message, "已停用（不再使用）")
+        XCTAssertTrue(card.notes.isEmpty)
+        XCTAssertNil(card.snapshotMetrics?.qwenSpentUSD)
+        XCTAssertNil(card.snapshotMetrics?.qwenCapUSD)
+        XCTAssertNil(card.snapshotMetrics?.qwenCallCount)
+        XCTAssertNil(card.snapshotMetrics?.errorCode)
+
+        let lines = ExtraKeyPoolCard.displayLines(for: card)
+        XCTAssertEqual(lines, ["已停用（不再使用）", "已停用"])
+        let joined = lines.joined(separator: "\n")
+        XCTAssertFalse(joined.contains("已花"))
+        XCTAssertFalse(joined.contains("USD"))
+        XCTAssertFalse(joined.contains("次呼叫"))
+        XCTAssertFalse(joined.contains("PRIVATE_PROMPT_DISABLED"))
+    }
+
+    func testQwenPoolDisabledDoesNotInvokeFetchQwenLedger() throws {
+        let validBody = Data(#"{"spent_usd":2.5,"cap_usd":10.0,"calls":[{}]}"#.utf8)
+        var fetchCalls = 0
+        var src = ExtraKeySources.isolatedEmpty()
+        src.fetchQwenLedger = {
+            fetchCalls += 1
+            return .data(validBody)
+        }
+
+        let defaultCard = try XCTUnwrap(ExtraKeyPools.qwenPool(src))
+        XCTAssertEqual(defaultCard.message, "已停用（不再使用）")
+        XCTAssertEqual(fetchCalls, 0, "預設停用時不應呼叫 fetchQwenLedger")
+
+        let explicitDisabled = try XCTUnwrap(ExtraKeyPools.qwenPool(src, disabled: true))
+        XCTAssertEqual(explicitDisabled.message, "已停用（不再使用）")
+        XCTAssertEqual(fetchCalls, 0, "disabled=true 時不應呼叫 fetchQwenLedger")
+
+        let enabledCard = try XCTUnwrap(ExtraKeyPools.qwenPool(src, disabled: false))
+        XCTAssertEqual(fetchCalls, 1, "disabled=false 時應呼叫 fetchQwenLedger 一次")
+        XCTAssertEqual(enabledCard.snapshotMetrics?.qwenSpentUSD, 2.5)
+    }
+
+    func testLocalPoolsDefaultStillIncludesDisabledQwenCard() throws {
+        var fetchCalls = 0
+        var src = ExtraKeySources.isolatedEmpty()
+        src.fetchQwenLedger = {
+            fetchCalls += 1
+            return .missing
+        }
+
+        let emptyCards = ExtraKeyPools.localPools(src)
+        XCTAssertEqual(emptyCards.count, 1)
+        let card = try XCTUnwrap(emptyCards.first)
+        XCTAssertEqual(card.name, "Qwen")
+        XCTAssertEqual(card.source, "已停用")
+        XCTAssertEqual(card.message, "已停用（不再使用）")
+        XCTAssertTrue(card.notes.isEmpty)
+        XCTAssertEqual(fetchCalls, 0)
+
+        let fakeCards = ExtraKeyPools.localPools(ExtraKeySources.fake([
+            "qwen": ["ledger": ["spent_usd": 1.35, "cap_usd": 10.0, "calls": [1, 2]]]
+        ]))
+        XCTAssertEqual(fakeCards.count, 1)
+        XCTAssertEqual(fakeCards.first?.name, "Qwen")
+        XCTAssertEqual(fakeCards.first?.source, "已停用")
+        XCTAssertEqual(fakeCards.first?.message, "已停用（不再使用）")
+        XCTAssertTrue(fakeCards.first?.notes.isEmpty == true)
     }
 
     func testQwenLedgerReadThreeStatesAndTestInstanceIsolation() throws {

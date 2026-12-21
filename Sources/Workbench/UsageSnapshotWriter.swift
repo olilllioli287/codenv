@@ -233,6 +233,38 @@ final class UsageSnapshotWriter {
         return matchesOrInside(path: stdCandidate, root: stdFormal)
     }
 
+    /// 判斷候選路徑是否落在任一正式資料夾（有效資料夾、舊名、公版名與 Info.plist 原始設定值）底下。
+    /// 未顯式傳入 `appSupportRoot` 時，一律由 `primary` 的上一層目錄推導，讓正式環境與模擬 `formalSupportDir` 有一致的同層保護清單。
+    static func isInsideAnyFormalSupportDir(
+        _ candidate: URL,
+        primary: URL = Edition.formalSupportDir,
+        appSupportRoot: URL? = nil,
+        rawConfiguredFolderName: String? = Edition.rawConfiguredDataFolderName
+    ) -> Bool {
+        // 預設（沒有明確傳 appSupportRoot）時：同時用「primary 的上一層」與「真實 Application Support」兩個根目錄展開名單，
+        // 這樣測試傳入模擬 primary 時，真實的舊名／公版名／原始設定名仍然受保護（只增不減）。
+        var roots: [URL] = []
+        if let appSupportRoot {
+            roots = [appSupportRoot]
+        } else {
+            roots = [primary.standardizedFileURL.deletingLastPathComponent()]
+            let real = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].standardizedFileURL
+            if !roots.contains(where: { $0.path == real.path }) { roots.append(real) }
+        }
+        for root in roots {
+            for formal in TestHarnessStateDirGuard.formalSupportDirs(
+                primary: primary,
+                appSupportRoot: root,
+                rawConfiguredFolderName: rawConfiguredFolderName
+            ) {
+                if isInsideFormalSupportDir(candidate, formalSupportDir: formal) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     static func defaultFileURL(
         arguments: [String] = CommandLine.arguments,
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -249,7 +281,7 @@ final class UsageSnapshotWriter {
             guard !raw.isEmpty, !raw.hasPrefix("-") else { return nil }
             let expanded = (raw as NSString).expandingTildeInPath
             let stateDirURL = URL(fileURLWithPath: expanded, isDirectory: true)
-            guard !isInsideFormalSupportDir(stateDirURL, formalSupportDir: formal) else {
+            guard !isInsideAnyFormalSupportDir(stateDirURL, primary: formal) else {
                 return nil
             }
             return stateDirURL
@@ -1137,6 +1169,8 @@ final class UsageSnapshotWriter {
             }
             return nil
         }
+        // 只放過 Qwen 的「已停用」卡（ExtraKeyPools.qwenCardDisabled）；其他卡的訊息仍照下面規則分類
+        if pool.name == "Qwen", pool.source == "已停用" { return nil }
         if message == ExtraKeySources.denied || message.contains("沒權限") { return "credential_denied" }
         if message.contains("等鑰匙圈授權") { return "credential_pending" }
         if message.contains("讀金鑰失敗") { return "credential_failed" }

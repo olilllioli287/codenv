@@ -582,7 +582,7 @@ final class ChatTextView: NSTextView {
     }
     private func isFileDrag(_ pb: NSPasteboard) -> Bool { Self.isFileDrag(pb) }
 
-    /// 拖放紀錄（~/Library/Application Support/AI 工作台/drop.log，只留最後 200 行）：拖不進去時看東西掉在哪裡
+    /// 拖放紀錄（~/Library/Application Support/<資料夾>/drop.log，只留最後 200 行）：拖不進去時看東西掉在哪裡
     static func dropLog(_ what: String, _ pb: NSPasteboard?) {
         guard appDefaults === UserDefaults.standard else { return }   // 測試 App 不寫
         let f = Edition.support("drop.log")

@@ -664,10 +664,10 @@ final class Store: ObservableObject {
             let copyNote = savedBadCopy ? L("原檔另存了一份「\(bad.lastPathComponent)」在 \(dir.path)，請先留著。") : L("原檔另存副本失敗，原檔仍保留在原位置；請先複製保存後再處理。")
             startupProblem = L("codenv 的設定檔 state.json 讀不懂（檔案壞了，或是比這個版本更新的格式），備份也還原不了。為了不蓋掉它，這次執行不會存檔，改動關掉就沒了。\(copyNote)可以改用較新版的 codenv 開，或把備份放回 state.json 再重開。")
             if savedBadCopy {
-                NSLog("AI 工作台：state.json 讀不到，已另存成 \(bad.lastPathComponent)")
+                NSLog("codenv：state.json 讀不到，已另存成 \(bad.lastPathComponent)")
                 EventLog.log("檔案", "state.json 無法讀取，已備份為 \(bad.lastPathComponent)")
             } else {
-                NSLog("AI 工作台：state.json 讀不到，另存副本失敗；原檔仍保留")
+                NSLog("codenv：state.json 讀不到，另存副本失敗；原檔仍保留")
                 EventLog.log("檔案", "state.json 無法讀取，另存副本失敗；原檔仍受保護")
             }
         } else if raw == nil, FileManager.default.fileExists(atPath: url.path) {

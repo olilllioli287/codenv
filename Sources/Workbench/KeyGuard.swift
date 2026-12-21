@@ -267,14 +267,14 @@ enum KeyGuard {
         }
     }
 
-    private static func learningURL() -> URL {
-        let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "--state-dir"), i + 1 < args.count {
-            return URL(fileURLWithPath: args[i + 1], isDirectory: true).appendingPathComponent(learningFile)
+    static func learningURL(
+        arguments: [String] = CommandLine.arguments,
+        supportDir: URL = Edition.supportDir
+    ) -> URL {
+        if let i = arguments.firstIndex(of: "--state-dir"), i + 1 < arguments.count {
+            return URL(fileURLWithPath: arguments[i + 1], isDirectory: true).appendingPathComponent(learningFile)
         }
-        return Edition.home
-            .appendingPathComponent("Library/Application Support/AI 工作台", isDirectory: true)
-            .appendingPathComponent(learningFile)
+        return supportDir.appendingPathComponent(learningFile)
     }
 
     private static func contextKeywords(_ context: String) -> [String] {

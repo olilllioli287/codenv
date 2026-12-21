@@ -157,10 +157,10 @@ enum UnattendedPathGuard {
         case .valid(let url):
             stateURL = url
         }
-        if isSymlinkPath(stateURL) || UsageSnapshotWriter.isInsideFormalSupportDir(stateURL.appendingPathComponent("unattended.json"), formalSupportDir: formalSupportDir) {
+        if isSymlinkPath(stateURL) || UsageSnapshotWriter.isInsideAnyFormalSupportDir(stateURL.appendingPathComponent("unattended.json"), primary: formalSupportDir) {
             return .failure(.ioFailed("測試 --state-dir 為符號連結或指向正式支援目錄，已拒絕寫入"))
         }
-        if UsageSnapshotWriter.isInsideFormalSupportDir(targetFile, formalSupportDir: formalSupportDir) {
+        if UsageSnapshotWriter.isInsideAnyFormalSupportDir(targetFile, primary: formalSupportDir) {
             return .failure(.ioFailed("目標路徑落入正式支援目錄，已拒絕寫入"))
         }
         if !isInsideDirectory(targetFile, root: stateURL) {
@@ -183,7 +183,7 @@ enum UnattendedPathGuard {
         case .valid(let dir):
             if let envPath = environment["CODENV_COLLAB_FILE"], !envPath.isEmpty {
                 let candidate = URL(fileURLWithPath: (envPath as NSString).expandingTildeInPath)
-                if !UsageSnapshotWriter.isInsideFormalSupportDir(candidate, formalSupportDir: formal),
+                if !UsageSnapshotWriter.isInsideAnyFormalSupportDir(candidate, primary: formal),
                    isInsideDirectory(candidate, root: dir) {
                     return candidate
                 }
@@ -211,7 +211,7 @@ enum UnattendedPathGuard {
         case .valid(let dir):
             if let envPath = environment["CODENV_UNATTENDED_FILE"], !envPath.isEmpty {
                 let candidate = URL(fileURLWithPath: (envPath as NSString).expandingTildeInPath)
-                if !UsageSnapshotWriter.isInsideFormalSupportDir(candidate, formalSupportDir: formal),
+                if !UsageSnapshotWriter.isInsideAnyFormalSupportDir(candidate, primary: formal),
                    isInsideDirectory(candidate, root: dir) {
                     return candidate
                 }
@@ -1212,14 +1212,14 @@ extension MainWindowController {
 enum UnattendedProbe {
     static func run(in stateDir: URL, outputPath: String, formalSupportDir: URL = Edition.supportDir) -> Bool {
         if UnattendedPathGuard.isSymlinkPath(stateDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(stateDir.appendingPathComponent("unattended.json"), formalSupportDir: Edition.formalSupportDir) {
+            || UsageSnapshotWriter.isInsideAnyFormalSupportDir(stateDir.appendingPathComponent("unattended.json"), primary: Edition.formalSupportDir) {
             FileHandle.standardError.write(Data("codenv：--unattended-probe 拒絕符號連結或正式目錄 --state-dir\n".utf8))
             return false
         }
         let outURL = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath)
         if UnattendedPathGuard.isSymlinkPath(outURL)
             || !UnattendedPathGuard.isInsideDirectory(outURL, root: stateDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(outURL, formalSupportDir: Edition.formalSupportDir) {
+            || UsageSnapshotWriter.isInsideAnyFormalSupportDir(outURL, primary: Edition.formalSupportDir) {
             FileHandle.standardError.write(Data("codenv：--unattended-probe 輸出路徑必須位於 --state-dir 內\n".utf8))
             return false
         }
@@ -1234,8 +1234,8 @@ enum UnattendedProbe {
         let resolvedCollab = UnattendedPathGuard.resolvedCollabFile(formalSupportDir: formalSupportDir)
         let insideState = UnattendedPathGuard.isInsideDirectory(resolvedUnattended, root: stateDir)
             && UnattendedPathGuard.isInsideDirectory(resolvedCollab, root: stateDir)
-        let insideFormal = UsageSnapshotWriter.isInsideFormalSupportDir(resolvedUnattended, formalSupportDir: formalSupportDir)
-            || UsageSnapshotWriter.isInsideFormalSupportDir(resolvedCollab, formalSupportDir: formalSupportDir)
+        let insideFormal = UsageSnapshotWriter.isInsideAnyFormalSupportDir(resolvedUnattended, primary: formalSupportDir)
+            || UsageSnapshotWriter.isInsideAnyFormalSupportDir(resolvedCollab, primary: formalSupportDir)
             || UsageSnapshotWriter.isInsideFormalSupportDir(resolvedUnattended, formalSupportDir: Edition.formalSupportDir)
             || UsageSnapshotWriter.isInsideFormalSupportDir(resolvedCollab, formalSupportDir: Edition.formalSupportDir)
         guard insideState && !insideFormal else {

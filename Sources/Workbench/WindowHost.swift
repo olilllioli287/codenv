@@ -1154,9 +1154,9 @@ final class WindowHost: NSViewController {
     private func petSlotHeight(_ size: NSSize, _ h: CGFloat) -> CGFloat {
         commanderRight && !RightPanelModel.shared.petSlotOn ? 0 : min(size.height, h)
     }
-    /// 桌寵空位關掉時，進度列（計時器）自己撐出來的高度要從右欄上半扣掉，不然會蓋住最下面的 Ports 列；有桌寵空位時進度列在空位裡，不扣
-    private func timersReserve(slotH: CGFloat, columnHeight h: CGFloat) -> CGFloat {
-        slotH == 0 ? PetTimersHost.neededHeight(parentHeight: h) : 0
+    /// 桌寵空位關掉時，進度列（計時器）自己撐出來的高度要從右欄上半扣掉，不然會蓋住最下面的 Ports 列；有桌寵空位或進度列隱藏時不扣
+    private func timersReserve(slotH: CGFloat, columnHeight h: CGFloat, showsInSlot: Bool = PetTimersHost.showsInSlot()) -> CGFloat {
+        slotH == 0 ? PetTimersHost.neededHeight(parentHeight: h, showsInSlot: showsInSlot) : 0
     }
     /// 右欄寬度：樹模式＝桌寵格的寬；總指揮模式至少是右欄自己記的寬度（可拖左緣調整）
     private func columnRoom(_ size: NSSize) -> CGFloat {
@@ -1382,9 +1382,11 @@ final class WindowHost: NSViewController {
             // 計時器：桌寵空位左半（桌寵在右邊，不去蓋它）
             if timersHost.superview !== petColumn { petColumn.addSubview(timersHost) }
             PetTimers.shared.start()
+            let showsTimers = PetTimersHost.showsInSlot()
+            timersHost.isHidden = !showsTimers
             let timerBase = max(0, slotH - 6 - (slotH >= PetSlotView.termSize * 2 + 6 + 14 ? PetSlotView.termSize * 2 + 16 : slotH >= PetSlotView.termSize + 14 ? PetSlotView.termSize + 10 : 0))
-            let reserve = timersReserve(slotH: slotH, columnHeight: h)
-            timersHost.frame = NSRect(x: 0, y: 0, width: floor(colW / 2), height: PetTimersHost.layoutHeight(taskCount: PetTimers.shared.model.tasks.count, timerBase: timerBase, slotH: slotH, parentHeight: h))   // 桌寵空位關著時高度維持進度列撐出的高度，且要跟 resizeForTasks 想要的一樣，不然兩邊互相改高度無限遞迴
+            let reserve = timersReserve(slotH: slotH, columnHeight: h, showsInSlot: showsTimers)
+            timersHost.frame = NSRect(x: 0, y: 0, width: floor(colW / 2), height: PetTimersHost.layoutHeight(taskCount: PetTimers.shared.model.tasks.count, timerBase: timerBase, slotH: slotH, parentHeight: h, showsInSlot: showsTimers))   // 桌寵空位關著時高度維持進度列撐出的高度，且要跟 resizeForTasks 想要的一樣，不然兩邊互相改高度無限遞迴
             timersHost.setMinimumHeight(timerBase)
             topColumnView.frame = NSRect(x: 0, y: slotH + reserve, width: colW, height: max(0, h - slotH - reserve))
             petView.needsDisplay = true
@@ -1482,9 +1484,11 @@ final class WindowHost: NSViewController {
         petView.isHidden = slotH == 0
         petView.frame = NSRect(x: 0, y: 0, width: width, height: slotH)
         if timersHost.superview !== petColumn { petColumn.addSubview(timersHost) }
+        let showsTimers = PetTimersHost.showsInSlot()
+        timersHost.isHidden = !showsTimers
         let timerBase = max(0, slotH - 6 - (slotH >= PetSlotView.termSize * 2 + 6 + 14 ? PetSlotView.termSize * 2 + 16 : slotH >= PetSlotView.termSize + 14 ? PetSlotView.termSize + 10 : 0))
-        let reserve = timersReserve(slotH: slotH, columnHeight: h)
-        timersHost.frame = NSRect(x: 0, y: 0, width: floor(width / 2), height: PetTimersHost.layoutHeight(taskCount: PetTimers.shared.model.tasks.count, timerBase: timerBase, slotH: slotH, parentHeight: h))
+        let reserve = timersReserve(slotH: slotH, columnHeight: h, showsInSlot: showsTimers)
+        timersHost.frame = NSRect(x: 0, y: 0, width: floor(width / 2), height: PetTimersHost.layoutHeight(taskCount: PetTimers.shared.model.tasks.count, timerBase: timerBase, slotH: slotH, parentHeight: h, showsInSlot: showsTimers))
         timersHost.setMinimumHeight(timerBase)
         topColumnView.frame = NSRect(x: 0, y: slotH + reserve, width: width, height: max(0, h - slotH - reserve))
         petView.needsDisplay = true

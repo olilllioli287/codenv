@@ -1047,6 +1047,9 @@ enum ExtraKeyPools {
 
     // MARK: Qwen（本機帳本）
 
+    /// 停用 qwenapi（不再使用），保留 F12 Qwen 卡但顯示「已停用」；改這個常數即可恢復帳本顯示。
+    static let qwenCardDisabled = true
+
     static func defaultQwenLedgerURL(home: URL = Edition.home) -> URL {
         home.appendingPathComponent(".local/state/qwenapi/ledger.json")
     }
@@ -1105,7 +1108,10 @@ enum ExtraKeyPools {
         return (spent, cap, calls.count)
     }
 
-    static func qwenPool(_ src: ExtraKeySources) -> ExtraKeyPool? {
+    static func qwenPool(_ src: ExtraKeySources, disabled: Bool = ExtraKeyPools.qwenCardDisabled) -> ExtraKeyPool? {
+        if disabled {
+            return ExtraKeyPool(name: "Qwen", source: "已停用", buckets: [], message: "已停用（不再使用）")
+        }
         switch src.fetchQwenLedger() {
         case .missing:
             return nil

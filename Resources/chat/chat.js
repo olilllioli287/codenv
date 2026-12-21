@@ -2678,6 +2678,15 @@
       if (typeof t.showThinking === 'boolean') {
         wb.setShowThinking(t.showThinking);
       }
+      if (t.contentWidth === 0) {
+        st.setProperty('--wb-max-w', 'none');
+      } else if (typeof t.contentWidth === 'number' && Number.isFinite(t.contentWidth) && t.contentWidth > 0) {
+        st.setProperty('--wb-max-w', Math.round(Math.max(640, Math.min(1600, t.contentWidth))) + 'px');
+      } else {
+        st.removeProperty('--wb-max-w');
+      }
+      if (S.following) stick();
+      updateJump();
     },
     history(records) {
       resetState();

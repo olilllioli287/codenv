@@ -2131,5 +2131,8 @@
  "送前已閒置": "Idle Before Send",
  "通知工作中聊天室在期限前完成目前步驟並停下": "Ask working chats to finish their current step and stop before the deadline",
  "重新開始新收工": "Start New Wrap-Up",
- "離線": "Offline"
+ "離線": "Offline",
+ "聊天內容寬度": "Chat Content Width",
+ "滿版": "Full Width",
+ "寬表格可以調寬；勾選「滿版」會讓內容貼滿聊天格（預設 800 px，已開著的聊天室會立即更新）。": "Increase width to show wide tables more easily; check \"Full Width\" to fill the chat pane (default 800 px, updates open chats immediately)."
 }

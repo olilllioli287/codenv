@@ -742,12 +742,28 @@ enum ClaudeTestRoots {
 
         // XCTest 共用行程，避免改動其他測試的環境變數。
         if unitRoot != nil { return }
-        for key in ProcessInfo.processInfo.environment.keys where key.hasPrefix("CODENV_") { unsetenv(key) }
+        for key in ProcessInfo.processInfo.environment.keys where ClaudeEnvironment.shouldScrubInheritedEnvironmentKey(key) { unsetenv(key) }
         setenv("CODENV_STATE_DIR", state, 1)
         setenv("CODENV_COMPACT_DIR", state + "/compact-state", 1)
         setenv("CODENV_CLAUDE_HOME", home, 1)
         if let agy = ClaudeEnvironment.flag("--agy-bin") { setenv("CODENV_TEST_AGY_BIN", agy, 1) }
         if let cli = ClaudeEnvironment.flag("--chat-claude") { setenv("CODENV_CLAUDE_PATH", cli, 1) }
+    }
+}
+
+extension ClaudeEnvironment {
+    /// 隔離實例啟動時清掉繼承來的 `CODENV_*`（避免正式 codenv 的 socket、token、檔案路徑漏進測試）。
+    /// 只放行明確列名的「純假資料」測試掛鉤：值是假的額度資料檔位置、旗標或數字，不是正式資料路徑也不含憑證。
+    /// 12/16 起全清造成考卷 C499 的假金鑰檔讀不到（DeepSeek 卡不出現），此處補回最小白名單；
+    /// 不放行任何前綴，也不放行會指向檔案位置的 `CODENV_POOL_USAGE_FILE`（隔離實例預設就讀 <state-dir>/pool-usage.json）。
+    static let preservedTestHookKeys: Set<String> = [
+        "CODENV_EXTRA_KEY_FAKE",
+        "CODENV_USAGE_FAKE", "CODENV_USAGE_FAKE_DELAY", "CODENV_USAGE_FAKE_SET_RESETS", "CODENV_USAGE_FAKE_READ_FAIL",
+        "CODENV_USAGE_FAKE_LOGIN_EXPIRES", "CODENV_USAGE_FAKE_COPILOT_STUDENT", "CODENV_USAGE_FAKE_CODEX_HIGH",
+    ]
+
+    static func shouldScrubInheritedEnvironmentKey(_ key: String) -> Bool {
+        key.hasPrefix("CODENV_") && !preservedTestHookKeys.contains(key)
     }
 }
 

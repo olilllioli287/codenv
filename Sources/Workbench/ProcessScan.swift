@@ -20,9 +20,44 @@ struct ScannedProcess: Equatable {
 }
 
 enum ProcessScan {
-    static let names: Set<String> = ["agy", "agyp", "codex", "copilot", "dspublic", "dsfree", "dsh-safe", "qwenapi", "groqfree", "gemfree"]
-    /// 這些是直譯器：名字是 node 之類時，改看 argv[1]（腳本名）
+    static let names: Set<String> = ["agy", "agyp", "codex", "copilot", "dspublic", "dsfree", "dsh-safe", "qwenapi", "groqfree", "gemfree", "gdock"]
+    /// 這些是直譯器：名字是 node／python 之類時，改看 argv[1]（腳本名）
     private static let interpreters: Set<String> = ["node", "bun", "deno", "python", "python3"]
+
+    /// 判斷程序名或執行檔名是否為 Python 直譯器（涵蓋 macOS 常見的 Python、python3、python3.12 等；排除 python-config 等非直譯器）
+    static func isPythonInterpreter(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if lower == "python" || lower == "python3" { return true }
+        guard lower.hasPrefix("python") else { return false }
+        let suffix = lower.dropFirst("python".count)
+        return suffix.first?.isNumber == true && suffix.allSatisfy { $0.isASCII && ($0.isNumber || $0 == ".") }
+    }
+
+    static func isInterpreter(_ name: String) -> Bool {
+        interpreters.contains(name.lowercased()) || isPythonInterpreter(name)
+    }
+
+    /// 第一關快篩：名字可能是目標工具或直譯器才進一步讀 KERN_PROCARGS2
+    static func mayMatch(comm: String) -> Bool {
+        names.contains(comm) || isInterpreter(comm)
+    }
+
+    /// 純函式版的單程序比對（供 scan() 與測試共用，不讀系統）：
+    /// 符合名單時回傳正規化後的指令字串（直譯器啟動時從腳本名開始），否則回 nil。
+    static func matchedCommand(comm: String, argv: [String]) -> String? {
+        guard mayMatch(comm: comm), let first = argv.first else { return nil }
+        var head = (first as NSString).lastPathComponent
+        var rest = Array(argv.dropFirst())
+        if isInterpreter(head), let i = rest.firstIndex(where: { !$0.hasPrefix("-") }) {
+            let script = (rest[i] as NSString).lastPathComponent
+            // -c／-m 之後的參數不是腳本：只對 gdock 這個新增的名字生效（python -m gdock 只是提到名字）；其他名字維持 main 的行為（python3 -m agy 仍命中）
+            if script == "gdock", isPythonInterpreter(head), i > 0, ["-c", "-m"].contains(rest[i - 1]) { return nil }
+            head = script
+            rest = Array(rest.dropFirst(i + 1))        // 直譯器本人和它的旗標不算，指令從腳本名開始
+        }
+        guard names.contains(head) else { return nil }
+        return ([head] + rest).joined(separator: " ")
+    }
 
     struct Entry { let pid: Int32; let ppid: Int32; let comm: String; let started: Date }
     struct Hit { let entry: Entry; let command: String; let env: [String] }
@@ -181,16 +216,9 @@ enum ProcessScan {
         var hits: [Hit] = []
         for p in procs where p.pid > 1 {
             // 先用名字篩，名字不像的不讀 argv（幾百個程序每幾秒都讀太浪費）
-            let mayBe = names.contains(p.comm) || interpreters.contains(p.comm)
-            guard mayBe, let a = args(of: p.pid), let first = a.argv.first else { continue }
-            var head = (first as NSString).lastPathComponent
-            var rest = Array(a.argv.dropFirst())
-            if interpreters.contains(head), let i = rest.firstIndex(where: { !$0.hasPrefix("-") }) {
-                head = (rest[i] as NSString).lastPathComponent
-                rest = Array(rest.dropFirst(i + 1))        // 直譯器本人和它的旗標不算，指令從腳本名開始
-            }
-            guard names.contains(head) else { continue }
-            hits.append(Hit(entry: p, command: ([head] + rest).joined(separator: " "), env: a.env))
+            guard mayMatch(comm: p.comm), let a = args(of: p.pid),
+                  let command = matchedCommand(comm: p.comm, argv: a.argv) else { continue }
+            hits.append(Hit(entry: p, command: command, env: a.env))
         }
         return resolveOwnership(processes: procs, hits: hits, claudePIDs: claudePIDs, executablePath: Self.executablePath(of:))
     }

@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
 
-/// 沙盒聊天室的看板讀寫（nono 收緊 11/8）。沙盒裡讀不到 AI 工作台資料夾，codenv-todo 改經 socket 要資料：
+/// 沙盒聊天室的看板讀寫（nono 收緊 11/8）。沙盒裡讀不到 codenv 資料夾，codenv-todo 改經 socket 要資料：
 ///   board_read  → {data: 整份 collab.json, rev: 檔案內容的 SHA-256}
 ///   board_write → {data: 改完的整份, rev: 讀到的那份的 rev}；rev 對不上（中間有人改過）回 conflict，呼叫端重讀重做
 /// 寫入沿用 CollabBoard 的做法：同一個 .lock 的 flock、防縮水備份、暫存檔＋改名。

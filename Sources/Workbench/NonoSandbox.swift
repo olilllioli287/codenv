@@ -20,17 +20,29 @@ enum NonoSandbox {
     static let tokenService = "codenv-nono-claude"
 
     /// 檢查工作資料夾是否過廣或重疊敏感資料夾；不安全時回傳拒絕說明，安全回 nil。
-    static func validateDirectory(_ directory: String, home: String = NSHomeDirectory()) -> String? {
+    static func validateDirectory(
+        _ directory: String,
+        home: String = NSHomeDirectory(),
+        effectiveFolderName: String = Edition.effectiveDataFolderName,
+        rawConfiguredFolderName: String? = Edition.rawConfiguredDataFolderName
+    ) -> String? {
         // 沙盒會把聊天室的工作資料夾整個開放讀寫：資料夾是家目錄或根目錄＝等於沒擋，不啟動
-        let dir = URL(fileURLWithPath: directory).standardizedFileURL.resolvingSymlinksInPath().path
-        let resolvedHome = URL(fileURLWithPath: home).standardizedFileURL.resolvingSymlinksInPath().path
+        let dir = UsageSnapshotWriter.canonicalDirectoryPath(URL(fileURLWithPath: directory))
+        let resolvedHome = UsageSnapshotWriter.canonicalDirectoryPath(URL(fileURLWithPath: home))
         // APFS 預設不分大小寫：路徑只差大小寫也是同一個資料夾
-        let d = dir.lowercased(), h = resolvedHome.lowercased()
+        let d = dir.precomposedStringWithCanonicalMapping.lowercased()
+        let h = resolvedHome.precomposedStringWithCanonicalMapping.lowercased()
         if d == "/" || d == h || h.hasPrefix(d + "/") {
             return L("這段對話的工作資料夾是 \(directory)，開沙盒等於整個家目錄都能改。先「換工作資料夾…」到專案資料夾再開")
         }
         // 憑證與 codenv 自己的資料夾：設成工作資料夾（或其子資料夾，或包含它們的上層資料夾）等於把它們整個開放讀寫
-        if let bad = sensitiveRoots(home: h).first(where: { d == $0 || d.hasPrefix($0 + "/") || $0.hasPrefix(d + "/") }) {
+        // 傳原始大小寫的 resolvedHome 給 sensitiveRoots，確保區分大小寫磁碟也能解析符號連結。
+        let roots = sensitiveRoots(
+            home: resolvedHome,
+            effectiveFolderName: effectiveFolderName,
+            rawConfiguredFolderName: rawConfiguredFolderName
+        )
+        if let bad = roots.first(where: { d == $0 || d.hasPrefix($0 + "/") || $0.hasPrefix(d + "/") }) {
             if bad.hasPrefix(d + "/") {
                 return L("這段對話的工作資料夾是 \(directory)，包含敏感資料夾（\(bad)），開沙盒會把它整個開放讀寫。先「換工作資料夾…」到專案資料夾再開")
             }
@@ -114,14 +126,44 @@ enum NonoSandbox {
 
     static func resetCacheForTest() { cacheLock.lock(); cached = nil; prefetching = false; cacheLock.unlock() }
 
-    /// 不准當沙盒工作資料夾的敏感資料夾（小寫比對；h 是小寫的家目錄）
-    static func sensitiveRoots(home h: String) -> [String] {
-        [
+    /// 不准當沙盒工作資料夾的敏感資料夾（回傳 NFC 正規化後的小寫路徑，供小寫比對）。
+    /// 解析符號連結時使用原始大小寫的家目錄與 `"Library/Application Support"` 查檔案系統（相容區分大小寫磁碟），結果再轉小寫。
+    /// 同時涵蓋舊名、公版名、有效資料夾與 Info.plist 原始設定值（含解析符號連結後的實體位置）。
+    static func sensitiveRoots(
+        home rawHome: String,
+        effectiveFolderName: String = Edition.effectiveDataFolderName,
+        rawConfiguredFolderName: String? = Edition.rawConfiguredDataFolderName
+    ) -> [String] {
+        let trimmedHome = rawHome.count > 1 && rawHome.hasSuffix("/") ? String(rawHome.dropLast()) : rawHome
+        let homeLower = trimmedHome.precomposedStringWithCanonicalMapping.lowercased()
+        var roots = [
             ".ssh", ".claude", ".gnupg", ".aws", ".config",
             "library/keychains",
-            "library/application support/ai 工作台",
-            "library/application support/codenv",
-        ].map { h + "/" + $0 }
+        ].map { homeLower + "/" + $0 }
+
+        var folderNames: [String] = ["AI 工作台", "codenv"]
+        for extra in [effectiveFolderName, rawConfiguredFolderName ?? ""] {
+            let trimmed = extra.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                folderNames.append(trimmed)
+            }
+        }
+
+        var seen: Set<String> = Set(roots.map { $0.precomposedStringWithCanonicalMapping.lowercased() })
+        for name in folderNames {
+            let rawPath = trimmedHome + "/Library/Application Support/" + name
+            let rawLower = rawPath.precomposedStringWithCanonicalMapping.lowercased()
+            if seen.insert(rawLower).inserted {
+                roots.append(rawLower)
+            }
+            let resolved = UsageSnapshotWriter.canonicalDirectoryPath(URL(fileURLWithPath: rawPath))
+                .precomposedStringWithCanonicalMapping
+                .lowercased()
+            if !resolved.isEmpty && seen.insert(resolved).inserted {
+                roots.append(resolved)
+            }
+        }
+        return roots
     }
 
     enum SandboxError: Error, CustomStringConvertible {

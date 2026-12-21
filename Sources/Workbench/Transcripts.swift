@@ -1,6 +1,6 @@
 import Foundation
 
-// 非 Claude 聊天室（本機／Gemini／Codex／Copilot／Apple）的好讀紀錄：AI 工作台/transcripts/<聊天室名稱>.md
+// 非 Claude 聊天室（本機／Gemini／Codex／Copilot／Apple）的好讀紀錄：<資料夾>/transcripts/<聊天室名稱>.md
 // 起因（10/25）：Claude 聊天室要檢查 Qwen 講的對不對，可是 Qwen 的紀錄是 uuid 檔名的 jsonl、沒有時間。
 // 每回答完一則（狀態回到閒著）就從 jsonl 重寫一份 md：每則「時間｜誰」＋內容，工具輸出拿掉、工具呼叫只留一行（讀了 X），
 // codenv 自己附的那幾段（換模型交接、程式碼區位置）藏掉。聊天室改名時檔名跟著改；同名的兩段用短 id 分開。

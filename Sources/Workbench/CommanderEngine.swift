@@ -2895,7 +2895,7 @@ enum AutoWatchPolicy {
         return event == "stalled" || event == "timeout"
     }
 
-    /// 判斷是否為隔離測試實例（同時涵蓋私人版 AI 工作台與公版 codenv，絕不寫死字串比對）。
+    /// 判斷是否為隔離測試實例（同時涵蓋有效資料夾、舊名、公版 codenv 與 Info.plist 原始設定值，絕不寫死私人新名稱）。
     static func isIsolatedTestState(
         arguments: [String] = CommandLine.arguments,
         productionSupportDir: URL = Edition.formalSupportDir
@@ -2908,6 +2908,10 @@ enum AutoWatchPolicy {
         let expanded = (raw as NSString).expandingTildeInPath
         let stateCanonical = canonicalizePathEvenIfMissing(expanded)
         guard !stateCanonical.isEmpty, stateCanonical != "/" else { return false }
+        let stateURL = URL(fileURLWithPath: expanded, isDirectory: true)
+        if UsageSnapshotWriter.isInsideAnyFormalSupportDir(stateURL, primary: productionSupportDir) {
+            return false
+        }
         let prodCanonical = canonicalizePathEvenIfMissing(productionSupportDir.path)
         return stateCanonical != prodCanonical
     }
