@@ -1,0 +1,100 @@
+# 簽章 repo 做完後回呼這裡。回呼的內容一律當不可信：重新查紀錄、下載、驗簽章與公證，全部通過才建立 Release。
+name: Publish signed release
+run-name: publish ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag: {description: 版本標籤, required: true, type: string}
+      commit_sha: {description: 40 碼 commit, required: true, type: string}
+      run_id: {description: 簽章 repo 的 run 編號, required: true, type: string}
+      artifact_id: {description: 簽章 repo 的 artifact 編號, required: true, type: string}
+      dmg_sha256: {description: DMG 的 SHA-256, required: true, type: string}
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.repository == 'olilllioli287/codenv' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 20
+    environment: notarize
+    permissions:
+      contents: read
+    outputs:
+      prerelease: ${{ steps.channel.outputs.prerelease }}
+    env:
+      SOURCE_URL: https://github.com/olilllioli287/codenv.git
+      SIGN_REPO: Nanako0129/codenv-notarize
+      TAG: ${{ inputs.tag }}
+      SHA: ${{ inputs.commit_sha }}
+      RUN_ID: ${{ inputs.run_id }}
+      ARTIFACT_ID: ${{ inputs.artifact_id }}
+      DMG_SHA: ${{ inputs.dmg_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 在這裡讀，變數放在 repo 或 notarize 環境都讀得到；打錯字也會在下載之前就停
+      - name: 確認是正式版還是測試版
+        id: channel
+        env:
+          NOTARIZE_PRERELEASE: ${{ vars.NOTARIZE_PRERELEASE }}
+        run: |
+          PRE="$(scripts/notarize/release_channel.sh)"
+          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
+      - name: 查簽章紀錄並下載
+        env:
+          GH_TOKEN: ${{ secrets.NOTARIZE_ACTIONS_TOKEN }}
+        run: |
+          [[ "$DMG_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "SHA-256 格式不對" >&2; exit 1; }
+          scripts/notarize/check_request.sh "$TAG" "$SHA" "$RUNNER_TEMP/source.git"
+          scripts/notarize/check_run.sh "$SIGN_REPO" "$RUN_ID" "$ARTIFACT_ID" "$TAG" "$SHA"
+          mkdir "$RUNNER_TEMP/out"
+          DMG="codenv-${TAG#v}.dmg"
+          scripts/notarize/fetch_artifact.sh "$SIGN_REPO" "$ARTIFACT_ID" "$DMG" "$RUNNER_TEMP/out/$DMG" "$DMG_SHA"
+      - name: 驗簽章、公證、Team ID、Bundle ID、版本
+        env:
+          TEAM_ID: ${{ vars.NOTARIZE_TEAM_ID }}
+        run: |
+          scripts/notarize/verify_signed.sh "$RUNNER_TEMP/out/codenv-${TAG#v}.dmg" "${TAG#v}" \
+            io.github.olilllioli287.codenv "$TEAM_ID" arm64 "com.apple.security.automation.apple-events"
+          scripts/notarize/release_notes.sh "$RUNNER_TEMP/source.git" "$TAG" > "$RUNNER_TEMP/out/notes.md"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 7
+
+  # 有寫入權限的 job 分開：不掛載 DMG、不碰對方的 token
+  release:
+    needs: verify
+    # 一次只發一個版本，「最新版」的判斷才不會互相蓋掉。GitHub 只留一個在等：
+    # 第三個進來時，原本在等的會被取消，要自己重跑那次的 release（見 docs/notarized-release.md）
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified
+          path: ${{ runner.temp }}/out
+      - name: 建立 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          DMG_SHA: ${{ inputs.dmg_sha256 }}
+          NOTARIZE_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          test -n "$NOTARIZE_PRERELEASE"
+          scripts/notarize/publish_release.sh "$TAG" "$RUNNER_TEMP/out/codenv-${TAG#v}.dmg" "$DMG_SHA" "$RUNNER_TEMP/out/notes.md"
+          echo "已發布：https://github.com/$GH_REPO/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"

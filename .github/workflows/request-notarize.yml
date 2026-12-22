@@ -1,0 +1,53 @@
+# 推 v* 標籤後，請簽章 repo（Nanako0129/codenv-notarize）編譯、簽章、公證這個 commit。
+# 這裡沒有任何 Apple 金鑰；對方看過差異、親自核准後才會簽。流程說明：docs/notarized-release.md
+name: Request notarization
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 重新請求已經推上來的標籤，例如 v00.10.09
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: request-notarize-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  request:
+    if: github.repository == 'olilllioli287/codenv'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: notarize
+    permissions:
+      contents: read
+    env:
+      SOURCE_URL: https://github.com/olilllioli287/codenv.git
+      SIGN_REPO: Nanako0129/codenv-notarize
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 確認標籤、main 與版本號
+        id: check
+        run: |
+          [[ "$TAG" =~ ^v[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]] || { echo "標籤格式不對" >&2; exit 1; }
+          SHA="$(git ls-remote "$SOURCE_URL" "refs/tags/$TAG" "refs/tags/$TAG^{}" | sort -k2 | tail -1 | cut -f1)"
+          scripts/notarize/check_request.sh "$TAG" "$SHA" "$RUNNER_TEMP/source.git"
+          git -C "$RUNNER_TEMP/source.git" cat-file blob "$SHA:Info.plist" > "$RUNNER_TEMP/Info.plist"
+          python3 -I scripts/notarize/check_version.py "$RUNNER_TEMP/Info.plist" "$TAG"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+      - name: 觸發簽章 repo
+        env:
+          GH_TOKEN: ${{ secrets.NOTARIZE_ACTIONS_TOKEN }}
+          SHA: ${{ steps.check.outputs.sha }}
+        run: |
+          jq -n --arg tag "$TAG" --arg sha "$SHA" '{ref: "main", inputs: {tag: $tag, commit_sha: $sha}}' |
+            gh api --method POST "repos/$SIGN_REPO/actions/workflows/notarize.yml/dispatches" --input -
+          echo "已送出 ${TAG}（${SHA}），等對方核准：https://github.com/$SIGN_REPO/actions/workflows/notarize.yml" >> "$GITHUB_STEP_SUMMARY"

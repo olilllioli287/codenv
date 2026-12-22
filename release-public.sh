@@ -1,22 +1,36 @@
 #!/bin/bash
-# 公版出版（本機做好，不自動上傳）：./release-public.sh [說明]
-# 1. 在這個資料夾裡打 tag v<版本>（版本讀 Info.plist）
-# 2. 用臨時簽章（ad-hoc）編譯，做成 dmg 放進 dist/
-# 3. 最後印出要執行的 gh release create 指令，由你確認後自己跑；這支腳本不 push、不建 repo、不發 Release
+# 公版出版與本機測試包
+#   ./release-public.sh --tag <說明檔.md>   出版：在本機打標籤 v<版本>（說明檔的內容就是 Release 說明），不編譯。
+#                                          推上去之後由 GitHub Actions 接手簽章、公證、發布（docs/notarized-release.md）
+#   ./release-public.sh                    只做本機測試用的 dmg（臨時簽章），放進 dist/；不打標籤，也不能拿來發布
+# 版本讀 Info.plist。這支腳本不 push、不建 repo、不發 Release
 set -euo pipefail
+NOTES_FILE=""
+if [ "${1:-}" = --tag ]; then
+    [ -s "${2:-}" ] || { echo "用法：./release-public.sh --tag <說明檔.md>（檔案不能是空的）"; exit 1; }
+    NOTES_FILE="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+elif [ $# -gt 0 ]; then
+    echo "用法：./release-public.sh --tag <說明檔.md>（出版），或不加參數（只做本機測試用的 dmg）"; exit 1
+fi
 cd "$(dirname "$0")"
-REPO="${CODENV_RELEASE_REPO:-olilllioli287/codenv}"
 VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
 TAG="v$VER"
-NOTES="${1:-codenv $VER}"
 [ -z "$(git status --porcelain)" ] || { echo "有還沒 commit 的檔案，先 commit"; exit 1; }
-git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && echo "$TAG 已經有了，沿用" || git tag -a "$TAG" -m "codenv $VER"
+if [ -n "$NOTES_FILE" ]; then
+    [[ "$TAG" =~ ^v[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]] || { echo "版本格式要是 00.00.00：$VER"; exit 1; }
+    if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then echo "$TAG 已經有了；同一個版本不能重打，要改內容請升版號"; exit 1; fi
+    git tag -a "$TAG" --cleanup=whitespace -F "$NOTES_FILE"
+    echo "已在本機打好 ${TAG}（$(git rev-parse --short HEAD)）。確認後自己推，推了就會送出簽章請求："
+    echo
+    echo "  git push origin main \"$TAG\""
+    exit 0
+fi
 
 WORK=$(mktemp -d /tmp/codenv-public.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/dmg" "$WORK/src" dist
 # 在中性的暫存資料夾裡編譯已 commit 的內容：這個資料夾的路徑（含你的使用者名稱）就不會被編進執行檔（#filePath 會把原始碼的完整路徑寫進去）
-git archive HEAD | tar -x -C "$WORK/src"
+git archive -o "$WORK/src.tar" HEAD; tar -xf "$WORK/src.tar" -C "$WORK/src"
 CODENV_SIGN_IDENTITY=- APP="$WORK/dmg/codenv.app" "$WORK/src/build.sh" --no-open --no-register
 
 # 檢查：命令列工具一定要在 App 裡（總指揮派工、看板、記憶檢查、壓縮防失憶都靠它們）
@@ -41,14 +55,4 @@ DMG="dist/codenv-$VER.dmg"
 rm -f "$DMG"
 hdiutil create -quiet -volname "codenv $VER" -srcfolder "$WORK/dmg" -ov -format UDZO "$DMG"
 echo "做好：${DMG}（$(du -h "$DMG" | cut -f1)）"
-
-cat <<EOM
-
-確認沒問題後，自己執行下面兩行（第一次要先 gh repo create）：
-
-  git push origin main "$TAG"
-  gh release create "$TAG" "$DMG" -R "$REPO" --title "codenv $VER" --notes "$NOTES
-
-## 安裝
-下載 codenv-$VER.dmg，拖進「應用程式」。第一次打開若被擋（臨時簽章，沒有 Apple 開發者簽名）：先試著開一次，再到「系統設定 → 隱私權與安全性」往下找到 codenv，按「強制打開」；或在終端機跑 xattr -cr /Applications/codenv.app。更新後系統權限可能要重新給一次。"
-EOM
+echo "這是臨時簽章的測試包，只給自己這台電腦試用。要出版請用 ./release-public.sh --tag <說明檔.md>"
