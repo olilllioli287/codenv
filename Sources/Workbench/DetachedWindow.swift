@@ -8,6 +8,16 @@ import Combine
 // 重開 App：獨立視窗照上次的位置和大小還原（WindowLayout.detachedFrame／detachedScreen，搬動、調大小時 0.5 秒 debounce 後存）。
 // 原本的螢幕不在了就放到主螢幕，大小夾在可見範圍內；整個跑到所有螢幕外面的也拉回來。
 
+/// 主視窗的「焦點不在輸入框時按 / 跳回輸入框」在 PrefixKeys，那裡不管獨立視窗；這裡讓獨立視窗也一樣
+private final class DetachedWindow: NSWindow {
+    var onSlash: (() -> Bool)?
+    override func sendEvent(_ e: NSEvent) {
+        if e.type == .keyDown, e.keyCode == 44, e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           onSlash?() == true { return }
+        super.sendEvent(e)
+    }
+}
+
 final class DetachedWindowController: NSWindowController, NSWindowDelegate {
     let store: Store
     let windowID: UUID
@@ -26,7 +36,7 @@ final class DetachedWindowController: NSWindowController, NSWindowDelegate {
         self.store = store
         self.windowID = windowID
         host = WindowHost(store: store, workspace: workspace, boundWindow: windowID)
-        let w = NSWindow(contentRect: NSRect(x: screenPoint.x - 450, y: screenPoint.y - 320, width: 900, height: 640),
+        let w = DetachedWindow(contentRect: NSRect(x: screenPoint.x - 450, y: screenPoint.y - 320, width: 900, height: 640),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.isRestorable = false
         w.minSize = NSSize(width: 360, height: 260)
@@ -36,6 +46,7 @@ final class DetachedWindowController: NSWindowController, NSWindowDelegate {
         w.contentViewController = host
         w.setFrame(NSRect(x: screenPoint.x - 450, y: screenPoint.y - 320, width: 900, height: 640), display: false)   // 指定 contentViewController 會把視窗縮成它的大小：再設回來
         w.delegate = self
+        w.onSlash = { [weak self] in self?.slashFocus() ?? false }
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(screenPoint) }) ?? NSScreen.main {
             // 放開的位置不要讓視窗整個跑到螢幕外
             var f = w.frame
@@ -49,6 +60,17 @@ final class DetachedWindowController: NSWindowController, NSWindowDelegate {
         store.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.updateTitle() }.store(in: &bag)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// 按 / 時這個視窗目前的格子是聊天室，就照主視窗的規則跳回輸入框。回 false＝照常送給原本的對象。
+    /// 比主視窗嚴：焦點在別格（程式碼區、單字卡、網頁、瀏覽器、終端機…）或輸入法還在組字，都不搶
+    func slashFocus() -> Bool {
+        guard let w = window, w.attachedSheet == nil, let f = store.sessions.flatMap(\.windows).first(where: { $0.id == windowID })?.focused,
+              let c = host.workspace.panes[f] as? ChatPane, c.window === w else { return false }
+        if (w.firstResponder as? NSTextInputClient)?.hasMarkedText() == true { return false }
+        if let v = w.firstResponder as? NSView, !v.isDescendant(of: c),
+           sequence(first: v, next: { $0.superview }).contains(where: { $0 is any ConversationPane }) { return false }
+        return MainWindowController.slashFocus(in: w, pane: c)
+    }
 
     private func updateTitle() {
         let t = store.sessions.flatMap(\.windows).first { $0.id == windowID }
@@ -83,6 +105,8 @@ final class DetachedWindowController: NSWindowController, NSWindowDelegate {
     func saveFrameNow() {
         saveTimer?.invalidate(); saveTimer = nil
         guard !closing, let w = window, w.isVisible else { return }
+        // 全螢幕時 frame 是整個螢幕：不存（跟主視窗的 saveFrame 一樣）；退出全螢幕的 didResize 會把正確大小存回來
+        guard !w.styleMask.contains(.fullScreen) else { return }
         store.setDetachedFrame(windowID, frame: w.frame, screen: w.screen)
     }
     func windowDidMove(_ n: Notification) { scheduleFrameSave() }

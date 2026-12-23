@@ -58,6 +58,34 @@ final class CarrySteeringTests: XCTestCase {
         }
     }
 
+    /// 使用者取消、從來沒送出去的指令不能交給下一個模型：新紀錄有標記，舊紀錄（Copilot）只有緊接的 0 毫秒「已停止」。
+    /// 真的送出去才停的那則要留著，下一個模型才知道原本在做什麼。
+    func testCancelledMessagesAreNotCarried() throws {
+        func row(_ o: [String: Any]) throws -> String { String(decoding: try JSONSerialization.data(withJSONObject: o), as: UTF8.self) }
+        func user(_ t: String, _ extra: [String: Any] = [:]) -> [String: Any] {
+            let base: [String: Any] = ["type": "user", "message": ["role": "user", "content": t]]
+            return base.merging(extra) { $1 }
+        }
+        let stopped: [String: Any] = ["type": "result", "subtype": "stopped", "stopped": true, "is_error": false, "result": "已停止"]
+        let unsent = stopped.merging(["duration_ms": 0]) { $1 }, mark: [String: Any] = [CodexBridge.cancelledKey: true]
+        let rows: [[String: Any]] = [
+            user("KEEP-FIRST"), ["type": "assistant", "message": ["role": "assistant", "content": [["type": "text", "text": "KEEP-ANSWER"]]]],
+            user("MARKED", mark), unsent.merging(mark) { $1 },
+            user("LEGACY-1"), unsent, user("LEGACY-2"), unsent,
+            user("SENT-THEN-STOPPED"), stopped,
+            user("LEGACY-3"), unsent,
+        ]
+        let data = try rows.map(row).joined(separator: "\n")
+        XCTAssertEqual(ModelCarry.turns(text: data).map { $0.text }, ["KEEP-FIRST", "KEEP-ANSWER", "SENT-THEN-STOPPED"])
+        // 真正交出去的文字與檔案也不能有
+        let dir = try temporaryDirectory(), source = dir.appendingPathComponent("old.jsonl"), id = UUID()
+        try (data + "\n").write(to: source, atomically: true, encoding: .utf8)
+        let note = try XCTUnwrap(ModelCarry.note(from: source, session: id, limit: 6000, canRead: true, directory: dir))
+        let file = try String(contentsOf: dir.appendingPathComponent(id.uuidString.lowercased() + ".md"), encoding: .utf8)
+        XCTAssertTrue(file.contains("KEEP-FIRST") && file.contains("SENT-THEN-STOPPED"))
+        for t in ["MARKED", "LEGACY"] { XCTAssertFalse(note.contains(t) || file.contains(t), t) }
+    }
+
     func testTranslatedAgyAndStop() throws {
         let dir = try temporaryDirectory()
         let url = dir.appendingPathComponent("agy.jsonl")
@@ -132,6 +160,8 @@ extension CarrySteeringTests {
             printf '%s %s\n' "$run" "$line" >> trace
             case "$run $line" in old*queued*) continue ;; esac
             echo '{"event":"step_update","step_update":{"step_type":"user_input","step_index":1,"state":"DONE"}}'
+            # 真的 agy 每則都有自己的 result；舊程序那輪故意不結束，讓插話有得打斷
+            if [ "$run" = new ]; then echo '{"event":"result","result":{"status":"SUCCESS"}}'; fi
         done
         """#.write(to: script, atomically: true, encoding: .utf8)
         let sink = EventLog.testSink

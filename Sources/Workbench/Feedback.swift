@@ -123,7 +123,7 @@ enum Feedback {
         } else {
             let alert = NSAlert()
             alert.messageText = L("回報問題")
-            alert.informativeText = L("會產生一個回報檔（zip）：這一格的截圖、最近 3 天的事件紀錄（不含對話內容與完整網址）、codenv 版本、macOS、螢幕編號與解析度，加上你寫的說明。codenv 自己不會寄任何東西，由你決定怎麼送。")
+            alert.informativeText = L("會產生一個回報檔（zip）：這一格的截圖（可以不附）、最近 3 天的事件紀錄、codenv 版本、macOS、螢幕編號與解析度，加上你寫的說明。事件紀錄不含對話內容與完整網址，聊天室標題、家目錄、email 和常見的金鑰密碼格式會先遮掉，但仍可能留下檔名或專案名稱，送出前可以先打開 events.log 看過。codenv 自己不會寄任何東西，由你決定怎麼送。")
             let label = NSTextField(labelWithString: L("說明（發生了什麼事）："))
             label.font = .systemFont(ofSize: 12)
             let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 90))
@@ -211,10 +211,11 @@ enum Feedback {
             var info = "codenv 回報\n時間：\(g.string(from: Date()))\ncodenv 版本：\(Edition.version)\n\(systemLine)\n晶片：\(chip)\n螢幕：\(EventLog.screensSummary())\n"
             if let host, !host.isEmpty { info += "瀏覽器格：\(host)\n" }      // 格子的名稱常是第一句話或網頁標題，不寫進去
             info += "事件紀錄：\(count) 行（最近 3 天）\n\n說明：\n\(note)\n"
-            let eventsText = log.isEmpty ? "（沒有事件紀錄）\n" : log + "\n"
+            let titles = knownChatTitles()      // 主執行緒讀，背景才遮
             // 寫檔、壓縮都在背景做（截圖可能有幾 MB）；任何一步失敗就清掉暫存與半殘的 zip、回報失敗
             DispatchQueue.global(qos: .userInitiated).async {
                 let fm = FileManager.default
+                let eventsText = log.isEmpty ? "（沒有事件紀錄）\n" : maskedEvents(log, titles: titles) + "\n"
                 let outDir = outDirArg ?? (fm.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? Edition.home)
                 let folderName = "codenv-report-\(stamp)-\(UUID().uuidString.prefix(4).lowercased())"   // 同一秒的兩份不會互相覆蓋
                 // 外面多包一層唯一的資料夾：兩份回報（或兩個 codenv）不會共用暫存而互相刪掉
@@ -243,6 +244,53 @@ enum Feedback {
                 }
             }
         }
+    }
+
+    /// 目前所有聊天室與總指揮的名字（含封存的）
+    private static func knownChatTitles() -> [String] {
+        guard let store = (NSApp?.delegate as? AppDelegate)?.main?.store else { return [] }
+        return store.conversations.map(\.title) + store.sessions.map(\.name)
+    }
+
+    /// 事件紀錄放進回報檔之前的遮罩。本機的紀錄照舊保留標題（自己查問題要看），只有要交出去的這份遮掉。
+    /// 標題預設就是第一句話，所以三層都做：目前已知的標題、「」裡的字、以及紀錄裡沒加引號的幾種固定寫法（改過名或刪掉的聊天室只剩後兩層認得）；
+    /// 最後過一次 BugReportSanitizer（環境變數、連線字串、email、別人的路徑）。新增帶標題的紀錄請用「」包起來，SecurityAudit1222Tests.testReportMasksEveryChatTitleWrittenToEventLog 會掃原始碼檢查。
+    static func maskedEvents(_ log: String, titles: [String]) -> String {
+        let mask = "[聊天室]"
+        let known = Set(titles.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.count >= 2 }).sorted { $0.count > $1.count }
+        let unquoted: [(String, String)] = [
+            (#"(總指揮 ).+?( (?:停止了|開了|新增了))"#, "$1\(mask)$2"),
+            (#"( 停止了 ).+$"#, "$1\(mask)"),
+            (#"( 開了 ).+?(，權限 )"#, "$1\(mask)$2"),
+            (#"(（(?:目標 |target=)).+?(）)"#, "$1\(mask)$2"),
+            (#"(延後：).+?(（)"#, "$1\(mask)$2"),
+            (#"(（assigner=).+(，watchID=)"#, "$1\(mask)$2"),
+            (#"(\] 沙盒 - ).+(：)"#, "$1\(mask)$2"),
+            (#"(（保留於目標帳本清單）：).*$"#, "$1[已遮掉]"),
+        ]
+        let rules = unquoted.compactMap { p, t in (try? NSRegularExpression(pattern: p)).map { ($0, t) } }
+        let lines = log.components(separatedBy: "\n").map { raw -> String in
+            var line = raw
+            for t in known where line.contains(t) { line = line.replacingOccurrences(of: t, with: mask) }
+            line = maskQuoted(line)
+            for (re, template) in rules {
+                line = re.stringByReplacingMatches(in: line, range: NSRange(line.startIndex..., in: line), withTemplate: template)
+            }
+            return line
+        }
+        return BugReportSanitizer.redact(lines.joined(separator: "\n"))
+    }
+
+    /// 「…」裡的字換成「…」；巢狀的整段算一個，沒有收尾（紀錄太長被截掉）就遮到行尾
+    private static func maskQuoted(_ line: String) -> String {
+        guard line.contains("「") else { return line }
+        var out = "", depth = 0
+        for ch in line {
+            if ch == "「" { if depth == 0 { out += "「…」" }; depth += 1; continue }
+            if depth > 0 { if ch == "」" { depth -= 1 }; continue }
+            out.append(ch)
+        }
+        return out
     }
 
     /// 測試：算出四個網址寫進檔案，不開任何東西

@@ -32,6 +32,8 @@ struct SprintState: Codable, Equatable {
     var checkConsecutiveReminders: Int? // 連續提醒後仍未動手的次數
     var checkStuckReason: String?   // 停止提醒後顯示在衝刺卡片上的原因
     var checkNudgeRound: String?    // 正常回覆或模型失敗後，可由閒置 nudge 接手的回合
+    var checkFailures: Int?         // 這次衝刺模型檢查失敗幾次；到上限就不再呼叫
+    var checkRetryAt: Date?         // 上次失敗後，最早何時可以再試
 }
 
 final class SprintStore: ObservableObject {

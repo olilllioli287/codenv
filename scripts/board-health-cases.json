@@ -1,0 +1,233 @@
+[
+ {
+  "name": "完整",
+  "board": {
+   "items": [
+    {
+     "id": "i",
+     "col": "done",
+     "text": "項目",
+     "by": null
+    }
+   ],
+   "goals": [
+    {
+     "id": "g",
+     "title": "目標",
+     "status": "active",
+     "steps": [
+      {
+       "id": "s",
+       "text": "步驟",
+       "state": "todo"
+      },
+      {
+       "id": "s",
+       "text": "步驟",
+       "state": "todo"
+      }
+     ]
+    }
+   ],
+   "findings": [
+    {
+     "id": "f",
+     "text": "發現"
+    }
+   ],
+   "autoApprove": true
+  },
+  "valid": 5,
+  "bad": 0
+ },
+ {
+  "name": "步驟的選填欄位型別不對：畫面只當成沒有，目標還在",
+  "board": {
+   "goals": [
+    {
+     "id": "g",
+     "title": "目標",
+     "status": "active",
+     "steps": [
+      {
+       "id": "s",
+       "text": "步驟",
+       "state": "todo",
+       "owner": 123,
+       "at": [],
+       "attempt": "1",
+       "cancel": "x",
+       "rejectCount": "2",
+       "note": {}
+      }
+     ]
+    }
+   ]
+  },
+  "valid": 2,
+  "bad": 0
+ },
+ {
+  "name": "步驟缺必要欄位：整個目標讀不出來",
+  "board": {
+   "goals": [
+    {
+     "id": "g",
+     "title": "目標",
+     "status": "active",
+     "steps": [
+      {
+       "id": "s",
+       "text": "步驟",
+       "state": "todo"
+      },
+      {
+       "id": "s"
+      }
+     ]
+    }
+   ]
+  },
+  "valid": 0,
+  "bad": 1
+ },
+ {
+  "name": "步驟必要欄位型別不對",
+  "board": {
+   "goals": [
+    {
+     "id": "g",
+     "title": "目標",
+     "status": "active",
+     "steps": [
+      {
+       "id": "s",
+       "text": "步驟",
+       "state": 1
+      }
+     ]
+    }
+   ]
+  },
+  "valid": 0,
+  "bad": 1
+ },
+ {
+  "name": "目標沒有步驟欄位",
+  "board": {
+   "goals": [
+    {
+     "id": "g",
+     "title": "目標",
+     "status": "active"
+    }
+   ]
+  },
+  "valid": 0,
+  "bad": 1
+ },
+ {
+  "name": "目標的選填欄位型別不對",
+  "board": {
+   "goals": [
+    {
+     "id": "g",
+     "title": "目標",
+     "status": "active",
+     "steps": [],
+     "by": 1
+    },
+    {
+     "id": "g",
+     "title": "目標",
+     "status": "active",
+     "steps": [],
+     "done": 2
+    },
+    {
+     "id": "g",
+     "title": "目標",
+     "status": "active",
+     "steps": [],
+     "autoApproved": "yes"
+    },
+    {
+     "id": "g",
+     "title": "目標",
+     "status": "active",
+     "steps": [],
+     "autoApproved": 1
+    },
+    {
+     "id": "g",
+     "title": "目標",
+     "status": "active",
+     "steps": [],
+     "autoApproved": null,
+     "at": null
+    }
+   ]
+  },
+  "valid": 1,
+  "bad": 4
+ },
+ {
+  "name": "項目的選填欄位型別不對",
+  "board": {
+   "items": [
+    {
+     "id": "i",
+     "col": "done",
+     "text": "項目",
+     "doneAt": 5
+    }
+   ]
+  },
+  "valid": 0,
+  "bad": 1
+ },
+ {
+  "name": "空值與純值",
+  "board": {
+   "items": [
+    null,
+    "字串",
+    3,
+    []
+   ],
+   "goals": [
+    null
+   ],
+   "findings": [
+    null,
+    {
+     "id": "f"
+    }
+   ]
+  },
+  "valid": 0,
+  "bad": 7
+ },
+ {
+  "name": "欄位不是陣列",
+  "board": {
+   "items": {},
+   "goals": "x",
+   "findings": null
+  },
+  "valid": 0,
+  "bad": 2
+ },
+ {
+  "name": "不認得的陣列照元素數",
+  "board": {
+   "others": [
+    1,
+    null,
+    {}
+   ]
+  },
+  "valid": 3,
+  "bad": 0
+ }
+]

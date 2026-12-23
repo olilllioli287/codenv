@@ -33,8 +33,11 @@ with tempfile.TemporaryDirectory(prefix="search-test-") as d:
     with open(os.path.join(state, "state.json"), "w") as f:
         json.dump({"conversations": [{"id": conv, "claudeSession": sid.upper(), "title": "設計聊天室"},
                                      {"id": "BBBBBBBB-0000-0000-0000-000000000002", "title": "本機聊天"}]}, f)
+    with open(os.path.join(state, "sandbox-chats.json"), "w") as f:
+        json.dump({"version": 1, "chats": {}}, f)
     with open(os.path.join(state, "transcripts", "本機聊天.md"), "w", encoding="utf-8") as f:
-        f.write("# 本機聊天\n\n## 2026-10-25 14:29｜使用者\n\n你好，請介紹 Bolt-E4B\n\n## 2026-10-25 14:30｜Bolt-E4B\n\n我是本機模型 Bolt-E4B。\n")
+        f.write("# 本機聊天\n\n## 2026-10-25 14:29｜使用者\n\n你好，請介紹 Bolt-E4B\n\n## 2026-10-25 14:30｜Bolt-E4B\n\n我是本機模型 Bolt-E4B。\n"
+                "\n## 2026-10-25 14:31｜Gemini\n\n改名前的回答 kumquat\n\n## 2026-10-25 14:32｜agy\n\n改名後的回答 kumquat\n")
     with open(os.path.join(state, "transcripts", ".index.json"), "w") as f:
         json.dump({"BBBBBBBB-0000-0000-0000-000000000002": "本機聊天.md"}, f)
 
@@ -54,6 +57,7 @@ with tempfile.TemporaryDirectory(prefix="search-test-") as d:
     assert hits("zebracorn") == [] and hits("quokkaquux") == [] and hits("narwhalnoodle") == [], "系統提醒／工具輸出／meta 不收"
     assert len(hits("真正的問題")) == 1
     assert [h["chat"] for h in hits("Bolt-E4B")] == ["本機聊天", "本機聊天"], "md 紀錄也搜得到，最新在前"
+    assert [(h["role"], h["chat"]) for h in hits("kumquat")] == [("assistant", "本機聊天")] * 2, "agy 的回答以前標 Gemini、現在標 agy，兩種都讀得懂"
     assert hits("Bolt-E4B")[0]["role"] == "assistant" and hits("Bolt-E4B")[0]["conv"] == "BBBBBBBB-0000-0000-0000-000000000002"
     assert len(hits("Bolt-E4B", "--chat", "本機")) == 2 and hits("Bolt-E4B", "--chat", "設計") == [], "--chat"
     assert hits("全文檢索", "--since", "7d") == [] and len(hits("全文檢索", "--since", "30d")) == 1, "--since"

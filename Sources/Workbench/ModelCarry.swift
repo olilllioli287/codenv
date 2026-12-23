@@ -71,13 +71,27 @@ enum ModelCarry {
 
     static func turns(text data: String) -> [(user: Bool, text: String)] {
         var out: [(Bool, String)] = []
+        var beforeUser: (count: Int, last: String?)?   // 最近那則使用者訊息加進來之前的樣子
         for line in data.split(separator: "\n") {
+            // 舊紀錄（Copilot）的取消沒有標記：從沒送出去的那則，後面緊接一列 0 毫秒的「已停止」。送出後才停的不是 0 毫秒，要留著
+            if beforeUser != nil, line.contains("\"stopped\""), line.contains("\"duration_ms\""),
+               let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+               o["type"] as? String == "result", o["stopped"] as? Bool == true, (o["duration_ms"] as? NSNumber)?.intValue == 0 {
+                if let b = beforeUser {
+                    out.removeLast(out.count - b.count)
+                    if let last = b.last, !out.isEmpty { out[out.count - 1].1 = last }
+                }
+                beforeUser = nil
+                continue
+            }
             guard line.contains("\"message\""), line.contains("\"user\"") || line.contains("\"assistant\""),
                   let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let type = o["type"] as? String, type == "user" || type == "assistant",
                   o["isMeta"] as? Bool != true, o["isReplay"] as? Bool != true,
+                  o[CodexBridge.cancelledKey] as? Bool != true,   // 使用者取消、沒送出去的，不能交給下一個模型去做
                   o["isCompactSummary"] as? Bool != true,   // 自動壓縮的摘要不是的話（前面的原文都還在紀錄裡）
                   let msg = o["message"] as? [String: Any] else { continue }
+            beforeUser = nil   // 回答、工具結果都算「有動過」
             var parts: [String] = []
             if let s = msg["content"] as? String { parts = [s] }
             else if let blocks = msg["content"] as? [[String: Any]] {
@@ -92,6 +106,7 @@ enum ModelCarry {
             }
             text = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
+            if type == "user" { beforeUser = (out.count, out.last?.1) }
             // 同一個人連著幾則（AI 叫工具前後各說一點）併成一則
             if let last = out.last, last.0 == (type == "user") { out[out.count - 1].1 += "\n" + text } else { out.append((type == "user", text)) }
         }
@@ -150,7 +165,7 @@ enum ModelCarry {
 
     /// 不是 Claude 的紀錄：看放在哪個資料夾（<資料夾>/agy、codex…）
     static func family(_ url: URL) -> String {
-        ["agy": "Gemini", "codex": "Codex", "copilot": "Copilot", "local": "本機模型", "apple": "Apple 模型"][url.deletingLastPathComponent().lastPathComponent] ?? "前一個模型"
+        ["agy": "agy", "codex": "Codex", "copilot": "Copilot", "local": "本機模型", "apple": "Apple 模型"][url.deletingLastPathComponent().lastPathComponent] ?? "前一個模型"
     }
 
     static func render(_ turns: [(user: Bool, text: String)], model: String) -> String {

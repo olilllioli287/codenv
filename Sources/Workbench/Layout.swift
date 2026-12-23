@@ -161,6 +161,8 @@ struct SessionLayout: Codable, Identifiable, Equatable {
     var soloMode: Bool? = nil
 
     var isSoloMode: Bool { soloMode == true }
+    /// 首頁的總指揮（有涵蓋的分組，空的也算）
+    var isCommander: Bool { area == nil && groups != nil }
 }
 
 /// 舊存檔沒有總指揮欄位，照 WindowLayout 的慣例用手寫解碼保留相容性；選「預設」時以 encodeIfPresent 省略 nameColor 鍵
@@ -661,7 +663,7 @@ extension Store {
         if let si = sessionIndex, let wi = windowIndex, let w = Optional(sessions[si].windows[wi]), let f = w.focused, let root = w.root,
            root.leaves.count >= 2, conversation(f) != nil {
             Store.closed.append(.pane(session: sessions[si].id, window: w.id, before: root, pane: f))
-            if Store.closed.count > 20 { Store.closed.removeFirst() }
+            Store.trimClosed()
         }
         editWindow { w in
             guard let f = w.focused, let root = w.root else { return }
@@ -739,14 +741,21 @@ extension Store {
         syncSelection()
     }
 
-    /// 剛關掉的格子和 Window（⌘ ⇧ T 照相反順序一個一個找回來，不管是關格還是關 Window）：只記這次開 App 期間，最多 20 個。
+    /// 剛關掉的格子、Window 和刪掉的總指揮（⌘ ⇧ T 照相反順序一個一個找回來，不管是關格還是關 Window）：只記這次開 App 期間，最多 20 個。
     /// window 的 placeholder：關的是最後一個時補上的空 Window，找回來時它還空著就換掉。
     /// pane 的 before：關之前整個 Window 的版面（放回原位、原比例用）
     enum Closed {
         case window(session: UUID, index: Int, window: WindowLayout, placeholder: UUID?)
         case pane(session: UUID, window: UUID, before: PaneNode, pane: UUID)
+        /// 刪掉的總指揮：index＝原本在 sessions 裡的位置。不存檔，只有這次開 App 期間找得回來
+        case commander(SessionLayout, index: Int)
     }
     static var closed: [Closed] = []
+    /// 格子和 Window 最多記 20 個；刪掉的總指揮不佔名額、也不會被擠掉（刪除時答應過 codenv 關掉之前都能復原）
+    static func trimClosed() {
+        func isCommander(_ c: Closed) -> Bool { if case .commander = c { return true }; return false }
+        while closed.filter({ !isCommander($0) }).count > 20, let i = closed.firstIndex(where: { !isCommander($0) }) { closed.remove(at: i) }
+    }
 
     func closeWindow() {
         guard let si = sessionIndex, let wi = windowIndex else { return }
@@ -768,7 +777,7 @@ extension Store {
                 return !old.isEmpty && old.isSubset(of: mine)
             }
             Store.closed.append(.window(session: sessions[si].id, index: wi, window: closed, placeholder: placeholder))
-            if Store.closed.count > 20 { Store.closed.removeFirst() }
+            Store.trimClosed()
         }
         normalizeCurrent(si, near: wi)
         syncSelection()
@@ -781,6 +790,10 @@ extension Store {
         while let item = Store.closed.popLast() {
             if case .pane(let sid, let wid, let before, let pane) = item {
                 if reopenPane(session: sid, window: wid, before: before, pane: pane) { return true }
+                continue
+            }
+            if case .commander(let s, let index) = item {
+                if restoreCommander(s, at: index) { return true }
                 continue
             }
             guard case .window(let session, let index, let window, let placeholder) = item else { continue }
@@ -940,7 +953,8 @@ extension Store {
 
     func closeSession() {
         if scope != nil { scoped(nil) { closeSession() }; return }
-        guard let si = sessionIndex else { return }
+        // 總指揮也是一個 Session：不能當成一般版面關掉，要走 deleteCommander（講清楚會移除什麼、可以復原）
+        guard let si = sessionIndex, !sessions[si].isCommander else { return }
         let i = areaSessions.firstIndex { $0.id == sessions[si].id } ?? 0
         sessions.remove(at: si)
         ensureAreaSession()     // 這一區關光了：補一個空的

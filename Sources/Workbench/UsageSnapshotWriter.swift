@@ -693,6 +693,8 @@ final class UsageSnapshotWriter {
             "remaining_pct": remaining,
             "reset_at": UsageMonitor.validResetDate(bucket.resetAt).map(AgySwapUsageCache.formatISO8601UTC) ?? NSNull(),
         ]
+        // 選填：Syrtis 各窗採樣時間不同，讀的人要看這個窗自己的時間；其他來源跟帳號的 read_at 相同就不寫。
+        if let sampledAt = bucket.sampledAt { out["sampled_at"] = AgySwapUsageCache.formatISO8601UTC(sampledAt) }
         if bucket.isNotStarted {
             out["status"] = "not_started"
         } else if bucket.isResetExpired(now: now) {

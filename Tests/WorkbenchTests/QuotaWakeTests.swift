@@ -1881,8 +1881,9 @@ extension QuotaWakeTests {
         let iso = ISO8601DateFormatter()
         let day = Calendar.current.startOfDay(for: Date())
         let now = day.addingTimeInterval(36000)
-        for offset in [-172800, -7201, -7200, 60] {
-            let reset = day.addingTimeInterval(Double(400000 + offset))
+        for (i, offset) in [-172800, -7201, -7200, 60].enumerated() {
+            // 每筆代表不同週期。真實的週窗相差數天；120 秒內視為同一窗（/usage 只印到分鐘，前後讀到會差一分鐘）。
+            let reset = day.addingTimeInterval(Double(400000 + i * 3600))
             let row: [String: Any] = ["pool": "Claude Code · " + L("每週"), "remaining": 70,
                 "timestamp": iso.string(from: day.addingTimeInterval(Double(offset))), "resetAt": iso.string(from: reset)]
             var data = try JSONSerialization.data(withJSONObject: row)
@@ -2084,8 +2085,16 @@ extension QuotaWakeTests {
         }
         c.maxTrip = trip(1799, -5)
         XCTAssertFalse(c.canReturn(now, usage: usage(), overBudget: false))
+        // 12/22 改規則：官方的額外重置會讓用量提早歸零，但原訂重置時間不變。以前一律等到原訂時間，
+        // 會白花好幾天備援帳號的額度，所以讀到明確歸零就能提早切回；沒有歸零的證據仍要等。
         c.maxTrip = trip(1800, 10)
-        XCTAssertFalse(c.canReturn(now, usage: usage(), overBudget: false))
+        XCTAssertTrue(c.canReturn(now, usage: usage(), overBudget: false))
+        XCTAssertFalse(c.canReturn(now, usage: usage(60), overBudget: false), "剩 40% 但沒有歸零的證據，仍要等原訂重置")
+        c.maxTrip?.used = 65
+        XCTAssertFalse(c.canReturn(now, usage: usage(60), overBudget: false), "限額事件早於讀數、用量只差幾點，不算歸零")
+        XCTAssertTrue(c.canReturn(now, usage: usage(5), overBudget: false))
+        c.maxTrip?.used = 100
+        XCTAssertFalse(c.canReturn(now, usage: usage(76), overBudget: false), "提早切回要兩窗都剩 25% 以上")
         c.maxTrip = trip(1800, -10)
         XCTAssertFalse(c.canReturn(now, usage: usage(0, 20), overBudget: false))
         XCTAssertFalse(c.canReturn(now, usage: usage(100), overBudget: false))

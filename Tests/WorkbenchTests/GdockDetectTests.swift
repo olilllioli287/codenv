@@ -208,7 +208,7 @@ final class GdockDetectTests: XCTestCase {
         ])
     }
 
-    func testEventAndScanDeduplicateGdockInRunningListAndSwitchJobs() {
+    func testEventAndScanDeduplicateGdockInRunningListAndSwitchJobs() throws {
         let activity = SessionActivity()
         let chatID = UUID()
         activity.register(chatID, pid: { self.claudePID })
@@ -242,7 +242,9 @@ final class GdockDetectTests: XCTestCase {
             ]]
         ], conversation: chatID, directory: nil)
 
-        let scanned1 = ScannedProcess(pid: 701, command: "gdock --timeout 300 問題", started: t0)
+        activity.observe(["type": "user", "message": ["content": [["type": "tool_result", "tool_use_id": "tool-gdock-1"]]], "tool_use_result": ["backgroundTaskId": "bg-gdock-1"]], conversation: chatID, directory: nil)
+        let shell = ScannedProcess.Shell(pid: 700, started: Date(), key: try XCTUnwrap(ProcessScan.key("python3 /Users/test/.local/share/geminidock/gdock --timeout 300 \"問題\"")))
+        let scanned1 = ScannedProcess(pid: 701, command: "gdock --timeout 300 問題", started: t0, shell: shell)
         activity.applyScanResults([claudePID: [scanned1]], owners: owners)
 
         XCTAssertEqual(activity.scanned[chatID]?.count, 1)
@@ -268,7 +270,7 @@ final class GdockDetectTests: XCTestCase {
         XCTAssertEqual(SessionActivity.switchJobs(events: [], fresh: [scanned1]), ["gdock --timeout 300 問題"])
     }
 
-    func testForegroundGdockEventDeduplicatesWithScannedProcess() {
+    func testForegroundGdockEventDeduplicatesWithScannedProcess() throws {
         let activity = SessionActivity()
         let chatID = UUID()
         activity.register(chatID, pid: { self.claudePID })
@@ -289,7 +291,7 @@ final class GdockDetectTests: XCTestCase {
             ]
         ], conversation: chatID, directory: nil)
 
-        let scanned = ScannedProcess(pid: 801, command: "gdock 前景問題", started: t0)
+        let scanned = ScannedProcess(pid: 801, command: "gdock 前景問題", started: t0, shell: .init(pid: 800, started: Date(), key: try XCTUnwrap(ProcessScan.key(#"gdock "前景問題""#))))
         activity.applyScanResults([claudePID: [scanned]], owners: owners)
 
         let running = activity.running(chatID)
@@ -311,7 +313,7 @@ final class GdockDetectTests: XCTestCase {
             "copilot -p hi"
         )
 
-        XCTAssertEqual(SessionActivity.externalModel(in: "agy --model gemini-4-neon-high -p hi"), "Gemini 4 Neon・high")
+        XCTAssertEqual(SessionActivity.externalModel(in: "agy --model gemini-4-neon-high -p hi"), "agy Gemini 4 Neon・high")
         XCTAssertEqual(SessionActivity.externalModel(in: "codex -m gpt-6.3-astra exec hi"), "Codex gpt-6.3-astra")
         XCTAssertEqual(SessionActivity.externalModel(in: "copilot -p hi"), "Copilot")
         XCTAssertEqual(SessionActivity.externalModel(in: "python3 /Users/test/tools/muse2api.py --port 18610"), "Muse")

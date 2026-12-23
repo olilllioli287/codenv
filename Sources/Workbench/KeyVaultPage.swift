@@ -67,7 +67,7 @@ struct KeyVaultPage: View {
         for s in KeyVault.allServices() where !shown.contains(s) {
             let id = String(s.dropFirst(KeyVault.prefix.count))
             let svc = KeyService.find(id)
-            list.append(KeyRowInfo(id: s, name: svc?.name ?? id, note: "", signup: svc?.signup ?? "", service: nil))
+            list.append(KeyRowInfo(id: s, name: svc?.name ?? KeyVault.displayName(service: s) ?? id, note: "", signup: svc?.signup ?? "", service: nil))
         }
         rows = list
         learnedFeatures = KeyGuard.learnedFeatures()
@@ -109,12 +109,17 @@ private struct KeyRow: View {
     @State private var adopting = false
 
     var body: some View {
-        let st = KeyVault.status(service: info.id)
+        let presence = KeyVault.presence(service: info.id)
+        let st = KeyVault.status(of: presence)
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(info.name).fontWeight(.medium)
-                Text(st.exists ? (st.last4.map { L("已設定（…") + $0 + "）" } ?? L("已設定")) : L("未設定"))
-                    .font(.caption).foregroundStyle(st.exists ? Color.green : Color.secondary)
+                if case .unknown(let code) = presence {
+                    Text(L("查不到狀態（鑰匙圈錯誤碼 \(code)）")).font(.caption).foregroundStyle(.orange)
+                } else {
+                    Text(st.exists ? (st.last4.map { L("已設定（…") + $0 + "）" } ?? L("已設定")) : L("未設定"))
+                        .font(.caption).foregroundStyle(st.exists ? Color.green : Color.secondary)
+                }
                 if !info.note.isEmpty { Text(info.note).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                 Spacer()
                 if !info.signup.isEmpty, let u = URL(string: info.signup) { Link(L("去申請"), destination: u).font(.caption) }
@@ -148,7 +153,7 @@ private struct KeyRow: View {
             case .adopt:
                 Button(L("重新存")) { adopt() }
             case .overwrite:
-                Button(L("覆蓋"), role: .destructive) { commitSave(paste) }
+                Button(L("覆蓋"), role: .destructive) { commitSave(paste, overwrite: true) }
             case .delete:
                 Button(L("刪除"), role: .destructive) { KeyVault.delete(service: info.id); result = nil; onChange() }
             case nil:
@@ -187,22 +192,23 @@ private struct KeyRow: View {
     }
 
     private func save() {
-        let existingKey = KeyVault.status(service: info.id).exists
+        let existingKey: Bool
+        do { existingKey = try KeyVault.exists(service: info.id) } catch { self.error = error.localizedDescription; return }      // 欄位留著，可以再存一次
         switch KeyVaultPageInput.saveAction(rawInput: paste, hasExistingKey: existingKey) {
         case .ignore:
             return
         case .save(let k):
-            commitSave(k)
+            commitSave(k, overwrite: false)
         case .confirmOverwrite:
             pending = .overwrite
         }
     }
 
-    private func commitSave(_ raw: String) {
+    private func commitSave(_ raw: String, overwrite: Bool) {
         let k = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return }
         paste = ""                                       // 先清空欄位，金鑰不留在畫面狀態裡
-        if let e = KeyVault.set(service: info.id, key: k) { error = e; return }
+        if let e = KeyVault.set(service: info.id, key: k, name: nil, overwrite: overwrite) { error = e; return }
         error = nil; result = nil
         onChange()
     }

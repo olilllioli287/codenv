@@ -141,7 +141,7 @@ enum S2T {
         /// 同步轉換：以換行切段，命中快取直接沿用，所有未命中段落合併成單一 opencc 程序批次處理；失敗或行數不符退回字表。
         func convert(_ text: String) -> String {
             guard !text.isEmpty else { return text }
-            let segments = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let segments = text.textLines().map(String.init)
             var resolved = [String?](repeating: nil, count: segments.count)
             var missingOrder: [String] = []
             var missingSet: Set<String> = []
@@ -183,7 +183,7 @@ enum S2T {
         /// 非阻塞轉換（主執行緒安全）：只查快取，未命中先退回字表並排程背景預熱，不開同步程序。
         func convertCachedOrTable(_ text: String) -> String {
             guard !text.isEmpty else { return text }
-            let segments = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let segments = text.textLines().map(String.init)
             var out: [String] = []
             out.reserveCapacity(segments.count)
             var missingOrder: [String] = []
@@ -213,7 +213,7 @@ enum S2T {
         /// 背景預熱段落快取（不阻塞呼叫執行緒）。
         func prewarm(paragraphs: [String]) {
             let normalized = paragraphs
-                .flatMap { $0.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) }
+                .flatMap { $0.textLines().map(String.init) }
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             guard !normalized.isEmpty else { return }
             prewarmQueue.async { [weak self] in
@@ -279,7 +279,7 @@ enum S2T {
             }
             // 移除至多一個尾端換行（對應輸入尾端加上的 "\n"）；多出空行會造成行數不符而整批退回字表。
             let trimmed = rawOutput.hasSuffix("\n") ? String(rawOutput.dropLast()) : rawOutput
-            let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let lines = trimmed.textLines().map(String.init)
             guard lines.count == paragraphs.count else { return nil }
             var map: [String: String] = [:]
             map.reserveCapacity(paragraphs.count)

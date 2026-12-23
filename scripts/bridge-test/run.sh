@@ -4,7 +4,7 @@ set -e
 here="$(cd -- "$(dirname -- "$0")" && pwd)"; src=$here/../../Sources/Workbench
 out=$(mktemp -d); trap 'rm -rf $out' EXIT
 mkdir -p "${TMPDIR}codenv-test-codex"
-swiftc -o "$out/codex" "$here/stubs.swift" "$here/codex/main.swift" "$src/CodexBridge.swift" "$src/CopilotBridge.swift" "$src/ImageCache.swift"
+swiftc -o "$out/codex" "$here/stubs.swift" "$here/codex/main.swift" "$src/CodexBridge.swift" "$src/CopilotBridge.swift" "$src/TerminalTurnOutcome.swift" "$src/ImageCache.swift" "$src/TextLines.swift" "$src/PatchPaths.swift"
 swiftc -o "$out/agy" "$here/stubs.swift" "$here/agystub.swift" "$here/agy/main.swift" "$src/AgyBridge.swift" "$src/RetryPolicy.swift" "$src/ImageCache.swift"
 "$out/codex"
 "$out/agy"

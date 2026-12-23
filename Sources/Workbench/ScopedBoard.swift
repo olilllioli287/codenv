@@ -17,38 +17,52 @@ enum ScopedBoard {
 
     private static func rev(_ d: Data) -> String { SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
 
-    private static func withLock<T>(_ body: () -> T) -> T? {
-        let url = CollabBoardModel.todoFile
+    private static func withLock<T>(_ url: URL, _ body: () -> T) -> T? {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let fd = Darwin.open(url.path + ".lock", O_CREAT | O_RDWR, 0o600)
-        guard fd >= 0, flock(fd, LOCK_EX) == 0 else { if fd >= 0 { close(fd) }; return nil }
+        let fd = Darwin.open(url.path + ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        var info = stat()
+        guard fd >= 0, fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, flock(fd, LOCK_EX) == 0 else { if fd >= 0 { close(fd) }; return nil }
         defer { flock(fd, LOCK_UN); close(fd) }
         return body()
     }
 
-    static func read() -> [String: Any] {
-        let url = CollabBoardModel.todoFile
-        guard let r = withLock({ () -> [String: Any] in
-            guard FileManager.default.fileExists(atPath: url.path) else { return ["ok": true, "data": [String: Any](), "rev": ""] }
-            guard let d = try? Data(contentsOf: url), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else {
-                return ["ok": false, "error": "collab.json 讀不了（空檔或格式壞了）"]
+    private enum Loaded { case missing, board([String: Any], Data), refused(String) }
+    /// 讀跟寫共用，拿到鎖才叫（等鎖的時候可能被換掉）。只認自己的一般檔：跟 App 自己改看板的規則一樣（CollabBoard.edit）不跟捷徑，
+    /// 不然沙盒聊天室讀得到外面的檔，寫回去還會把捷徑換成一般檔、把外面的內容抄進備份
+    private static func load(_ url: URL, owner: uid_t) -> Loaded {
+        if UnattendedPathGuard.isSymlinkPath(url) { return .refused("看板檔（collab.json）是捷徑，沙盒聊天室不能用（原檔沒動）") }
+        var info = stat()
+        if lstat(url.path, &info) == 0, info.st_uid != owner { return .refused("看板檔（collab.json）是別人擁有的檔，沙盒聊天室不能用（原檔沒動）") }
+        switch UnattendedModeStore.safeReadRegularFile(url) {
+        case .notFound: return .missing
+        case .data(let d):
+            if let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] { return .board(o, d) }
+            return .refused("collab.json 格式壞了（原檔沒動）")
+        case .failed(let why): return .refused("collab.json 讀不了：\(why)（原檔沒動）")
+        }
+    }
+
+    /// owner：測試用
+    static func read(file url: URL = CollabBoardModel.todoFile, owner: uid_t = geteuid()) -> [String: Any] {
+        guard let r = withLock(url, { () -> [String: Any] in
+            switch load(url, owner: owner) {
+            case .missing: return ["ok": true, "data": [String: Any](), "rev": ""]
+            case .board(let o, let d): return ["ok": true, "data": o, "rev": rev(d)]
+            case .refused(let why): return ["ok": false, "error": why]
             }
-            return ["ok": true, "data": o, "rev": rev(d)]
         }) else { return ["ok": false, "error": "看板檔的鎖拿不到"] }
         return r
     }
 
-    static func write(data: Any?, rev given: String) -> [String: Any] {
+    static func write(data: Any?, rev given: String, file url: URL = CollabBoardModel.todoFile, owner: uid_t = geteuid()) -> [String: Any] {
         guard let new = data as? [String: Any] else { return ["ok": false, "error": "board_write 要帶整份 data（物件）"] }
-        let url = CollabBoardModel.todoFile
-        guard let r = withLock({ () -> [String: Any] in
+        guard let r = withLock(url, { () -> [String: Any] in
             var old: [String: Any] = [:]
-            var oldRev = ""
-            if FileManager.default.fileExists(atPath: url.path) {
-                guard let d = try? Data(contentsOf: url), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else {
-                    return ["ok": false, "error": "collab.json 讀不了或格式壞了，沒有改任何東西"]
-                }
-                old = o; oldRev = rev(d)
+            var oldRev = "", oldBytes: Data?
+            switch load(url, owner: owner) {
+            case .missing: break
+            case .board(let o, let d): old = o; oldRev = rev(d); oldBytes = d
+            case .refused(let why): return ["ok": false, "error": why]
             }
             if oldRev != given { return ["ok": false, "conflict": true, "error": "看板剛被別人改過，請重讀再改"] }
             for key in ["items", "goals", "findings"] where old[key] != nil && new[key] == nil {
@@ -66,21 +80,23 @@ enum ScopedBoard {
             guard let out = try? JSONSerialization.data(withJSONObject: new, options: [.prettyPrinted, .sortedKeys]), out.count <= maxBytes else {
                 return ["ok": false, "error": "看板資料太大或無法編碼"]
             }
-            if FileManager.default.fileExists(atPath: url.path) { preserveBackups(for: url, newCount: newCount) }
-            let tmp = url.deletingLastPathComponent().appendingPathComponent(".collab.\(getpid()).scoped.tmp")
-            guard FileManager.default.createFile(atPath: tmp.path, contents: out, attributes: [.posixPermissions: 0o600]), rename(tmp.path, url.path) == 0 else {
-                try? FileManager.default.removeItem(at: tmp)
-                return ["ok": false, "error": "看板檔寫不進去"]
-            }
+            if let oldBytes { preserveBackups(for: url, current: oldBytes, newCount: newCount) }
+            do { try UnattendedModeStore.atomicWriteBytes(out, to: url, tmpPrefix: "collab") }
+            catch { return ["ok": false, "error": "看板檔寫不進去"] }
             return ["ok": true, "rev": rev(out)]
         }) else { return ["ok": false, "error": "看板檔的鎖拿不到"] }
         return r
     }
 
-    private static func preserveBackups(for url: URL, newCount: Int) {
+    private static func preserveBackups(for url: URL, current: Data, newCount: Int) {
         let backups = (0..<backupCount).map { URL(fileURLWithPath: url.path + ".bak" + ($0 == 0 ? "" : ".\($0)")) }
+        // 備份的位置上要是捷徑，它指到的不是這裡的備份：不讀、不算、不往後搬，只把捷徑換成真的備份，指到的檔不動
+        func saved(_ backup: URL) -> Data? {
+            if case .data(let data) = UnattendedModeStore.safeReadRegularFile(backup) { return data }
+            return nil
+        }
         let counts = backups.compactMap { backup -> Int? in
-            guard let data = try? Data(contentsOf: backup),
+            guard let data = saved(backup),
                   let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
             return CollabBoardModel.elementCount(object)
         }
@@ -88,10 +104,9 @@ enum ScopedBoard {
 
         for index in stride(from: backupCount - 2, through: 0, by: -1) {
             let source = backups[index]
-            guard let data = try? Data(contentsOf: source) else { continue }
+            guard let data = saved(source) else { continue }
             writeBackup(data, to: backups[index + 1])
         }
-        guard let current = try? Data(contentsOf: url) else { return }
         writeBackup(current, to: backups[0])
     }
 

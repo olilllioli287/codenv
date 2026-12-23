@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // 非 Claude 聊天室（本機／Gemini／Codex／Copilot／Apple）的好讀紀錄：<資料夾>/transcripts/<聊天室名稱>.md
@@ -94,7 +95,7 @@ enum Transcripts {
     static func family(_ url: URL) -> String {
         var folder = url.deletingLastPathComponent().lastPathComponent
         if folder.hasPrefix("codenv-test-") { folder = String(folder.dropFirst(12)) }
-        return ["agy": "Gemini", "codex": "Codex", "copilot": "Copilot", "local": "本機模型", "apple": "Apple 模型"][folder] ?? "前一個模型"
+        return ["agy": "agy", "codex": "Codex", "copilot": "Copilot", "local": "本機模型", "apple": "Apple 模型"][folder] ?? "前一個模型"
     }
 
     /// 檔名：聊天室名稱去掉不合法字元；跟別的聊天室同名就加短 id
@@ -102,19 +103,47 @@ enum Transcripts {
     /// 非 Claude 聊天室記一行進自己的紀錄檔。建立資料夾、開檔、寫入任何一步失敗都記進事件紀錄（每個檔案只記一次）：
     /// 以前整個吞掉，磁碟滿了或沒權限時對話照常顯示、重開卻少一大段，使用者和回報都看不出原因
     static func append(_ line: Data, to url: URL) {
-        let fm = FileManager.default
         do {
-            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if !fm.fileExists(atPath: url.path), !fm.createFile(atPath: url.path, contents: nil) { throw CocoaError(.fileWriteUnknown) }
-            let h = try FileHandle(forWritingTo: url)
-            defer { try? h.close() }
-            _ = try h.seekToEnd()
-            try h.write(contentsOf: line)
+            try appendLine(line, to: url)
         } catch {
             guard !appendFailed.contains(url) else { return }
             appendFailed.insert(url)
             let ns = error as NSError
             EventLog.log(L("檔案"), L("對話紀錄寫入失敗（\(url.lastPathComponent)，\(ns.domain) \(ns.code)）：重開後這段對話可能不完整"))
+        }
+    }
+
+    /// 附加一行（line 自己帶結尾換行）。同一份檔可能有別的執行緒或另一個 codenv 也在寫：
+    /// 用 O_APPEND 寫（系統保證接在檔尾，蓋不到別人的），檢查檔尾和寫入都在同一把檔案鎖裡。
+    /// 上次寫到一半留下的殘行先補換行隔開，新的一則才不會黏在後面跟著讀不回來。
+    /// 這次寫失敗（磁碟滿）留下的半行也不收：截檔可能截到別人的內容，讀取端本來就跳過解不開的行
+    static func appendLine(_ line: Data, to url: URL) throws {
+        func failure() -> Error { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fd = open(url.path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { throw failure() }
+        defer { close(fd) }      // 關檔時鎖一起放開
+        // 正常幾毫秒就輪到；對方卡住時最多等 2 秒（這裡可能在主執行緒），之後照樣寫，不丟這一則
+        let deadline = Date().addingTimeInterval(2)
+        var locked = flock(fd, LOCK_EX | LOCK_NB) == 0
+        while !locked, errno == EWOULDBLOCK || errno == EINTR, Date() < deadline {
+            usleep(1000)
+            locked = flock(fd, LOCK_EX | LOCK_NB) == 0
+        }
+        if !locked { EventLog.log("檔案", "對話紀錄 \(url.lastPathComponent) 等鎖超過 2 秒，沒拿到鎖就直接附加") }
+        let end = lseek(fd, 0, SEEK_END)
+        var last: UInt8 = 0
+        // 沒拿到鎖就一律先補換行：最多多一個空行
+        let separate = end > 0 && !(locked && pread(fd, &last, 1, end - 1) == 1 && last == 0x0a)
+        let bytes = separate ? Data([0x0a]) + line : line
+        try bytes.withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                let n = write(fd, buffer.baseAddress! + offset, buffer.count - offset)
+                if n < 0, errno == EINTR { continue }
+                guard n > 0 else { throw failure() }
+                offset += n
+            }
         }
     }
 

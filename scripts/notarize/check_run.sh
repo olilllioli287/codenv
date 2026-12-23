@@ -9,8 +9,9 @@ jq -e --arg t "notarize $TAG $SHA" --arg r "$REPO" '
     .path == ".github/workflows/notarize.yml" and .event == "workflow_dispatch" and .head_branch == "main"
     and .display_title == $t and .repository.full_name == $r and .head_repository.full_name == $r' <<<"$RUN_JSON" >/dev/null \
     || { echo "拒絕：run $RUN 不是 $TAG 的簽章流程" >&2; exit 1; }
-gh api "repos/$REPO/actions/runs/$RUN/jobs?filter=all&per_page=100" |
-    jq -e '[.jobs[] | select(.name == "sign" and .conclusion == "success")] | length > 0' >/dev/null \
+# 只看最新一次：整個重跑而 sign 沒成功，就不能拿之前那次的結果來用。只重跑失敗的 callback 時，沒重跑的 sign 也會列在最新一次裡
+gh api "repos/$REPO/actions/runs/$RUN/jobs?filter=latest&per_page=100" |
+    jq -e '[.jobs[] | select(.name == "sign")] | length == 1 and .[0].conclusion == "success"' >/dev/null \
     || { echo "拒絕：run $RUN 的 sign 沒有成功" >&2; exit 1; }
 gh api "repos/$REPO/actions/artifacts/$ART" |
     jq -e --argjson run "$RUN" '.name == "signed-dmg" and .workflow_run.id == $run' >/dev/null \

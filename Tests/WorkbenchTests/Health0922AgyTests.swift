@@ -195,6 +195,8 @@ final class Health0922AgyTests: XCTestCase {
         let script = """
         #!/usr/bin/python3
         import os, subprocess, sys, time
+        if len(sys.argv) > 1 and sys.argv[1] == "--warm":
+            sys.exit(0)
         if len(sys.argv) > 1 and sys.argv[1] == "child":
             while True:
                 time.sleep(1)
@@ -208,6 +210,7 @@ final class Health0922AgyTests: XCTestCase {
         child.wait()
         """
         let fake = try writeExecutable(script, in: dir, name: "fake-parent.py")
+        try warmUpScript(fake.path)
         let process = Process()
         process.executableURL = fake
         process.environment = ["HEALTH_CHILD_PID": pidFile.path]

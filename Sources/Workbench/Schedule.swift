@@ -28,10 +28,32 @@ struct WakeSchedule: Codable, Identifiable, Equatable {
     var enabled = true
     var createdAt = Date()
     var nextAt: Date?
+    /// nextAt 是照哪個時區算的；電腦換時區後靠它知道要重算（舊檔沒有＝當成現在的時區）
+    var nextZone: String?
     var pendingRun: Date?
     var runs: [ScheduleRun] = []
 
     static let maxTimes = 6
+
+    /// 從 now 算下一次，並記下是照哪個時區算的
+    mutating func scheduleNext(after now: Date, zone: TimeZone = .current) {
+        var cal = Calendar.current; cal.timeZone = zone
+        nextAt = next(after: now, cal: cal)
+        nextZone = zone.identifier
+    }
+
+    /// 電腦換了時區：「當地 09:00」的意思不變，把同一個日期、同一個鐘點換到新時區。
+    /// 不從現在重算：往東飛時今天的鐘點可能已經過了，重算會整天漏掉；這樣做則是照樣補送一次。
+    /// 「每隔幾分鐘」跟鐘點無關，不動。回傳有沒有改。
+    mutating func moveToZone(_ zone: TimeZone) -> Bool {
+        guard nextZone != zone.identifier else { return false }
+        defer { nextZone = zone.identifier }
+        guard frequency != "interval", let n = nextAt, let was = nextZone.flatMap({ TimeZone(identifier: $0) }) else { return true }
+        var old = Calendar(identifier: .gregorian); old.timeZone = was
+        var new = Calendar(identifier: .gregorian); new.timeZone = zone
+        nextAt = new.date(from: old.dateComponents([.year, .month, .day, .hour, .minute], from: n)) ?? n
+        return true
+    }
 
     /// after 之後（不含）的下一次；過了截止日或找不到回傳 nil
     func next(after: Date, cal: Calendar = .current) -> Date? {
@@ -199,7 +221,8 @@ final class ScheduleStore: ObservableObject {
         guard !protectOriginal else { return .refused }
         var s = s
         s.times = Array(s.times.prefix(WakeSchedule.maxTimes))
-        s.nextAt = s.enabled ? s.next(after: now) : nil
+        s.nextAt = nil
+        if s.enabled { s.scheduleNext(after: now) }
         if let i = items.firstIndex(where: { $0.id == s.id }) {
             // 待送和紀錄以現在的為準：編輯表單是開表單時的舊副本，不能把已處理的待送復活
             // 改了時間設定、或改成「沒開就跳過」：舊的待送不再送（只改文字的保留，會送新的字；agy Argon 11/6）
@@ -218,7 +241,8 @@ final class ScheduleStore: ObservableObject {
     func setEnabled(_ id: UUID, _ on: Bool, now: Date = ScheduleStore.now()) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         items[i].enabled = on
-        items[i].nextAt = on ? items[i].next(after: now) : nil
+        items[i].nextAt = nil
+        if on { items[i].scheduleNext(after: now) }
         if !on { items[i].pendingRun = nil }
         save()
     }
@@ -285,6 +309,11 @@ final class ScheduleStore: ObservableObject {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self?.tick() }
         }
+        // 換時區：馬上重算下一次（tick 會看時區有沒有變）
+        NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
+            NSTimeZone.resetSystemTimeZone()
+            self?.tick()
+        }
     }
 
     /// 時間＋排程編號：同一個聊天室同一分鐘有兩個排程到期，標記不能一樣，不然當掉重開會把沒送的那則當成已經送過
@@ -315,12 +344,13 @@ final class ScheduleStore: ObservableObject {
         }
     }
 
-    func tick(now: Date = ScheduleStore.now()) {
+    func tick(now: Date = ScheduleStore.now(), zone: TimeZone = .current) {
         // schedules.json 在但讀不出來、不敢存檔：記憶體裡的排程到期也不能送（送了又存不下「已送」，重開後會重送或全消失）
         guard !protectOriginal, !suspended else { return }
         if unsaved { save() }   // 上次沒存成功的，這次先補存（不管這次有沒有排程到期）
         var changed = false
         for i in items.indices where items[i].enabled {
+            if items[i].moveToZone(zone) { changed = true }     // 要在看有沒有到期之前：不然換時區那天會送兩次
             // 新到期的：先推下一次、記待送、存檔，再處理（當掉也不漏不重送）
             if let n = items[i].nextAt, n <= now {
                 // 上一次還沒送出（等聊天室打開、被擋在別處）就到了下一次：舊的那次記跳過、改送最新這次
@@ -330,7 +360,7 @@ final class ScheduleStore: ObservableObject {
                     retries["\(items[i].id.uuidString)-\(old.timeIntervalSince1970)"] = nil
                 }
                 items[i].pendingRun = n
-                items[i].nextAt = items[i].next(after: now)   // 錯過好幾次只算一次，下一次從現在算
+                items[i].scheduleNext(after: now, zone: zone)   // 錯過好幾次只算一次，下一次從現在算
                 changed = true
                 save()
             }

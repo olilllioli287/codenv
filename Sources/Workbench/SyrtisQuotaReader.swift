@@ -241,8 +241,11 @@ enum SyrtisQuotaReader {
     static let supportedDisplayKeys: Set<String> = [
         gemini5hKey,
         geminiWeeklyKey,
+        thirdParty5hKey,
         thirdPartyWeeklyKey,
     ]
+    /// 判斷「同一帳號的重複 scope」只比這三個窗（門檻是用它們量出來的），不因多顯示一個窗而改變。
+    static let duplicateComparisonKeys = [gemini5hKey, geminiWeeklyKey, thirdPartyWeeklyKey]
 
     static func sourceDisplayLabel(_ source: String?) -> String? {
         if source == "syrtis" {
@@ -305,7 +308,7 @@ enum SyrtisQuotaReader {
                 byScope[rawScope] = MutableScope(windows: [:], latestSampledAt: sampledAt)
             }
 
-            // 3p-5h 與認不得的 windowKey 略過，不當錯
+            // 認不得的 windowKey 略過，不當錯
             guard supportedDisplayKeys.contains(windowKey) else { continue }
 
             // 近期樣本（供重複 scope 合併比對）：每一筆各自驗證，不受下面「最新樣本」那段 continue 影響；
@@ -383,6 +386,8 @@ enum SyrtisQuotaReader {
             return "Gemini \(L("5 小時"))"
         case geminiWeeklyKey:
             return "Gemini \(L("每週"))"
+        case thirdParty5hKey:
+            return "Claude \(L("5 小時"))"
         case thirdPartyWeeklyKey:
             return "Claude \(L("每週"))"
         default:
@@ -391,7 +396,7 @@ enum SyrtisQuotaReader {
     }
 
     static func buildBuckets(from snapshot: SyrtisScopeSnapshot, now: Date) -> [UsageBucket] {
-        let orderedKeys = [gemini5hKey, geminiWeeklyKey, thirdPartyWeeklyKey]
+        let orderedKeys = [gemini5hKey, geminiWeeklyKey, thirdParty5hKey, thirdPartyWeeklyKey]
         var out: [UsageBucket] = []
         for key in orderedKeys {
             guard let sample = snapshot.windows[key],
@@ -623,7 +628,7 @@ enum SyrtisQuotaReader {
         guard matchingSlots >= SyrtisQuotaConfig.mergeMinMatchingWeeklySlots else { return false }
 
         var countedPairs = 0
-        for key in supportedDisplayKeys.sorted() {
+        for key in duplicateComparisonKeys.sorted() {
             let pairs = pairedSamples(
                 lhs.recentSamples[key] ?? [],
                 rhs.recentSamples[key] ?? [],

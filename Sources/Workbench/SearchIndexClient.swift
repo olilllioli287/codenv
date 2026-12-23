@@ -23,9 +23,10 @@ enum SearchIndexClient {
         env["CODENV_STATE_DIR"] = state.path
         env["CODENV_CLAUDE_HOME"] = testMode && !a.contains("--claude-home") ? state.appendingPathComponent("no-claude-home").path : ClaudeSessions.home.path
         env.removeValue(forKey: "CODENV_COLLAB_FILE")
+        env.removeValue(forKey: "CODENV_CONVERSATION")      // 這是使用者自己在右欄搜尋，不是哪個聊天室裡的 AI
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        p.arguments = [script.path, "search", query, "--json", "--limit", String(limit), "--conv", convs.map(\.uuidString).joined(separator: ",")]
+        p.arguments = [script.path, "search", query, "--json", "--with-sandbox", "--limit", String(limit), "--conv", convs.map(\.uuidString).joined(separator: ",")]
         p.environment = env
         let out = Pipe()
         p.standardOutput = out

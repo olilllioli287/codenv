@@ -583,7 +583,9 @@ final class ChatTextView: NSTextView {
     private func isFileDrag(_ pb: NSPasteboard) -> Bool { Self.isFileDrag(pb) }
 
     /// 拖放紀錄（~/Library/Application Support/<資料夾>/drop.log，只留最後 200 行）：拖不進去時看東西掉在哪裡
+    static var dropLogForTest: ((String) -> Void)?
     static func dropLog(_ what: String, _ pb: NSPasteboard?) {
+        if ClaudeTestRoots.unitRoot != nil { dropLogForTest?(what); return }
         guard appDefaults === UserDefaults.standard else { return }   // 測試 App 不寫
         let f = Edition.support("drop.log")
         let types = pb.map { " types=" + ($0.types ?? []).map(\.rawValue).prefix(6).joined(separator: ",") } ?? ""
@@ -1264,10 +1266,21 @@ private final class KeyGuardScanCancellation {
 
 private struct KeyGuardScanOutput {
     let textHits: [KeyHit]
-    let files: [KeyGuardFileScanResult]
     let suppressionRows: [(rule: String, feature: String, count: Int)]
     let elapsedMilliseconds: Int
     let failed: Bool
+}
+
+protocol ChatDropPasteboard {
+    var types: [NSPasteboard.PasteboardType]? { get }
+    func readObjects(forClasses classes: [AnyClass], options: [NSPasteboard.ReadingOptionKey: Any]?) -> [Any]?
+    func propertyList(forType type: NSPasteboard.PasteboardType) -> Any?
+    func availableType(from list: [NSPasteboard.PasteboardType]) -> NSPasteboard.PasteboardType?
+    func droppedImage() -> NSImage?
+}
+
+extension NSPasteboard: ChatDropPasteboard {
+    func droppedImage() -> NSImage? { NSImage(pasteboard: self) }
 }
 
 final class ChatInputBar: NSView {
@@ -1644,6 +1657,7 @@ final class ChatInputBar: NSView {
 
     var modeAppliesAfterTurn = false
     private var permissionModeValue = "default"
+    private var modeTitles: [NSAttributedString] = []      // 按鈕的字，由長到短
     private var permissionEngine: PermissionMode.Engine = .claude
     /// 目前的權限模式；換了就重畫按鈕（顏色照 Claude Code：改檔不問紫、只規劃青、自動橘）
     var permissionMode: String {
@@ -1667,10 +1681,18 @@ final class ChatInputBar: NSView {
             case "bypassPermissions": color = .systemRed
             default: color = modelButton.contentTintColor ?? .secondaryLabelColor
             }
-            modeButton.attributedTitle = NSAttributedString(string: PermissionMode.label(newValue, engine: permissionEngine) + (modeAppliesAfterTurn ? L("（待生效）") : ""), attributes: [.font: NSFont.systemFont(ofSize: 12 * UIScale.shared.f, weight: .medium), .foregroundColor: color])
-            modeButton.toolTip = (modeAppliesAfterTurn ? L("本輪結束後套用") + "\n" : "") + PermissionMode.tooltip(engine: permissionEngine, mode: newValue)
+            showModeTitles(PermissionMode.buttonLabels(newValue, engine: permissionEngine, pending: modeAppliesAfterTurn), color: color)
+            modeButton.toolTip = (modeAppliesAfterTurn ? L("本輪結束後套用") + "\n" : "")
+                + (modeTitles.count > 1 ? PermissionMode.label(newValue, engine: permissionEngine) + "\n" : "")
+                + PermissionMode.tooltip(engine: permissionEngine, mode: newValue)
             needsLayout = true
         }
+    }
+    /// labels 由長到短：先放最長的，layout 發現放不下會換短的
+    func showModeTitles(_ labels: [String], color: NSColor) {
+        modeTitles = labels.map { NSAttributedString(string: $0, attributes: [.font: NSFont.systemFont(ofSize: 12 * UIScale.shared.f, weight: .medium), .foregroundColor: color]) }
+        modeButton.attributedTitle = modeTitles[0]
+        needsLayout = true
     }
     var permissionEngineForHint: PermissionMode.Engine {
         get { permissionEngine }
@@ -1698,20 +1720,29 @@ final class ChatInputBar: NSView {
         get { modelTitleText }
         set {
             modelTitleText = newValue
-            let color = modelButton.contentTintColor ?? .secondaryLabelColor
-            let size = 12 * UIScale.shared.f
-            let font = NSFont.systemFont(ofSize: size, weight: .medium)
-            let title = NSMutableAttributedString(string: newValue + " ", attributes: [.font: font, .foregroundColor: color])
-            // 「⌄」這個字畫在下半格，整組看起來會往下沉：改用 chevron.down 圖示，垂直置中在大寫字母的高度上（不撐高行高）
-            if let img = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: size * 0.6, weight: .semibold).applying(.init(paletteColors: [color]))) {
-                let a = NSTextAttachment(); a.image = img
-                a.bounds = NSRect(x: 0, y: ((font.capHeight - img.size.height) / 2).rounded(), width: img.size.width, height: img.size.height)
-                title.append(NSAttributedString(attachment: a))
-            }
-            modelButton.attributedTitle = title
+            drawModelTitle(scale: 1)
             needsLayout = true
         }
+    }
+    private var modelTitleScale: CGFloat = 1
+    private var modelFullWidth: CGFloat = 0      // 沒縮小時的寬度
+    /// scale：這一排放不下「agy 會直接執行」時，layout 會把模型名稱跟著縮小（平常是 1）
+    private func drawModelTitle(scale: CGFloat) {
+        let color = modelButton.contentTintColor ?? .secondaryLabelColor
+        let size = 12 * UIScale.shared.f * scale
+        let font = NSFont.systemFont(ofSize: size, weight: .medium)
+        let title = NSMutableAttributedString(string: modelTitleText + " ", attributes: [.font: font, .foregroundColor: color])
+        // 「⌄」這個字畫在下半格，整組看起來會往下沉：改用 chevron.down 圖示，垂直置中在大寫字母的高度上（不撐高行高）
+        if let img = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: size * 0.6, weight: .semibold).applying(.init(paletteColors: [color]))) {
+            let a = NSTextAttachment(); a.image = img
+            a.bounds = NSRect(x: 0, y: ((font.capHeight - img.size.height) / 2).rounded(), width: img.size.width, height: img.size.height)
+            title.append(NSAttributedString(attachment: a))
+        }
+        if scale != modelTitleScale { modelButton.font = font }      // 按鈕用自己的字體定基線，不跟著換會偏低
+        modelButton.attributedTitle = title
+        modelTitleScale = scale
+        if scale == 1 { modelFullWidth = modelButton.intrinsicContentSize.width }
     }
 
     @objc private func showModels() { onModelButton?(modelButton) }
@@ -2254,9 +2285,31 @@ final class ChatInputBar: NSView {
             modelButton.isHidden = inner.width < 160
             modeButton.isHidden = inner.width < 240
         }
-        let mw = modelButton.isHidden ? 0 : min(max(0, inner.width - 40), min(240, modelButton.intrinsicContentSize.width + 8))
+        let modelWidth = modelTitleScale == 1 ? modelButton.intrinsicContentSize.width : modelFullWidth
+        var mw = modelButton.isHidden ? 0 : min(max(0, inner.width - 40), min(240, modelWidth + 8))
+        // 連最短的「直接執行」都放不下：它跟模型名稱一起縮小到剛好放得下，兩邊的字都完整（只有 agy 這種要照實標示的才會）
+        var shrink: CGFloat = 1
+        if mw > 0, !modeButton.isHidden, modeTitles.count > 1, let least = modeTitles.last?.size().width {
+            let gaps: CGFloat = 8 + 13 + 2 + 4, room = inner.width - 34 - gaps      // 兩顆按鈕的邊距、中間的空隙、進位；下面 0.97＝小字的字距比較寬，不是等比
+            if mw - 8 + least > room { shrink = max(0.5, room / (mw - 8 + least) * 0.97); mw = ceil((mw - 8) * shrink) + 8 }
+        }
+        if shrink != modelTitleScale { drawModelTitle(scale: shrink) }
         modelButton.frame = NSRect(x: inner.maxX - 34 - mw, y: row + 4, width: mw, height: 20)
-        let dw = modeButton.isHidden ? 0 : min(130, modeButton.intrinsicContentSize.width + 8)
+        var dw = modeButton.isHidden ? 0 : min(130, modeButton.intrinsicContentSize.width + 8)
+        if !modeButton.isHidden, modeTitles.count > 1 {
+            // 「agy 會直接執行」不能被切掉：左邊的圖示留好位置後，放得下最長的就用最長的，放不下換短的。模型和送出鍵的位置不變
+            let icons: CGFloat = 26 * (inner.width < 200 ? 0 : inner.width < 230 ? 1 : (Prefs.shared.webFeaturesEnabled || inner.width >= 310 ? 3 : 2))      // 310 起有關聯圖鈕，也佔第三格
+            let room = modelButton.frame.minX - (mw > 0 ? 2 : 0) - inner.minX - icons
+            let need = { (t: NSAttributedString) in ceil(t.size().width) + 13 }      // 13＝按鈕自己的邊距＋原本多留的 8
+            var title = modeTitles.first { need($0) <= room } ?? modeTitles[modeTitles.count - 1]
+            if shrink < 1 {
+                let small = NSMutableAttributedString(attributedString: title)
+                small.addAttribute(.font, value: NSFont.systemFont(ofSize: 12 * UIScale.shared.f * shrink, weight: .medium), range: NSRange(location: 0, length: small.length))
+                title = small
+            }
+            if modeButton.attributedTitle != title { modeButton.attributedTitle = title }
+            dw = need(title)
+        }
         modeButton.frame = NSRect(x: modelButton.frame.minX - dw - (mw > 0 ? 2 : 0), y: row + 4, width: dw, height: 20)
         // 上傳檔案：在「自動」的左邊（模式按鈕收起來時接在模型按鈕左邊）；太窄就收起來
         uploadButton.isHidden = !lockView.isHidden || inner.width < 200
@@ -2402,19 +2455,25 @@ final class ChatInputBar: NSView {
         needsLayout = true
     }
 
-    private func beginKeyScan() -> (generation: UInt64, token: KeyGuardScanCancellation) {
+    func beginDropScanForTest() { if ClaudeTestRoots.unitRoot != nil { _ = beginKeyScan() } }
+    private func beginKeyScan(lockInput: Bool = true) -> (generation: UInt64, token: KeyGuardScanCancellation) {
         keyScanGeneration &+= 1
         let token = KeyGuardScanCancellation()
         keyScanCancellation = token
+        if lockInput { lockForKeyScan() }
+        return (keyScanGeneration, token)
+    }
+
+    private func lockForKeyScan() {
+        guard !isKeyScanInProgress else { return }
         isKeyScanInProgress = true
         textView.isEditable = false
         showKeyScanMessage(L("掃描中，暫時不能改"))
         updateButton()
-        return (keyScanGeneration, token)
     }
 
     private func finishKeyScan(generation: UInt64, token: KeyGuardScanCancellation, message: String? = nil) {
-        guard isKeyScanInProgress, keyScanGeneration == generation, keyScanCancellation === token else { return }
+        guard keyScanGeneration == generation, keyScanCancellation === token else { return }
         isKeyScanInProgress = false
         keyScanCancellation = nil
         textView.isEditable = lockView.isHidden
@@ -2453,7 +2512,7 @@ final class ChatInputBar: NSView {
     /// 模態確認期間也可能切換聊天室、取消掃描或收到外部內容；每次確認返回後重查同一輪掃描。
     private func validateKeyGuardScan(generation: UInt64, token: KeyGuardScanCancellation,
                                       startVersion: UInt64) -> Bool {
-        guard isKeyScanInProgress, keyScanGeneration == generation,
+        guard keyScanGeneration == generation,
               keyScanCancellation === token, !token.isCancelled else { return false }
         guard keyScanContentVersion == startVersion else {
             finishKeyScan(generation: generation, token: token,
@@ -2569,7 +2628,10 @@ final class ChatInputBar: NSView {
     /// ⌃ C：Claude 在做（或剛送出、還沒開始）就停下來；輸入框是空的話，把剛送出的字和圖放回來
     func interruptAndRestore() {
         guard busy || lastSent != nil else { return }
+        // agy、本機、Apple 模型停止是同步的：onStop 還沒返回 busy 就變 false，didSet 會先清掉 lastSent
+        let sent = lastSent, sentQuotes = lastSentQuotes
         onStop?()
+        if lastSent == nil, let sent { lastSent = sent; lastSentQuotes = sentQuotes }
         restoreLastSent()
     }
 
@@ -2766,25 +2828,25 @@ final class ChatInputBar: NSView {
     }
 
     private func send(now: Bool = false) {
-        guard !isKeyScanInProgress else { return } // Enter／⌘Enter／外部 ⌃Enter 不會重入；只有按鈕會取消
+        guard keyScanCancellation == nil else { return } // Enter／⌘Enter／外部 ⌃Enter 不會重入；只有按鈕會取消
         keyGuardScanStartCount += 1
         keyGuardLastScanElapsedMillisecondsForTest = 0
         KeyGuard.wire()
         let raw = textView.string
-        let fileURLs = files
         let startVersion = keyScanContentVersion
         let stateSnapshot = KeyScan.snapshot() // 主執行緒快照；背景不得讀取 KeyScan 全域狀態
-        let (generation, token) = beginKeyScan()
         let started = ProcessInfo.processInfo.systemUptime
         let testScanDelay: TimeInterval = CommandLine.arguments.contains("--state-dir") ? Self.keyGuardTestScanDelay : 0
         let testForceFailure: Bool = CommandLine.arguments.contains("--state-dir") && Self.keyGuardTestForceScanFailure
-        let needsBackground = !fileURLs.isEmpty || raw.utf8.count > 200_000 || testForceFailure || testScanDelay > 0
+        let needsBackground = raw.utf8.count > 200_000 || testForceFailure || testScanDelay > 0
+        // 附件只送路徑。同步送出仍以 token 防重入，文字或引用需確認時才鎖住輸入框。
+        let (generation, token) = beginKeyScan(lockInput: needsBackground || files.isEmpty)
         if !needsBackground {
             let collector = KeyGuardSuppressionCollector()
             let hits = KeyScan.scan(raw, using: stateSnapshot, learnedSuppressionCollector: collector.append)
-            let output = KeyGuardScanOutput(textHits: hits, files: [], suppressionRows: collector.snapshot(),
+            let output = KeyGuardScanOutput(textHits: hits, suppressionRows: collector.snapshot(),
                                             elapsedMilliseconds: Int(((ProcessInfo.processInfo.systemUptime - started) * 1000).rounded()), failed: false)
-            completeKeyGuardScan(output, raw: raw, fileURLs: fileURLs, startVersion: startVersion,
+            completeKeyGuardScan(output, raw: raw, startVersion: startVersion,
                                  generation: generation, token: token, now: now)
             return
         }
@@ -2792,8 +2854,7 @@ final class ChatInputBar: NSView {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let collector = KeyGuardSuppressionCollector()
             var hits: [KeyHit] = []
-            var fileResults: [KeyGuardFileScanResult] = []
-            var failed: Bool = testForceFailure
+            let failed = testForceFailure
             let delayDeadline: TimeInterval = ProcessInfo.processInfo.systemUptime + max(0, testScanDelay)
             while !token.isCancelled && ProcessInfo.processInfo.systemUptime < delayDeadline {
                 let remaining: TimeInterval = delayDeadline - ProcessInfo.processInfo.systemUptime
@@ -2802,27 +2863,22 @@ final class ChatInputBar: NSView {
             if !token.isCancelled && !failed {
                 hits = KeyScan.scan(raw, using: stateSnapshot, learnedSuppressionCollector: collector.append)
             }
-            for url in (failed ? [] : fileURLs) {
-                if token.isCancelled { break }
-                fileResults.append(KeyGuard.scanFileCore(url, using: stateSnapshot,
-                                                         learnedSuppressionCollector: collector.append))
-            }
-            let output = KeyGuardScanOutput(textHits: hits, files: fileResults,
+            let output = KeyGuardScanOutput(textHits: hits,
                                             suppressionRows: collector.snapshot(),
                                             elapsedMilliseconds: Int(((ProcessInfo.processInfo.systemUptime - started) * 1000).rounded()),
                                             failed: failed)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.completeKeyGuardScan(output, raw: raw, fileURLs: fileURLs, startVersion: startVersion,
+                self.completeKeyGuardScan(output, raw: raw, startVersion: startVersion,
                                           generation: generation, token: token, now: now)
             }
         }
     }
 
-    private func completeKeyGuardScan(_ output: KeyGuardScanOutput, raw: String, fileURLs: [URL],
+    private func completeKeyGuardScan(_ output: KeyGuardScanOutput, raw: String,
                                       startVersion initialVersion: UInt64, generation: UInt64,
                                       token: KeyGuardScanCancellation, now: Bool) {
-        guard isKeyScanInProgress, keyScanGeneration == generation, keyScanCancellation === token else { return }
+        guard keyScanGeneration == generation, keyScanCancellation === token else { return }
         var expectedVersion = initialVersion
         keyGuardLastScanElapsedMillisecondsForTest = output.elapsedMilliseconds
         guard !token.isCancelled else {
@@ -2850,6 +2906,7 @@ final class ChatInputBar: NSView {
                               message: L("內容在掃描中改變，這則沒有送出，請再按一次送出"))
                 return
             }
+            lockForKeyScan()
             let decision = KeyGuard.ask(hit)
             guard validateKeyGuardScan(generation: generation, token: token, startVersion: expectedVersion) else { return }
             switch decision {
@@ -2860,10 +2917,10 @@ final class ChatInputBar: NSView {
                 KeyGuard.recordLearning(type: "send-anyway", hit: hit, source: raw)
             case .notAKey:
                 KeyGuard.recordFalsePositive(hit, source: raw)
-            case .save(let service, let label):
+            case .save(let service, let label, let overwrite):
                 // ask() 內可能有兩層 modal；回來後先確認仍是同一輪掃描，才寫入鑰匙圈。
                 guard validateKeyGuardScan(generation: generation, token: token, startVersion: expectedVersion) else { return }
-                if let error = KeyVault.set(service: service, key: hit.key) {
+                if let error = KeyVault.set(service: service, key: hit.key, name: service.hasPrefix(KeyVault.service("other-")) ? label : nil, overwrite: overwrite) {
                     finishKeyScan(generation: generation, token: token)
                     let alert = NSAlert(); alert.messageText = L("金鑰沒有存進去，所以這則沒有送出"); alert.informativeText = error; alert.runModal()
                     return
@@ -2896,58 +2953,7 @@ final class ChatInputBar: NSView {
             return
         }
 
-        var warnings: [KeyGuardFileWarning] = []
-        var unscanned: [KeyGuardUnscannedFile] = []
-        var bigNames: [String] = []
-        for result in output.files {
-            switch result {
-            case .clean:
-                break
-            case .hits(let warning, _):
-                warnings.append(warning)
-            case .unscanned(let file):
-                unscanned.append(file)
-            }
-        }
-        // 保留原始附件順序，乾淨或命中但截斷的檔案都要進 askBigFiles。
-        bigNames = output.files.enumerated().compactMap { index, result in
-            switch result {
-            case .clean(let truncated), .hits(_, let truncated): return truncated ? fileURLs[index].lastPathComponent : nil
-            case .unscanned: return nil
-            }
-        }
-        if !warnings.isEmpty {
-            let sendAnyway = KeyGuard.askFiles(warnings, truncated: !bigNames.isEmpty)
-            guard validateKeyGuardScan(generation: generation, token: token, startVersion: expectedVersion) else { return }
-            if !sendAnyway { finishKeyScan(generation: generation, token: token); return }
-        }
-        guard keyScanContentVersion == expectedVersion else {
-            finishKeyScan(generation: generation, token: token,
-                          message: L("內容在掃描中改變，這則沒有送出，請再按一次送出"))
-            return
-        }
-        if !unscanned.isEmpty {
-            let scanAnyway = KeyGuard.askUnscannedFiles(unscanned)
-            guard validateKeyGuardScan(generation: generation, token: token, startVersion: expectedVersion) else { return }
-            if !scanAnyway { finishKeyScan(generation: generation, token: token); return }
-        }
-        guard keyScanContentVersion == expectedVersion else {
-            finishKeyScan(generation: generation, token: token,
-                          message: L("內容在掃描中改變，這則沒有送出，請再按一次送出"))
-            return
-        }
-        if !bigNames.isEmpty {
-            let sendAnyway = KeyGuard.askBigFiles(bigNames)
-            guard validateKeyGuardScan(generation: generation, token: token, startVersion: expectedVersion) else { return }
-            if !sendAnyway { finishKeyScan(generation: generation, token: token); return }
-        }
-        guard keyScanContentVersion == expectedVersion else {
-            finishKeyScan(generation: generation, token: token,
-                          message: L("內容在掃描中改變，這則沒有送出，請再按一次送出"))
-            return
-        }
-
-        // 引用由 ChatPane 外部維護；在附件確認之後才重新取值並掃描。
+        // 引用由 ChatPane 外部維護，送出前重新取值並掃描。
         let quoteSnapshot = quotesProvider()
         let quoteState = KeyScan.snapshot()
         let quoteCollector = KeyGuardSuppressionCollector()
@@ -2962,6 +2968,7 @@ final class ChatInputBar: NSView {
             KeyGuard.noteLearnedSuppression(rule: row.rule, feature: row.feature, count: row.count)
         }
         if !quoteWarnings.isEmpty {
+            lockForKeyScan()
             let sendAnyway = KeyGuard.askFiles(quoteWarnings)
             guard validateKeyGuardScan(generation: generation, token: token, startVersion: expectedVersion) else { return }
             if !sendAnyway { finishKeyScan(generation: generation, token: token); return }
@@ -3019,10 +3026,30 @@ final class ChatInputBar: NSView {
     /// 拖進來的東西（從輸入框或上面的對話內容）：圖片變附件、其他檔案插入路徑、承諾式檔案（照片 App 之類）等寫好再處理
     /// 從別的 App 拖東西進來成功之後（ShotLine 的截圖、Finder 的檔案）
     var onDropped: (() -> Void)?
+    var onDropFailure: ((String) -> Void)?
 
-    func takeDrop(_ pb: NSPasteboard) -> Bool {
-        guard !rejectMutationDuringKeyScan() else { return false }
-        let ok = acceptDrop(pb)
+    private func dropFailed(_ message: String) -> Bool {
+        showKeyScanMessage(message)
+        onDropFailure?(message)
+        return false
+    }
+
+    private func canReceiveDrop() -> Bool {
+        if isKeyScanInProgress {
+            ChatTextView.dropLog("被擋：金鑰掃描中", nil)
+            return dropFailed(L("掃描中，暫時不能改"))
+        }
+        guard !isLocked, textView.isEditable else {
+            ChatTextView.dropLog(isLocked ? "被擋：輸入框鎖定" : "被擋：不可編輯", nil)
+            return dropFailed(lockLabel.stringValue.isEmpty ? L("這格目前不能修改") : lockLabel.stringValue)
+        }
+        return true
+    }
+
+    func takeDrop(_ pb: ChatDropPasteboard) -> Bool {
+        ChatTextView.dropLog("takeDrop 開始 型別數=\(pb.types?.count ?? 0)", nil)
+        let ok = canReceiveDrop() && acceptDrop(pb)
+        ChatTextView.dropLog("takeDrop files=\(files.count) 附件=\(attachments.count) 回傳=\(ok)", nil)
         if ok { onDropped?() }
         return ok
     }
@@ -3141,32 +3168,94 @@ final class ChatInputBar: NSView {
         } catch { return false }
     }
 
-    private func acceptDrop(_ pb: NSPasteboard) -> Bool {
-        if ProcessInfo.processInfo.environment["AI_WORKBENCH_DEBUG"] != nil { NSLog("takeDrop types=\(pb.types ?? []) urls=\(String(describing: pb.readObjects(forClasses: [NSURL.self], options: nil)))") }
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-            let imgs = urls.filter(ChatTextView.isImage)
-            let others = urls.filter { !ChatTextView.isImage($0) }
-            if !imgs.isEmpty { attach(urls: imgs, images: []) }
-            if !others.isEmpty { insertPaths(others) }
-            focusAfterDrop()
-            return true
+    private static let dropLogExtensions: Set<String> = [
+        "pptx", "ppt", "pdf", "docx", "doc", "xlsx", "xls", "txt", "md", "csv", "zip",
+        "png", "jpg", "jpeg", "gif", "heic", "tiff", "webp", "mov", "mp4", "mp3", "wav",
+        "py", "swift", "js", "json", "html", "rtf", "key", "pages", "numbers"
+    ]
+
+    private func addDroppedFiles(_ urls: [URL], images: [NSImage] = []) -> Bool {
+        var imageURLs: [URL] = []
+        var paths: [URL] = []
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            let safeExt = Self.dropLogExtensions.contains(ext)
+            let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            ChatTextView.dropLog("副檔名=\(safeExt ? ext : "?") bytes=\(size.map(String.init) ?? "?") 非ASCII=\(!url.lastPathComponent.utf8.allSatisfy { $0 < 128 })", nil)
+            // 沙箱內可能查不到副檔名對應的 UTType，仍要讓原生支援的圖片走解碼與縮圖。
+            if ["png", "jpg", "jpeg"].contains(url.pathExtension.lowercased()) || ChatTextView.isImage(url) {
+                imageURLs.append(url)
+            } else {
+                paths.append(url)
+            }
         }
-        if let promises = pb.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver], !promises.isEmpty {
+        ChatTextView.dropLog("分流 圖片=\(imageURLs.count + images.count) 路徑=\(paths.count)", nil)
+        let firstNumber = nextImageNo
+        if !imageURLs.isEmpty || !images.isEmpty { attach(urls: imageURLs, images: images) }
+        if !paths.isEmpty { insertPaths(paths) }
+
+        // 解碼失敗或文字插入被拒時，不能只因為有 URL 就回報成功。
+        let addedImages = attachments.filter { $0.no >= firstNumber }.count
+        let present = Set(draftFilePaths)
+        let addedPaths = paths.filter { present.contains($0.path) }.count
+        ChatTextView.dropLog("加入 圖片=\(addedImages) 路徑=\(addedPaths)", nil)
+        guard addedImages + addedPaths > 0 else {
+            return dropFailed(paths.isEmpty ? L("無法加入圖片，請確認圖片可讀取") : L("無法插入檔案路徑，請重新拖放"))
+        }
+        if addedImages + addedPaths < urls.count + images.count {
+            _ = dropFailed(L("部分檔案未加入，請檢查附件"))
+        }
+        return true
+    }
+
+    private func acceptDrop(_ pb: ChatDropPasteboard) -> Bool {
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+            ChatTextView.dropLog("acceptDrop URL=\(urls.count)", nil)
+            return addDroppedFiles(urls)
+        }
+        ChatTextView.dropLog("acceptDrop URL=0", nil)
+        // Finder 有時同時提供兩種表示法。只在檔案 URL 讀不到時採用完整的絕對路徑清單。
+        if pb.availableType(from: [.fileURL]) != nil,
+           let paths = pb.propertyList(forType: .init("NSFilenamesPboardType")) as? [String],
+           !paths.isEmpty, paths.allSatisfy({ $0.hasPrefix("/") && !$0.utf8.contains(0) }) {
+            ChatTextView.dropLog("Finder 備援 URL=\(paths.count)", nil)
+            return addDroppedFiles(paths.map { URL(fileURLWithPath: $0) })
+        }
+        if let promises = pb.readObjects(forClasses: [NSFilePromiseReceiver.self], options: nil) as? [NSFilePromiseReceiver], !promises.isEmpty {
+            ChatTextView.dropLog("非同步接收排程 數量=\(promises.count)", nil)
             let dest = TerminalPane.dropFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            do { try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true) }
+            catch {
+                ChatTextView.dropLog("非同步接收失敗：無法建立暫存資料夾", nil)
+                return dropFailed(L("無法建立拖放暫存資料夾"))
+            }
             for p in promises {
                 p.receivePromisedFiles(atDestination: dest, options: [:], operationQueue: .main) { [weak self] url, err in
-                    guard err == nil, let self else { return }
-                    if ChatTextView.isImage(url) { self.attach(urls: [url], images: []) } else { self.insertPaths([url]) }
+                    ChatTextView.dropLog(err == nil ? "非同步接收成功" : "非同步接收失敗", nil)
+                    guard let self else {
+                        ChatTextView.dropLog("非同步加入失敗：輸入框已釋放", nil)
+                        return
+                    }
+                    var added = false
+                    defer {
+                        ChatTextView.dropLog("非同步加入 files=\(self.files.count) 附件=\(self.attachments.count) 回傳=\(added)", nil)
+                    }
+                    guard self.canReceiveDrop() else { return }
+                    guard err == nil else {
+                        _ = self.dropFailed(L("無法接收拖放的檔案，請先存檔再拖入"))
+                        return
+                    }
+                    added = self.addDroppedFiles([url])
                 }
             }
             return true
         }
-        if pb.availableType(from: [.png, .tiff]) != nil, let img = NSImage(pasteboard: pb) {
-            attach(urls: [], images: [img])
-            return true
+        if pb.availableType(from: [.png, .tiff, .init("public.jpeg")]) != nil, let img = pb.droppedImage() {
+            ChatTextView.dropLog("acceptDrop 貼上板圖片", nil)
+            return addDroppedFiles([], images: [img])
         }
-        return false
+        ChatTextView.dropLog("acceptDrop 無法讀取內容", nil)
+        return dropFailed(L("無法讀取拖放內容，請從 Finder 重新拖入"))
     }
 
     /// 插入檔案路徑：每個路徑上面多一張卡片，文字裡前後各留一個英文空格（前面已經是空格、換行或最前面就不再補）
@@ -3177,6 +3266,7 @@ final class ChatInputBar: NSView {
     }
 
     func insertPaths(_ urls: [URL]) {
+        defer { ChatTextView.dropLog("insertPaths 卡片數 \(files.count)", nil) }
         cancelKeyScanForExternalMutation()
         guard !urls.isEmpty else { return }
         keyScanContentVersion &+= 1

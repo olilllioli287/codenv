@@ -18,7 +18,7 @@ final class Workspace {
     /// 使用者本人在該格送出訊息時通知
     var onUserDidSend: ((UUID) -> Void)?
     /// 該格收到 Claude 限額事件時通知
-    weak var quotaWakes: QuotaWakeStore?
+    weak var quotaWakes: QuotaWakeStore? { didSet { quotaWakes?.useDefaultClaudeUsage() } }
     var hasScheduleOrHandoff: (UUID) -> Bool = { _ in false }
     var onRateLimitEvent: ((UUID, [String: Any]) -> Void)?
     /// 該格收到跨聊天室訊息時通知
@@ -249,7 +249,7 @@ final class Workspace {
         }
         let normalizedModel = c.model.flatMap(AgyBridge.carbonModel(forLegacyArgon:))
         let effectiveEffort = normalizedModel.map { AgyBridge.sanitizedEffort(for: $0, effort: c.effort) } ?? c.effort
-        p.applyModel(c.model)
+        p.applyModel(c.model, restoring: true)
         p.applyEffort(effectiveEffort)
         if let migrationNotice = store.pendingMigrationNotice(for: cid) {
             p.showOneTimeMigrationNotice(migrationNotice) { [weak self] in
@@ -273,8 +273,9 @@ final class Workspace {
             self?.store.launchPermissionModes[cid] = mode
         }
         p.onPendingPermissionModeChange = { [weak self] m in
-            guard let self else { return }
+            guard let self, self.store.pendingPermissionModes[cid] != m else { return }
             self.store.pendingPermissionModes[cid] = m
+            self.store.objectWillChange.send()      // 手機要馬上知道「等這一輪結束改成…」
         }
         p.session.onForked = { [weak self] new in
             guard let self, let i = self.store.conversations.firstIndex(where: { $0.id == cid }) else { return }
@@ -326,7 +327,7 @@ final class Workspace {
         p.onWantFocus = { [weak self] in self?.store.setFocus(cid) }
         p.onFirstMessage = { [weak self] text in
             guard let self, self.store.conversation(cid)?.title == "新對話" else { return }
-            let first = text.split(separator: "\n").first.map(String.init) ?? ""
+            let first = text.textLines(omittingEmpty: true).first.map(String.init) ?? ""
             if !first.isEmpty { self.store.rename(cid, to: String(first.prefix(30)), byUser: false) }
         }
         panes[c.id] = p

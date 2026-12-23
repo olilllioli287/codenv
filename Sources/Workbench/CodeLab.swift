@@ -1,6 +1,5 @@
 import AppKit
 import Combine
-import CryptoKit
 import WebKit
 
 // 程式碼學習專區：聊天格右邊的「程式碼區」。上面 Monaco 寫程式（Resources/codelab/editor.html），下面執行結果（RunPanel，可以輸入）。
@@ -165,19 +164,30 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
         didSet { if dirty != oldValue { updateDirtyIndicator() } }
     }
     private var diskBaseline: String?
+    /// 開檔時實際讀的那個檔（符號連結解開後）。連結之後改指到別處，就不是同一個檔了
+    private var openedTarget: String?
+    /// 還原的是舊格式副本（沒記當時的檔），而且對不上現在這個檔：存檔前要先問過
+    private var unverifiedTarget = false
     private var editorToken = UUID().uuidString
     /// 測試用唯讀存取（--codelab layoutb）：確認切換設定時未重建編輯器／未重開檔。
     var editorTokenForTest: String { editorToken }
-    private struct RecoveryCopy: Codable {
-        let path: String
-        let text: String
-        let savedAt: Date
-        let diskModificationDate: Date?
-        let diskSize: UInt64?
-        // 保留原本的比對基準：還原後也要能偵測旁邊 AI 在當掉前後改過檔案。
-        let baseline: String?
+    /// 正在問「要不要還原」的自己那一份：選完之前編輯器鎖住、不存檔、不寫備份
+    private var pendingRecovery: CodeLabRecovery.Found?
+    /// 正在問的別的聊天室（或舊版共用）那一份：不擋任何事
+    private var foreignRecovery: CodeLabRecovery.Found?
+    private var confirmingForeignDelete = false
+    /// 這一格選過「先不用」或已經拿過來的：不再問
+    private var keptRecoveryNames = Set<String>()
+    private let recovery: CodeLabRecovery
+    /// 現在開著的程式碼區（弱參考）：開檔時不拿別格正在用的副本來問
+    private static let openLabs = NSHashTable<CodeLabView>.weakObjects()
+    /// 這格正在用的副本檔名：開著的檔自己的那份，加上正在問的那份
+    private var claimedRecoveryNames: Set<String> {
+        var names = Set<String>()
+        if let file { names.insert(recovery.ownURL(for: file).lastPathComponent) }
+        if let foreignRecovery { names.insert(foreignRecovery.url.lastPathComponent) }
+        return names
     }
-    private var pendingRecovery: RecoveryCopy?
     private var reloadingWebProcess = false
     private var reloadedExternalChange = false
     static var conflictAnswer: String? = {
@@ -186,6 +196,15 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
               i + 1 < args.count, ["load", "keep", "cancel"].contains(args[i + 1]) else { return nil }
         return args[i + 1]
     }()
+    /// 測試代替使用者回答詢問視窗；平常是 nil（真的跳視窗問）
+    var answerForTest: String?
+    /// 測試模擬「視窗開著的時候外面又改了東西」
+    var whileAskingForTest: (() -> Void)?
+    private var automaticAnswer: String? {
+        whileAskingForTest?()
+        return answerForTest ?? (CommandLine.arguments.contains("--state-dir") ? Self.conflictAnswer : nil)
+    }
+    var dirtyForTest: Bool { get { dirty } set { dirty = newValue } }
     private var isSwitchingFile = false
     /// 換檔存檔途中（isSwitchingFile）要求關閉的：等換檔做完再照新的狀態跑一次 saveForClose
     private var afterSwitch: [() -> Void] = []
@@ -288,9 +307,11 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
     }
 
     /// directory：程式放哪（這段對話的資料夾）；key：記住上次打開哪個檔（每段對話一個）
-    init(directory: String, key: String, theme: Theme) {
+    /// recoveryDirectory：單元測試換成暫存資料夾，不碰正式的副本
+    init(directory: String, key: String, theme: Theme, recoveryDirectory: URL? = nil) {
         self.directory = directory
         self.fileKey = "codelab.file." + key
+        self.recovery = CodeLabRecovery(directory: recoveryDirectory ?? Self.recoveryDirectory, owner: key)
         self.refKey = Self.refPersistenceKey(prefix: "codelab.ref.", chatKey: key)
         self.lastRefKey = Self.refPersistenceKey(prefix: "codelab.lastRef.", chatKey: key)
         self.theme = theme
@@ -303,6 +324,7 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
         web = WKWebView(frame: .zero, configuration: config)
         runPanel = RunPanel(theme: theme)
         super.init(frame: .zero)
+        Self.openLabs.add(self)
         wantsLayer = true
         focusDiag = CodeLabFocusDiag(lab: self, web: web)
         config.userContentController.add(CodeLabHandler(self), name: "codelab")
@@ -1963,7 +1985,8 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
             reloadFiles(from: existingScan)
             return false
         }
-        guard let data = FileManager.default.contents(atPath: path) else { setStatus(L("打不開 \(path)")); reloadFiles(from: existingScan); return false }
+        let target = Self.resolvedTarget(path)
+        guard let data = FileManager.default.contents(atPath: target) else { setStatus(L("打不開 \(path)")); reloadFiles(from: existingScan); return false }
         let decoded = Self.decodeFile(data)
         let text = decoded?.text
         var note = ""
@@ -1995,6 +2018,7 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
             }
         }
         file = path
+        openedTarget = target; unverifiedTarget = false
         pendingRecovery = nil
         diskBaseline = text
         hasCleanRun = false
@@ -2023,14 +2047,29 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
         return nil
     }
 
-    /// 比較時忽略換行格式與結尾多餘的換行。
-    private static func comparableText(_ text: String) -> String {
-        var value = text.replacingOccurrences(of: "\r\n", with: "\n")
-        while value.hasSuffix("\n") { value.removeLast() }
-        return value
+    /// 一個位元組都不差。Swift 的 == 會把組合方式不同的字（é 的兩種寫法）當成一樣
+    static func sameText(_ a: String, _ b: String) -> Bool { a.utf8.elementsEqual(b.utf8) }
+
+    /// 編輯器把原文讀進去、什麼都沒改時給回來的樣子：Monaco 會拿掉開頭的 BOM，並把混用的換行統一成多數的那種
+    static func editorForm(_ original: String) -> String {
+        let s = original.unicodeScalars.first == "\u{FEFF}" ? String(original.unicodeScalars.dropFirst()) : original
+        var cr = 0, lf = 0, crlf = 0, previousCR = false
+        for b in s.utf8 {
+            if b == 10 { if previousCR { crlf += 1; cr -= 1 } else { lf += 1 } } else if b == 13 { cr += 1 }
+            previousCR = b == 13
+        }
+        let eol = (cr + crlf) * 2 > cr + lf + crlf ? "\r\n" : "\n"
+        guard cr > 0 || (eol == "\n" ? crlf : lf) > 0 else { return s }
+        return s.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").replacingOccurrences(of: "\n", with: eol)
     }
 
-    private func loadDiskVersion(_ text: String, path: String) {
+    /// 使用者沒有動過這份內容（跟打開時的原文完整比對）
+    static func isUntouched(_ text: String, original: String) -> Bool {
+        sameText(text, original) || sameText(text, editorForm(original))
+    }
+
+    private func loadDiskVersion(_ text: String, path: String, target: String) {
+        openedTarget = target; unverifiedTarget = false
         pendingRecovery = nil
         loadEditor(text, path: path)
         diskBaseline = text
@@ -2040,6 +2079,7 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
 
     private func loadEditor(_ text: String, path: String) {
         editorToken = UUID().uuidString
+        foreignRecovery = nil; confirmingForeignDelete = false     // cl.open 會把提示收起來
         let ext = (path as NSString).pathExtension.lowercased()
         let lang = ext == "py" ? "python" : (["cpp", "cc", "cxx", "c", "h", "hpp"].contains(ext) ? "cpp" : "plaintext")
         js("cl.open(\(Self.jsString(path)), \(Self.jsString(text)), \(Self.jsString(lang)), \(Self.jsString(editorToken)))")
@@ -2053,65 +2093,135 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
         return root.appendingPathComponent("codelab/recovery", isDirectory: true)
     }
 
-    private static func recoveryURL(for path: String) -> URL {
-        let canonical = URL(fileURLWithPath: path).standardizedFileURL.path
-        let hash = SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
-        return recoveryDirectory.appendingPathComponent(hash + ".json")
-    }
-
+    /// 只刪這個聊天室自己的那一份；別的聊天室的、舊版共用的都不碰
     @discardableResult private func removeRecovery(for path: String) -> Bool {
-        let url = Self.recoveryURL(for: path)
-        guard FileManager.default.fileExists(atPath: url.path) else { return true }
-        do { try FileManager.default.removeItem(at: url); return true }
+        do { try recovery.removeOwn(for: path); return true }
         catch { setStatus(L("復原副本刪除失敗：\(error.localizedDescription)")); return false }
     }
 
-    private func writeRecovery(_ text: String, path: String) {
+    func writeRecovery(_ text: String, path: String) {
         guard path == file, dirty, pendingRecovery == nil,
               text.utf8.count <= Int(Self.maxOpenBytes) else { return }
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        let copy = RecoveryCopy(path: path, text: text, savedAt: Date(),
-                                diskModificationDate: attrs?[.modificationDate] as? Date,
-                                diskSize: (attrs?[.size] as? NSNumber)?.uint64Value,
-                                baseline: diskBaseline)
         do {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .millisecondsSince1970
-            try FileManager.default.createDirectory(at: Self.recoveryDirectory, withIntermediateDirectories: true)
-            try encoder.encode(copy).write(to: Self.recoveryURL(for: path), options: .atomic)
+            try recovery.write(.init(path: path, text: text, savedAt: Date(),
+                                     diskModificationDate: attrs?[.modificationDate] as? Date,
+                                     diskSize: (attrs?[.size] as? NSNumber)?.uint64Value,
+                                     baseline: diskBaseline, target: unverifiedTarget ? "" : openedTarget))
         } catch { setStatus(L("復原副本寫入失敗：\(error.localizedDescription)")) }
     }
 
-    private func offerRecovery(path: String, diskText: String, diskDate: Date?) {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .millisecondsSince1970
-        guard let data = try? Data(contentsOf: Self.recoveryURL(for: path)),
-              let copy = try? decoder.decode(RecoveryCopy.self, from: data), copy.path == path,
-              copy.text.utf8.count <= Int(Self.maxOpenBytes) else { return }
-        // 原檔已存成相同內容（例如寫完原檔、還沒刪副本就當掉），不用再問。
-        if copy.text == diskText { removeRecovery(for: path); return }
-        // 副本比磁碟檔舊（之後別人或 AI 又改過這個檔）也要問：不問的話一打字就把唯一的副本蓋掉（agy Sonnet 11/6 審查）。
-        // 還原後存檔時照樣走外部修改的衝突比對（baseline 是當時的磁碟內容）
-        let diskNewer = copy.savedAt <= (diskDate ?? .distantPast)
-        pendingRecovery = copy
-        let msg = diskNewer ? L("上次有沒存的修改，但這個檔之後又被改過。要還原嗎？（存檔時會再比對兩邊）") : L("上次有沒存的修改，要還原嗎？")
-        js("cl.offerRecovery(\(Self.jsString(msg)), \(Self.jsString(L("還原"))), \(Self.jsString(L("丟掉"))))")
+    /// 這個檔還可以問的副本；內容已經跟磁碟一樣的（例如寫完原檔、還沒刪副本就當掉）順手清掉，不用再問
+    private func recoverableCopies(for path: String, diskText: String?) -> [CodeLabRecovery.Found] {
+        let claimed = Self.openLabs.allObjects.filter { $0 !== self }.reduce(into: Set<String>()) { $0.formUnion($1.claimedRecoveryNames) }
+        return recovery.candidates(for: path, claimed: claimed, maxBytes: Int(Self.maxOpenBytes)).filter {
+            guard let diskText, Self.sameText($0.copy.text, diskText) else { return true }
+            do { try CodeLabRecovery.remove($0.url) }
+            catch { CodeLabRecovery.logFailure("跟磁碟相同的副本刪不掉，先留著", $0.url, error) }
+            return false
+        }
     }
 
-    private func chooseRecovery(restore: Bool) {
-        guard let copy = pendingRecovery, copy.path == file else { return }
-        if restore {
-            pendingRecovery = nil
-            diskBaseline = copy.baseline ?? diskBaseline
-            loadEditor(copy.text, path: copy.path)
-            dirty = true
-            setStatus(L("已還原上次沒存的修改（尚未存檔）"))
-        } else {
-            // 只丟復原副本；原始磁碟檔案與開檔時的編碼提示維持原狀。
-            guard removeRecovery(for: copy.path) else { return }
-            pendingRecovery = nil
-            loadEditor(diskBaseline ?? "", path: copy.path)
-            setStatus(L("已丟掉復原副本"))
+    /// 自己的副本：要先選完才能改（一打字就會蓋掉那唯一一份）。沒有自己的，才問別的聊天室留下的（不擋編輯）
+    private func offerRecovery(path: String, diskText: String, diskDate: Date?) {
+        let all = recoverableCopies(for: path, diskText: diskText)
+        if recovery.hasUnreadable { setStatus(L("有些沒存的備份讀不出來，沒有動它；新的備份會另外存")) }
+        guard let found = all.first, found.mine else { return offerForeignRecovery(all, path: path, diskDate: diskDate) }
+        pendingRecovery = found
+        // 副本比磁碟檔舊（之後別人或 AI 又改過這個檔）也要問：不問的話一打字就把唯一的副本蓋掉（agy Sonnet 11/6 審查）。
+        // 還原後存檔時照樣走外部修改的衝突比對（baseline 是當時的磁碟內容）
+        showRecovery(Self.isOlder(found, than: diskDate) ? L("上次有沒存的修改，但這個檔之後又被改過。要還原嗎？（存檔時會再比對兩邊）") : L("上次有沒存的修改，要還原嗎？"),
+                     [("restore", L("還原")), ("discard", L("丟掉"))], blocks: true)
+    }
+
+    private static func isOlder(_ found: CodeLabRecovery.Found, than diskDate: Date?) -> Bool { found.copy.savedAt <= (diskDate ?? .distantPast) }
+
+    /// 不是這一格的副本：預設保留，不理它也不影響這裡打字、存檔和自己的備份
+    private func offerForeignRecovery(_ copies: [CodeLabRecovery.Found], path: String, diskDate: Date?) {
+        foreignRecovery = nil
+        guard let found = copies.first(where: { !$0.mine && !keptRecoveryNames.contains($0.url.lastPathComponent) }) else { return js("cl.hideRecovery()") }
+        foreignRecovery = found
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "M/d HH:mm"
+        let when = f.string(from: found.copy.savedAt)
+        var msg = found.url == recovery.legacyURL(for: path) ? L("有一份 \(when) 沒存的修改，不確定是哪個聊天室的。") : L("另一個聊天室在 \(when) 有沒存的修改。")
+        if Self.isOlder(found, than: diskDate) { msg += L("（這個檔之後又被改過）") }
+        showRecovery(msg, [("keep", L("先不用（保留）")), ("restore", L("還原到這裡")), ("delete", L("刪除這份備份…"))], blocks: false)
+    }
+
+    private func showRecovery(_ message: String, _ choices: [(String, String)], blocks: Bool) {
+        let list = choices.map { "[\(Self.jsString($0.0)), \(Self.jsString($0.1))]" }.joined(separator: ", ")
+        js("cl.offerRecovery(\(Self.jsString(message)), [\(list)], \(blocks))")
+    }
+
+    func chooseRecovery(_ choice: String) {
+        guard let file else { return }
+        if let found = pendingRecovery {
+            guard CodeLabRecovery.canonical(found.copy.path) == CodeLabRecovery.canonical(file) else { return }
+            if choice == "restore" { restoreRecovery(found, file: file) } else if choice == "discard" { discardOwnRecovery(found, file: file) }
+        } else if let found = foreignRecovery {
+            chooseForeignRecovery(choice, found, file: file)
+        }
+    }
+
+    private func restoreRecovery(_ found: CodeLabRecovery.Found, file: String) {
+        // 先收到自己名下，再放進編輯器
+        do { try recovery.adopt(found) }
+        catch { setStatus(L("復原副本寫入失敗：\(error.localizedDescription)")); return }
+        if !found.mine { keptRecoveryNames.insert(found.url.lastPathComponent) }   // 已經拿過來了，這一格不用再問同一份
+        pendingRecovery = nil
+        diskBaseline = found.copy.baseline ?? diskBaseline
+        // 這份修改是改在當時那個檔上的，不一定是現在這個路徑指到的。舊副本沒記（空字串＝之前還原時就認不出來）：
+        // 路徑上有連結就只准另存；沒有連結也要先問一次，內容、時間、大小都一樣只是「像」，整個資料夾可能被換成另一份
+        if let recorded = found.copy.target, !recorded.isEmpty { openedTarget = recorded }
+        else if Self.passesThroughLink(file) { openedTarget = "" }
+        else { unverifiedTarget = true }
+        loadEditor(found.copy.text, path: file)
+        dirty = true
+        setStatus(L("已還原上次沒存的修改（尚未存檔）"))
+    }
+
+    /// 「丟掉」只丟自己的這一份；原始磁碟檔案與開檔時的編碼提示維持原狀
+    private func discardOwnRecovery(_ found: CodeLabRecovery.Found, file: String) {
+        guard found.mine else { return }
+        do { try CodeLabRecovery.remove(found.url) }
+        catch { setStatus(L("復原副本刪除失敗：\(error.localizedDescription)")); return }
+        pendingRecovery = nil
+        loadEditor(diskBaseline ?? "", path: file)
+        setStatus(L("已丟掉復原副本"))
+        offerNextForeign(file)
+    }
+
+    private func offerNextForeign(_ file: String) {
+        let diskDate = (try? FileManager.default.attributesOfItem(atPath: file))?[.modificationDate] as? Date
+        offerForeignRecovery(recoverableCopies(for: file, diskText: diskBaseline), path: file, diskDate: diskDate)
+    }
+
+    private func chooseForeignRecovery(_ choice: String, _ found: CodeLabRecovery.Found, file: String) {
+        let confirmed = choice == "deleteConfirmed" && confirmingForeignDelete
+        confirmingForeignDelete = false
+        // 問的這段時間裡，原本的聊天室可能已經打開這個檔、或把它存好了：那份就不歸這裡管
+        guard recoverableCopies(for: file, diskText: nil).contains(found) else {
+            setStatus(L("那份備份已經由原本的聊天室接手"))
+            return offerNextForeign(file)
+        }
+        switch choice {
+        case "restore":
+            // 這裡也有沒存的內容：還原會把它換掉，先存檔再說
+            guard !dirty else { setStatus(L("這裡有還沒存的修改，先存檔再還原")); return }
+            restoreRecovery(found, file: file)
+        case "delete":
+            confirmingForeignDelete = true
+            showRecovery(L("這份備份刪掉就救不回來了，確定要刪除嗎？"), [("keep", L("不刪，保留")), ("deleteConfirmed", L("確定刪除"))], blocks: false)
+        case "deleteConfirmed" where confirmed:
+            do { try CodeLabRecovery.remove(found.url) }
+            catch { setStatus(L("復原副本刪除失敗：\(error.localizedDescription)")); return }
+            setStatus(L("已刪除那份備份"))
+            offerNextForeign(file)
+        default:
+            keptRecoveryNames.insert(found.url.lastPathComponent)
+            setStatus(L("已保留那份備份"))
+            offerNextForeign(file)
         }
     }
 
@@ -2131,7 +2241,9 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
     }
 
     /// 存進指定的 targetFile；核對路徑，避免非同步切檔把 A 檔寫進 B 檔。
-    private func save(_ text: String, from sourcePath: String, to targetFile: String) -> Bool {
+    /// copyChosen：使用者已經選了「我的修改另存一份」，問完才發現檔案又變了、從頭再判斷。不用再問的話也要照他選的另存，不能寫回原檔。
+    /// restarts：這次存檔已經從頭再來過幾次
+    func save(_ text: String, from sourcePath: String, to targetFile: String, copyChosen: Bool = false, restarts: Int = 0) -> Bool {
         reloadedExternalChange = false
         guard !targetFile.isEmpty else { setStatus(L("先選一個檔案或按「新檔案」")); return false }
         guard sourcePath == targetFile else { return false }
@@ -2140,14 +2252,47 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
             // 磁碟上的檔案已經不是我們上次讀／寫的樣子（旁邊的 AI 改過）。檔案被刪掉就照舊寫回去；讀不出來（不是 UTF-8 也不是 Big5）算有衝突，不能無聲蓋掉
             var diskText: String?
             var diskChanged = false
-            if file == targetFile, let baseline = diskBaseline, let raw = FileManager.default.contents(atPath: targetFile) {
-                if let d = Self.decodeFile(raw) { diskText = d.text; diskChanged = Self.comparableText(d.text) != Self.comparableText(baseline) }
+            // 整次存檔都用這個實際的檔：比對的和寫進去的一定是同一個
+            let target = Self.resolvedTarget(targetFile)
+            // 連結改指到別的檔：就算內容一樣也不是原來那個檔，當成外部變更，而且絕不寫進新的那個
+            let relinked = file == targetFile && openedTarget != nil && openedTarget != target
+            let unsure = file == targetFile && unverifiedTarget && !relinked
+            let disk = DiskFile.read(target)
+            // 問的那段時間、或剛讀完的這一下，外面又改了檔或換了連結：剛才的判斷和答案都不算數，照新的內容從頭再來
+            func changedMeanwhile() -> Bool { Self.resolvedTarget(targetFile) != target || DiskFile.read(target) != disk }
+            func startOver(copyChosen: Bool = false) -> Bool {
+                guard file == targetFile else { setStatus(L("檔案剛剛被換掉，沒有存")); return false }
+                // 一直在變就停下來，不要問個沒完；編輯器的內容、未存標記和復原副本都還在
+                guard restarts < 3 else { setStatus(L("檔案一直被別的程式改，沒有存；你的修改還在編輯器裡")); return false }
+                return save(text, from: sourcePath, to: targetFile, copyChosen: copyChosen, restarts: restarts + 1)
+            }
+            // 檔案在、內容卻讀不到（例如沒有讀的權限，但資料夾可以寫，換檔照樣會成功）：不知道有沒有被改過，不能當成沒有。
+            // 唯讀的不用在這裡問，後面本來就不會動它
+            let unreadable = disk.exists && disk.data == nil && !Self.isReadOnlyFile(target)
+            if file == targetFile, let baseline = diskBaseline, let data = disk.data {
+                // 一個字都不能差：別人只加了一行空白行也是修改
+                if let d = Self.decodeFile(data) { diskText = d.text; diskChanged = !Self.sameText(d.text, baseline) }
                 else { diskChanged = true }
             }
+            if relinked || unsure || (unreadable && file == targetFile) { diskChanged = true }
+            // 另存成功才載入磁碟上的版本；沒有可以載入的（被刪掉、讀不出來）編輯器就不動，未存標記和復原副本都留著
+            func copyAside() throws -> Bool {
+                let backup = try Self.writeMyVersion(text, beside: targetFile)
+                if let current = diskText {
+                    loadDiskVersion(current, path: targetFile, target: target)
+                    setStatus(L("已載入新版，你的修改存在 \(backup)"))
+                } else if disk.exists {
+                    setStatus(L("磁碟上的版本讀不出來，編輯器沒動；你的修改另存在 \(backup)"))
+                } else {
+                    setStatus(L("原檔已經不在，沒有重建，編輯器沒動；你的修改另存在 \(backup)"))
+                }
+                return false
+            }
             if diskChanged, let baseline = diskBaseline {
-                // 只看內容有沒有跟基準不同（dirty 旗標來自另一條非同步路徑，可能還沒更新，不能靠它）
-                if let disk = diskText, Self.comparableText(text) == Self.comparableText(baseline) {
-                    loadDiskVersion(disk, path: targetFile)
+                // 只看內容有沒有跟基準不同（dirty 旗標來自另一條非同步路徑，可能還沒更新，不能靠它）。
+                // 要完整比對：只加了結尾空白行也是使用者的修改，不能被「載入新版」丟掉
+                if let current = diskText, Self.isUntouched(text, original: baseline) {
+                    loadDiskVersion(current, path: targetFile, target: target)
                     reloadedExternalChange = true
                     setStatus(L("檔案被別處改過，已載入新版"))
                     return false
@@ -2158,45 +2303,56 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
                     return false
                 }
                 if showingConflict { return false }
-                if let automatic = Self.conflictAnswer, CommandLine.arguments.contains("--state-dir") {
-                    answer = automatic
+                if let automatic = automaticAnswer {
+                    answer = relinked && automatic == "keep" ? "cancel" : automatic
                 } else {
                     showingConflict = true
                     defer { showingConflict = false }
                     let alert = NSAlert()
                     alert.alertStyle = .warning
-                    alert.messageText = L("「\((targetFile as NSString).lastPathComponent)」被別處改過，你也有修改")
-                    alert.informativeText = L("請選擇要保留的版本。載入新版前會先另存你的修改。")
+                    let name = (targetFile as NSString).lastPathComponent
+                    let unknownOrigin = unsure || openedTarget?.isEmpty == true
+                    alert.messageText = unknownOrigin ? L("不確定還原的修改原本是不是改「\(name)」") : relinked ? L("「\(name)」現在連到另一個檔案，你有修改還沒存")
+                        : unreadable ? L("「\(name)」現在讀不到內容，不確定有沒有被別處改過") : L("「\(name)」被別處改過，你也有修改")
+                    alert.informativeText = relinked ? L("不會寫進那個檔案。可以把你的修改另存一份，再載入新的內容。") : unsure ? L("這份備份沒有記下原本是哪個檔，只知道檔名一樣。用你的覆蓋會寫進 \(target)。")
+                        : unreadable ? L("用你的覆蓋會直接換掉它現在的內容。不確定就先把你的修改另存一份。") : L("請選擇要保留的版本。載入新版前會先另存你的修改。")
                     alert.addButton(withTitle: diskText == nil ? L("我的修改另存一份（編輯器不動）") : L("載入新版（我的修改另存一份）"))
-                    alert.addButton(withTitle: L("用我的覆蓋"))
+                    if !relinked { alert.addButton(withTitle: L("用我的覆蓋")) }
                     alert.addButton(withTitle: L("取消"))
                     let response = alert.runModal()
-                    answer = response == .alertFirstButtonReturn ? "load" : (response == .alertSecondButtonReturn ? "keep" : "cancel")
+                    answer = response == .alertFirstButtonReturn ? "load" : (response == .alertSecondButtonReturn && !relinked ? "keep" : "cancel")
                 }
                 if answer == "load" {
-                    let path = targetFile as NSString
-                    let ext = path.pathExtension
-                    let formatter = DateFormatter()
-                    formatter.locale = Locale(identifier: "en_US_POSIX")
-                    formatter.dateFormat = "yyyyMMdd-HHmmss"
-                    let stem = (path.lastPathComponent as NSString).deletingPathExtension
-                    let name = "\(stem).我的修改-\(formatter.string(from: Date()))" + (ext.isEmpty ? "" : ".\(ext)")
-                    let backup = (path.deletingLastPathComponent as NSString).appendingPathComponent(name)
-                    try text.write(toFile: backup, atomically: true, encoding: .utf8)
-                    if let disk = diskText {
-                        loadDiskVersion(disk, path: targetFile)
-                        setStatus(L("已載入新版，你的修改存在 \(backup)"))
-                    } else {
-                        setStatus(L("磁碟上的版本讀不出來，編輯器沒動；你的修改另存在 \(backup)"))
-                    }
-                    return false
+                    if changedMeanwhile() { return startOver(copyChosen: true) }
+                    return try copyAside()
                 }
                 guard answer == "keep" else { return false }
+            } else if copyChosen {
+                return try copyAside()
             }
-            try text.write(toFile: targetFile, atomically: true, encoding: .utf8)
+            var written = text
+            let readOnly = Self.isReadOnlyFile(target)
+            // 寫入前一刻再比一次。比完到寫進去之間仍有極短的空窗，擋不掉
+            if changedMeanwhile() { return startOver() }
+            if readOnly {
+                // 內容沒變就不用寫，照樣可以檢查、執行；有改就不蓋掉它（改名換檔的寫法不看權限，chmod 444 擋不住）
+                let current = disk.data.flatMap { Self.decodeFile($0)?.text }
+                if let current, Self.isUntouched(text, original: current) {
+                    written = current       // 沒有寫檔：磁碟上還是原本的樣子（BOM、混用的換行），下次要跟它比
+                } else {
+                    guard askToCopyReadOnly(targetFile) else { return false }
+                    if changedMeanwhile() { return startOver(copyChosen: true) }
+                    let backup = try Self.writeMyVersion(text, beside: targetFile)
+                    if let current { loadDiskVersion(current, path: targetFile, target: target) }
+                    setStatus(L("\((targetFile as NSString).lastPathComponent) 是唯讀檔，沒有動；你的修改存在 \(backup)"))
+                    return false
+                }
+            } else {
+                try Self.writeSource(text, to: target)
+            }
             removeRecovery(for: targetFile)
             if file == targetFile {
-                diskBaseline = text; dirty = false
+                diskBaseline = written; dirty = false; unverifiedTarget = false
                 js("cl.saved(\(Self.jsString(editorToken)), \(Self.jsString(text)))")
             }
             if CodeLabFileBarModel.shouldReloadAfterSave(
@@ -2213,6 +2369,107 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
             setStatus(L("存檔失敗：\(error.localizedDescription)"))
             return false
         }
+    }
+
+    /// 檔案在、但設成唯讀
+    static func isReadOnlyFile(_ path: String) -> Bool {
+        FileManager.default.fileExists(atPath: path) && !FileManager.default.isWritableFile(atPath: path)
+    }
+    /// 磁碟上那個檔現在的樣子，存檔前後比對用。內容讀不到時記下是哪一個檔、多大、何時改的，至少看得出有沒有被換過
+    struct DiskFile: Equatable {
+        let data: Data?
+        /// nil＝沒有這個檔；讀得到內容時固定是空字串（只比內容）
+        let stamp: String?
+        var exists: Bool { stamp != nil }
+
+        /// 不跟著最後一層連結走：要讀的是已經解開的實際檔案，那裡變成連結就算被換過
+        static func read(_ path: String) -> DiskFile {
+            var s = stat()
+            guard lstat(path, &s) == 0 else {
+                let code = errno
+                return DiskFile(data: nil, stamp: code == ENOENT || code == ENOTDIR ? nil : "errno \(code)")
+            }
+            let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            if fd >= 0 {
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                do { return DiskFile(data: try handle.readToEnd() ?? Data(), stamp: "") } catch {}
+            }
+            return DiskFile(data: nil, stamp: "\(s.st_dev) \(s.st_ino) \(s.st_size) \(s.st_mtimespec.tv_sec).\(s.st_mtimespec.tv_nsec)")
+        }
+    }
+    /// 存原始碼。path 是 resolvedTarget 算好的實際檔案：這裡不再解一次連結，不然比對的和寫進去的可能不是同一個
+    static func writeSource(_ text: String, to path: String) throws {
+        try text.write(to: URL(fileURLWithPath: path), atomically: true, encoding: .utf8)
+    }
+    /// 符號連結解開後實際的檔；檔案已經不在也算得出原本該在哪裡（刪掉後存檔會寫回同一處）
+    static func resolvedTarget(_ path: String, depth: Int = 0) -> String {
+        if let p = realpath(path, nil) { defer { free(p) }; return String(cString: p) }
+        let url = URL(fileURLWithPath: path), folder = url.deletingLastPathComponent().path
+        if depth < 32, let to = try? FileManager.default.destinationOfSymbolicLink(atPath: path) {
+            return resolvedTarget(to.hasPrefix("/") ? to : folder + "/" + to, depth: depth + 1)
+        }
+        guard let p = realpath(folder, nil) else { return path }
+        defer { free(p) }
+        return String(cString: p) + "/" + url.lastPathComponent
+    }
+    /// 路徑上有符號連結（檔案本身或任何一層資料夾）。系統自己的 /tmp、/var → /private 不算
+    static func passesThroughLink(_ path: String) -> Bool {
+        func plain(_ p: String) -> String { p.hasPrefix("/private/") ? String(p.dropFirst(8)) : p }
+        return plain(resolvedTarget(path)).compare(plain(CodeLabRecovery.canonical(path)), options: .caseInsensitive) != .orderedSame
+    }
+    /// 測試固定時間用
+    static var backupNow: () -> Date = { Date() }
+    /// 把編輯器的內容另存在原檔旁邊，回傳路徑。只建新檔、不蓋任何既有的檔（撞名加流水號），
+    /// 寫完讀回來一樣才算數；呼叫的人等這裡回來，才可以清掉復原副本和未存標記
+    static func writeMyVersion(_ text: String, beside targetFile: String) throws -> String {
+        let path = targetFile as NSString, ext = path.pathExtension
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stem = (path.lastPathComponent as NSString).deletingPathExtension
+        let base = "\(stem).我的修改-\(formatter.string(from: backupNow()))", data = Data(text.utf8)
+        for n in 1...1000 {
+            let name = base + (n == 1 ? "" : "-\(n)") + (ext.isEmpty ? "" : ".\(ext)")
+            let backup = (path.deletingLastPathComponent as NSString).appendingPathComponent(name)
+            let fd = Darwin.open(backup, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
+            if fd < 0 {
+                if errno == EEXIST { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            do {
+                let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                try h.write(contentsOf: data)
+                try h.synchronize()
+                try h.close()
+                guard try Data(contentsOf: URL(fileURLWithPath: backup)) == data else { throw CocoaError(.fileWriteUnknown) }
+            } catch {
+                try? FileManager.default.removeItem(atPath: backup)      // 這次自己剛建的、沒寫完整的檔
+                throw error
+            }
+            return backup
+        }
+        throw CocoaError(.fileWriteFileExists)
+    }
+    /// 唯讀檔有修改：不寫。問要不要把修改另存一份（不給出路的話，換檔和關格都會因為存不了而卡住）
+    private func askToCopyReadOnly(_ targetFile: String) -> Bool {
+        let name = (targetFile as NSString).lastPathComponent
+        setStatus(L("\(name) 是唯讀檔，沒有存"))
+        guard interactiveSave, !showingConflict else { return false }
+        let copyIt: Bool
+        if let automatic = automaticAnswer {
+            copyIt = automatic == "load"
+        } else {
+            showingConflict = true
+            defer { showingConflict = false }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L("「\(name)」是唯讀檔，沒有存")
+            alert.informativeText = L("原檔不會被改到。可以把你的修改另存成旁邊的一份新檔。")
+            alert.addButton(withTitle: L("我的修改另存一份"))
+            alert.addButton(withTitle: L("取消"))
+            copyIt = alert.runModal() == .alertFirstButtonReturn
+        }
+        return copyIt
     }
 
     /// 換檔案前：改過的先存（明確鎖定當下的檔案路徑，並用 isSwitchingFile 防止連續換檔重入）
@@ -2439,8 +2696,8 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
             setStatus(L("內容超過 2 MB，暫停復原備份；請手動存檔"))
         case "recoveryChoice":
             guard o["path"] as? String == file, o["token"] as? String == editorToken,
-                  let restore = o["restore"] as? Bool else { break }
-            chooseRecovery(restore: restore)
+                  let choice = o["choice"] as? String else { break }
+            chooseRecovery(choice)
         case "cursor":
             cursorLine = o["line"] as? Int ?? cursorLine
             selection = o["selection"] as? String ?? ""
@@ -2495,12 +2752,21 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
                     self?.dumpRecoveryProbe(path: path, done: done)
                 }
-            case "restore", "discard":
-                self.chooseRecovery(restore: action == "restore")
+            case "restore", "discard", "keep", "delete", "deleteConfirmed":
+                self.chooseRecovery(action)
+                self.dumpRecoveryProbe(path: path, done: done)
+            case "clickDelete":     // 真的按提示列的按鈕：第三個（刪除…），再按第二個（確定刪除）
+                self.js("document.querySelectorAll('#recovery button')[2].click()")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    self?.js("document.querySelectorAll('#recovery button')[1].click()")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.dumpRecoveryProbe(path: path, done: done) }
+                }
+            case "deleteTwice":     // 刪除＋再確認
+                self.chooseRecovery("delete"); self.chooseRecovery("deleteConfirmed")
                 self.dumpRecoveryProbe(path: path, done: done)
             case "save":
                 // 模擬先還原再正常存檔；外部修改仍走原來的衝突檢查。
-                self.chooseRecovery(restore: true)
+                if self.pendingRecovery != nil { self.chooseRecovery("restore") }
                 self.withText { [weak self] text, target in
                     guard let self else { return }
                     let previous = self.interactiveSave
@@ -2523,10 +2789,10 @@ final class CodeLabView: NSView, WKNavigationDelegate, NSSplitViewDelegate, NSWi
     private func dumpRecoveryProbe(path: String, done: @escaping (String) -> Void) {
         js("cl.text()") { [weak self] value in
             guard let self else { return }
-            let url = Self.recoveryURL(for: path)
+            let url = self.pendingRecovery?.url ?? self.recovery.ownURL(for: path)
             let copy = (try? String(contentsOf: url, encoding: .utf8)) ?? "(no recovery copy)"
             let editor = Self.unpackText(value)?.text ?? "(unavailable)"
-            done("path=\(url.path)\ndirty=\(self.dirty) pendingRecovery=\(self.pendingRecovery != nil)\nstatus=\(self.status.stringValue)\n--recovery--\n\(copy)\n--editor--\n\(editor)\n")
+            done("path=\(url.path)\ndirty=\(self.dirty) pendingRecovery=\(self.pendingRecovery != nil) foreign=\(self.foreignRecovery != nil)\nstatus=\(self.status.stringValue)\n--recovery--\n\(copy)\n--editor--\n\(editor)\n")
         }
     }
 

@@ -642,10 +642,15 @@ final class LocalBridge {
     private var toolLoop = LocalToolLoop()
     private var toolNotes: [Int: String] = [:]
     private var sse: SSE?
-    private var shell: Process?
+    private var shell: LocalShellRun?
+    private var stopping = false                        // 按了停止，指令還沒真的結束：這輪仍算忙
     private var activeGateHandle: LocalToolGate.CancellationHandle?
     private var calls: [(id: String, name: String, args: String)] = []   // 這次回覆要的工具，一個一個做
     private var approvals: [String: (id: String, name: String, input: [String: Any], initialResolvedPath: String?, identity: FileIdentity?, hooks: [LocalToolGate.HookSpec])] = [:]
+    /// 無人看管時，強制詢問的卡最多等多久；到期當成拒絕。人在的時候不設期限
+    var unattendedApprovalLimit: TimeInterval = 600
+    var approvalPollInterval: TimeInterval = 15
+    var isUnattended: () -> Bool = { UnattendedModeController.shared.mode == .unattended }
     private var always: Set<String> = []                // 選了「永遠允許」的工具
     private var open: (id: String, kind: String, text: String)?
     private var openParagraphBuffer = ""
@@ -697,7 +702,7 @@ final class LocalBridge {
                 feedInThink(s, emit: emit)
             case .passthrough:
                 if trimLeadingNewlinesNext {
-                    let trimmed = String(s.drop(while: { $0 == "\n" || $0 == "\r" }))
+                    let trimmed = String(s.drop(while: \.isNewline))
                     if !trimmed.isEmpty {
                         trimLeadingNewlinesNext = false
                         emit("text", trimmed)
@@ -718,7 +723,7 @@ final class LocalBridge {
                 if !thought.isEmpty {
                     emit("thinking", thought)
                 }
-                let trimmedRest = String(rest.drop(while: { $0 == "\n" || $0 == "\r" }))
+                let trimmedRest = String(rest.drop(while: \.isNewline))
                 if !trimmedRest.isEmpty {
                     trimLeadingNewlinesNext = false
                     emit("text", trimmedRest)
@@ -835,7 +840,7 @@ final class LocalBridge {
         /// 避免一個孤立的 ``` 讓圍欄狀態卡在 true 而讓偵測永遠失效。
         private mutating func updateCodeFenceState(with piece: String) {
             for ch in piece {
-                if ch == "\n" {
+                if ch.isLineBreak {
                     atLineStart = true
                     trailingBackticks = 0
                 } else if ch == "`" {
@@ -985,7 +990,7 @@ final class LocalBridge {
 
     /// 停止這一輪（Esc）：斷掉串流、殺掉正在跑的指令，還在等的權限卡收掉
     func interrupt() {
-        guard busy, !compacting else { return }   // 壓縮中按停止：等 Claude 整理完（最多幾分鐘），不中斷
+        guard busy, !compacting, !stopping else { return }   // 壓縮中按停止：等 Claude 整理完（最多幾分鐘），不中斷
         cancelRetry()
         retryAttempts = 0
         if let token = externalWaiterToken {
@@ -996,10 +1001,31 @@ final class LocalBridge {
         activeGateHandle?.cancel()
         activeGateHandle = nil
         sse?.cancel(); sse = nil
-        if shell?.isRunning == true { shell?.terminate() }
-        shell = nil
         for rid in approvals.keys { emit?(["type": "control_cancel_request", "request_id": rid]) }
         approvals.removeAll()
+        guard let run = shell else { return finishInterrupt() }
+        // 有指令在跑：等它（連同子程序）真的結束才說「已停止」。主執行緒不等
+        shell = nil
+        run.requestStop()       // 旗標先在這裡設好：啟動的工作可能已經排在背景，不能搶在停止前面跑起來
+        stopping = true
+        let t = turn
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let gone = run.stop()
+            DispatchQueue.main.async {
+                guard let self, self.stopping, self.turn == t else { return }     // 等的時候格子關掉了
+                self.stopping = false
+                self.finishInterrupt(leftRunning: !gone)
+            }
+        }
+    }
+
+    /// 停好之後收尾：補齊對話格式、告訴畫面停了
+    private func finishInterrupt(leftRunning: Bool = false) {
+        if leftRunning, let c = calls.first(where: { $0.name == "Bash" }) {
+            let res: [String: Any] = ["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": c.id, "is_error": true,
+                "content": L("按了停止，但這個指令有程序停不掉，可能還在背景跑。")]]]]
+            emit?(res); record(res)
+        }
         let partial = open?.kind == "text" ? (open?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
         closeOpen()
         // 模型要了工具但還沒做完的：補上結果，不然下一輪的對話格式不對
@@ -1030,12 +1056,20 @@ final class LocalBridge {
         }
         activeGateHandle?.cancel()
         activeGateHandle = nil
-        if busy { turn += 1; sse?.cancel(); if shell?.isRunning == true { shell?.terminate() }; if !compacting, !isExternal { LocalServer.shared.end() } }      // 壓縮中已經交還過使用名額（done 先 end 才進 compact），再扣一次會把別的聊天室的模型關掉
+        if busy { turn += 1; sse?.cancel(); stopShellInBackground(); if !compacting, !isExternal { LocalServer.shared.end() } }      // 壓縮中已經交還過使用名額（done 先 end 才進 compact），再扣一次會把別的聊天室的模型關掉
         approvals.removeAll()
         queue.removeAll()
         steeringIDs.removeAll()
         cancelRetry()
+        stopping = false
         emit = nil
+    }
+
+    private func stopShellInBackground() {
+        guard let run = shell else { return }
+        shell = nil
+        run.requestStop()
+        DispatchQueue.global(qos: .userInitiated).async { run.stop() }
     }
 
     private func next() {
@@ -1046,7 +1080,7 @@ final class LocalBridge {
         if let sendForTest { sendForTest(q.uuid); return }
         #endif
         steeringIDs.removeAll { $0 == q.uuid }
-        record(["type": "user", "message": q.msg])
+        record(["type": "user", "uuid": q.uuid, "message": q.msg])
         busy = true
         started = Date()
         rounds = 0
@@ -1071,7 +1105,7 @@ final class LocalBridge {
             steeringIDs.removeFirst()
             guard let index = queue.firstIndex(where: { $0.uuid == id }) else { continue }
             let q = queue.remove(at: index)
-            record(["type": "user", "message": q.msg])
+            record(["type": "user", "uuid": q.uuid, "message": q.msg])
             emit?(["type": "user", "isReplay": true, "uuid": q.uuid, "message": ["role": "user", "content": []]])
             toolLoop = LocalToolLoop()
             messages.append(["role": "user", "content": Self.content(q.msg, vision: Self.info(model).vision)])
@@ -1673,7 +1707,7 @@ final class LocalBridge {
             } else {
                 finishTool(toolID, message, error: true, toModel: message)
             }
-        case .ask:
+        case .ask(let reason):
             // 等待 gate 期間可能已切到 plan：plan 模式下非 Read 一律擋下，不彈確認卡也不執行
             if toolName != "Read", mode == "plan" {
                 finishTool(toolID, "規劃模式不能改東西", error: true, toModel: "Plan mode: you may only read files. Describe the plan instead.")
@@ -1682,8 +1716,13 @@ final class LocalBridge {
             // v2 #5：permissionDecision == "ask" → 強制跳確認框（即使 bypassPermissions／永遠允許／auto）
             let rid = "local-\(UUID().uuidString.prefix(8))"
             approvals[rid] = (toolID, toolName, input, resolvedFilePath, identity, hooks)
-            emit?(["type": "control_request", "request_id": rid,
-                   "request": ["subtype": "can_use_tool", "tool_name": toolName, "input": input, "tool_use_id": toolID]])
+            var request: [String: Any] = ["subtype": "can_use_tool", "tool_name": toolName, "input": input, "tool_use_id": toolID]
+            // 只顯示 codenv 自己寫的理由；hook 給的文字不帶上畫面
+            if let reason, reason.hasPrefix(LocalToolGate.bashDoubtPrefix) {
+                request["codenv_note"] = String(reason.dropFirst(LocalToolGate.bashDoubtPrefix.count))
+            }
+            emit?(["type": "control_request", "request_id": rid, "request": request])
+            watchForcedApproval(rid, unattendedSince: isUnattended() ? Date() : nil)
         case .allow:
             // 等待 gate 期間可能已切到 plan：即使該工具曾被設為永遠允許，plan 下也不得執行或彈卡
             if toolName != "Read", mode == "plan" {
@@ -1736,10 +1775,10 @@ final class LocalBridge {
         let dir = directory
         let external = isExternal
         if name == "Bash" {
-            let p = Process()
-            shell = p
+            let run = LocalShellRun()
+            shell = run
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let r = Self.bashDetailed(input["command"] as? String ?? "", dir: dir, process: p, keepTail: external)
+                let r = Self.bashDetailed(input["command"] as? String ?? "", dir: dir, run: run, keepTail: external)
                 DispatchQueue.main.async {
                     guard let self, self.turn == t else { return }
                     self.shell = nil
@@ -1754,6 +1793,25 @@ final class LocalBridge {
                 guard let self, self.turn == t else { return }
                 self.finishTool(id, out, error: !ok)
             }
+        }
+    }
+
+    /// 盯一張強制詢問的卡：連續無人看管超過期限就當成拒絕。卡被回答、收回、這輪停止時 approvals 裡就沒有它，自然結束。
+    /// 用輪詢是因為模式可能在等待途中切換：中途回來就重新計時，離開才開始算。
+    private func watchForcedApproval(_ rid: String, unattendedSince: Date?) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(approvalPollInterval, unattendedApprovalLimit)) { [weak self] in
+            guard let self, let waiting = self.approvals[rid] else { return }
+            guard self.isUnattended() else { return self.watchForcedApproval(rid, unattendedSince: nil) }
+            let since = unattendedSince ?? Date()
+            guard Date().timeIntervalSince(since) >= self.unattendedApprovalLimit else { return self.watchForcedApproval(rid, unattendedSince: since) }
+            self.approvals.removeValue(forKey: rid)
+            let minutes = max(1, Int((self.unattendedApprovalLimit / 60).rounded()))
+            let command = String((waiting.input["command"] as? String ?? waiting.input["file_path"] as? String ?? "").prefix(200))
+            let message = "無人看管期間，這個確認等了 \(minutes) 分鐘沒有人回答，已當成拒絕，沒有執行：\(waiting.name) \(command)。需要執行的話，請等使用者回來確認，或改用不會碰到禁止規則的做法。"
+            EventLog.log("本機模型", "強制詢問逾時，當成拒絕（\(waiting.name)）")
+            self.emit?(["type": "control_cancel_request", "request_id": rid, "codenv_note": L("無人看管期間沒有人回答，已當成拒絕")])
+            // 結果帶著原因收尾：派工者收到的完成通知就是這段文字
+            self.blockedStopTurn(waiting.id, message: message)
         }
     }
 
@@ -1809,7 +1867,7 @@ final class LocalBridge {
             } else if call.name == "Write",
                       let args = (try? JSONSerialization.jsonObject(with: Data(call.args.utf8))) as? [String: Any],
                       let source = args["content"] as? String {
-                let lines = source.reduce(0) { $0 + ($1.isNewline ? 1 : 0) } + (source.last?.isNewline == false ? 1 : 0)
+                let lines = source.reduce(0) { $0 + ($1.isLineBreak ? 1 : 0) } + (source.last?.isLineBreak == false ? 1 : 0)
                 toolNotes[messages.count] = "共 \(lines) 行"
             }
         }
@@ -1936,7 +1994,7 @@ final class LocalBridge {
         return sameApprovedPath(r, resolvedTarget) || resolvedTarget.utf8.starts(with: base.utf8)
     }
 
-    /// acceptEdits 資料夾內自動放行寫檔判斷（00.09.52 v2 #1：排除原始或解析路徑任一段含 `.claude` 的目標，改成要問）。
+    /// acceptEdits 資料夾內自動放行寫檔判斷（00.09.52 v2 #1：排除原始或解析路徑任一段是 `.claude` 或 `.git` 的目標，改成要問）。
     static func isWriteInside(_ input: [String: Any], root directory: String) -> Bool {
         let expanded = Self.path(input, directory)
         let lexical = LocalToolGate.lexicalStandardizedPath(expanded)
@@ -1946,7 +2004,7 @@ final class LocalBridge {
     }
 
     static func isWriteInsideResolved(lexical: String, resolved target: String, root directory: String) -> Bool {
-        if LocalToolGate.pathContainsDotClaude(lexical) || LocalToolGate.pathContainsDotClaude(target) {
+        if LocalToolGate.isProtectedFromAutoWrite(lexical) || LocalToolGate.isProtectedFromAutoWrite(target) {
             return false
         }
         let root = Self.kernelResolvedPath(directory)
@@ -2182,7 +2240,7 @@ final class LocalBridge {
                 return (err.message, false)
             }
 
-            let lines = s.split(separator: "\n", omittingEmptySubsequences: false)
+            let lines = s.textLines()
             let from = max(1, (input["offset"] as? NSNumber)?.intValue ?? 1)
             let defaultLimit = external ? 400 : 2000
             let count = max(1, (input["limit"] as? NSNumber)?.intValue ?? defaultLimit)
@@ -2289,6 +2347,9 @@ final class LocalBridge {
             guard let new = input["new_string"] as? String else { return ("缺少 new_string（要刪掉就給空字串）；沒有動檔案", false) }      // 缺欄位當成空字串會把 old_string 整段刪掉
             guard !old.isEmpty else { return ("old_string 是空的", false) }
             let n = s.components(separatedBy: old).count - 1
+            if n == 0, crlfHidesMatch(in: s, old: old) {
+                return ("檔案裡找不到 old_string：這個檔案用 Windows 換行（CRLF），跨行的 old_string 和 new_string 裡，換行要寫成 \\r\\n。沒有動檔案", false)
+            }
             guard n == 1 else { return (n == 0 ? "檔案裡找不到 old_string" : "old_string 出現 \(n) 次，要剛好一次", false) }
             let replaced = s.replacingOccurrences(of: old, with: new)
             if let writeErr = writeAtomicallyNoFollow(in: parentFd, fileName: fileName, data: Data(replaced.utf8), mode: fileMode, identity: expected, displayPath: p) {
@@ -2300,15 +2361,19 @@ final class LocalBridge {
         }
     }
 
-    /// Bash：登入 shell、工作資料夾裡跑，2 分鐘到就停；輸出（含錯誤輸出）最多 3 萬字
-    static func bash(_ command: String, dir: String, process p: Process) -> (String, Bool) {
-        let r = bashDetailed(command, dir: dir, process: p, keepTail: false)
-        return (r.shown, r.ok)
+    /// Edit 找不到時：是不是只差在換行（Read 給模型看的內容沒有 \r，它不會知道檔案是 CRLF）
+    private static func crlfHidesMatch(in text: String, old: String) -> Bool {
+        guard text.utf8.contains(0x0d) else { return false }
+        func unified(_ s: String) -> String { s.replacingOccurrences(of: "\r\n", with: "\n") }
+        return unified(text).contains(unified(old))
     }
 
+    static var bashTimeout: TimeInterval = 120       // 測試可以改短
+    /// Bash：登入 shell、工作資料夾裡跑，2 分鐘到就停；輸出（含錯誤輸出）最多 3 萬字
     /// keepTail（外部模型用）：輸出太長時畫面照舊只顯示前 3 萬字，另外回一份給模型看的版本，把最後 4 萬位元組的尾巴也留著
     /// （編譯錯誤、測試結果的重點常在尾端），之後由 truncateToolResultForModel 取頭 60%／尾 40%。
-    static func bashDetailed(_ command: String, dir: String, process p: Process, keepTail: Bool) -> (shown: String, model: String?, ok: Bool) {
+    static func bashDetailed(_ command: String, dir: String, run: LocalShellRun, keepTail: Bool) -> (shown: String, model: String?, ok: Bool) {
+        let p = run.process
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = ["-l", "-c", command]
         p.currentDirectoryURL = URL(fileURLWithPath: dir)
@@ -2320,14 +2385,13 @@ final class LocalBridge {
         p.standardOutput = pipe
         p.standardError = pipe
         p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return ("開不了 zsh：\(error.localizedDescription)", nil, false) }
+        do { guard try run.launch() else { return ("（還沒開始就被停掉了）", nil, false) } }
+        catch { return ("開不了 zsh：\(error.localizedDescription)", nil, false) }
         let timer = DispatchWorkItem {
             guard p.isRunning else { return }
-            p.terminate()
-            // 指令擋掉 SIGTERM（trap '' TERM）就永遠等不到：3 秒後直接 SIGKILL
-            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { if p.isRunning { kill(p.processIdentifier, SIGKILL) } }
+            run.stop()
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: timer)
+        DispatchQueue.global().asyncAfter(deadline: .now() + bashTimeout, execute: timer)
         // 不用 readDataToEndOfFile：指令留了背景程序（`sleep 500 & echo hi`）時它握著管子，讀到底要等它結束。
         // 改成邊跑邊收，zsh 結束後再等 0.3 秒收尾巴就交差，背景程序照跑
         // 收的時候就設上限（3 萬字最多 12 萬 bytes）：超過的照讀、照丟（不讀的話管子塞滿，指令會卡住），免得 `yes` 之類兩分鐘內把記憶體吃光
@@ -2352,7 +2416,7 @@ final class LocalBridge {
             if d.count > max(0, room) { dropped = true }
             lock.unlock()
         }
-        p.waitUntilExit()
+        let leftRunning = !run.waitUntilFinished()
         timer.cancel()
         Thread.sleep(forTimeInterval: 0.3)
         pipe.fileHandleForReading.readabilityHandler = nil
@@ -2370,15 +2434,17 @@ final class LocalBridge {
         }
         out = out.trimmingCharacters(in: .newlines)
         modelOut = modelOut?.trimmingCharacters(in: .newlines)
-        let code = p.terminationStatus
+        // 沒停乾淨時 zsh 可能還活著，這時讀結束碼會當掉
+        let code = p.isRunning ? -1 : p.terminationStatus
         var suffix = ""
-        if p.terminationReason == .uncaughtSignal { suffix = "（被停掉了）" }
+        if leftRunning { suffix = "（停不掉：有程序可能還在背景跑）" }
+        else if p.terminationReason == .uncaughtSignal { suffix = "（被停掉了）" }
         else if code != 0 { suffix = "（結束代碼 \(code)）" }
         if !suffix.isEmpty {
             out += (out.isEmpty ? "" : "\n") + suffix
             if let m = modelOut { modelOut = m + "\n" + suffix }
         }
-        return (out.isEmpty ? "（沒有輸出）" : out, modelOut, code == 0)
+        return (out.isEmpty ? "（沒有輸出）" : out, modelOut, code == 0 && !leftRunning)
     }
 
     // MARK: 讀出來
@@ -2400,8 +2466,8 @@ final class LocalBridge {
         guard let id = open?.id else { return }
         if isExternal {
             openParagraphBuffer += t
-            if openParagraphBuffer.contains("\n") {
-                let parts = openParagraphBuffer.split(separator: "\n", omittingEmptySubsequences: false)
+            if openParagraphBuffer.contains(where: \.isLineBreak) {
+                let parts = openParagraphBuffer.textLines()
                 let completed = parts.dropLast().map(String.init).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 openParagraphBuffer = String(parts.last ?? "")
                 if !completed.isEmpty {
@@ -2421,7 +2487,7 @@ final class LocalBridge {
         // 完整內容要在 content_block_stop 之前送：畫面收到 stop 就把那塊標成完成，之後來的整則會當成新的一塊（思考會畫兩次）
         let body = o.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if isExternal, !pendingTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let lastSegment = body.split(separator: "\n", omittingEmptySubsequences: false).last.map(String.init) ?? pendingTail
+            let lastSegment = body.textLines().last.map(String.init) ?? pendingTail
             S2T.prewarmOpenCC(paragraphs: [lastSegment])
         }
         if !body.isEmpty {

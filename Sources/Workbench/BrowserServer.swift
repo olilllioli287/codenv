@@ -221,14 +221,26 @@ final class BrowserServer {
         let isCommanderBrief = Self.isCommanderBriefRequest(req)
         let sendTimeout = min(1800, max(1, (req["timeout"] as? Double) ?? 300))
         let sendWait: TimeInterval? = isSend ? ((req["wait"] as? Bool == true ? sendTimeout : 60) + 8) : ((isCommanderBrief || isDispatchResume) ? 68 : nil)
-        DispatchQueue.global().asyncAfter(deadline: .now() + (isExport ? 280 : isWake ? 28 : isMergeCheck ? 40 : sendWait ?? 15)) {
-            finish(["ok": false, "error": isExport ? "匯出 280 秒都沒結果（對話太長或網頁卡住了）" : isWake ? "喚醒 28 秒都沒結果（codenv 可能卡住了）"
+        let exportProgress = GeminiExport.Progress()
+        if isExport { req["exportProgress"] = exportProgress }      // 伺服器自己放的（請求自帶的鍵在上面的白名單就擋掉了）
+        DispatchQueue.global().asyncAfter(deadline: .now() + (isExport ? TimeInterval(GeminiExport.Limit.server) : isWake ? 28 : isMergeCheck ? 40 : sendWait ?? 15)) {
+            if isExport { return finish(GeminiExport.timeoutReply(exportProgress)) }
+            finish(["ok": false, "error": isWake ? "喚醒 28 秒都沒結果（codenv 可能卡住了）"
                     : isSend ? "send 沒在時限內回來；訊息可能已經送出，不要重送，用 codenv-todo last 查回答"
                     : isDispatchResume ? "dispatch_resume 沒在時限內回來；訊息可能已經送出，不要重送，用 codenv-todo dispatch ls 或 last 確認"
                     : isCommanderBrief ? "送出簡介逾時（新總指揮已建立，請確認是否已收到再決定補送）"
                     : "網頁 15 秒都沒回應（可能卡住了），再試一次"])
         }
-        DispatchQueue.main.async { self.handle(req, done: finish) }
+        // send --wait 用：指令被中斷（例如外層逾時）連線就斷了，再等下去沒有人收答案。
+        // 已經回覆過就當成不在（fd 可能已經關掉、被別的連線重用），跟 finish 共用同一把鎖
+        let clientAlive: () -> Bool = {
+            lock.lock(); defer { lock.unlock() }
+            guard !answered else { return false }
+            var b: UInt8 = 0
+            let n = recv(c, &b, 1, MSG_PEEK | MSG_DONTWAIT)
+            return n > 0 || (n < 0 && [EAGAIN, EWOULDBLOCK, EINTR].contains(errno))
+        }
+        DispatchQueue.main.async { self.handle(req, clientAlive: clientAlive, done: finish) }
     }
 
     private func reply(_ c: Int32, _ obj: [String: Any]) {
@@ -416,10 +428,10 @@ final class BrowserServer {
     }
 
     /// 在主執行緒上做（WebKit 只能在主執行緒碰）
-    private func handle(_ req0: [String: Any], done: @escaping ([String: Any]) -> Void) {
+    private func handle(_ req0: [String: Any], clientAlive: @escaping () -> Bool = { true }, done: @escaping ([String: Any]) -> Void) {
         var req = req0
         let scoped = req["scoped"] as? Bool == true
-        if let keyError = Self.requestKeyWhitelistError(for: req, ignoringInternalKeys: ["scoped"]) {
+        if let keyError = Self.requestKeyWhitelistError(for: req, ignoringInternalKeys: ["scoped", "exportProgress"]) {
             return done(["ok": false, "error": keyError])
         }
         if scoped { if let e = scopedGate(&req) { return done(["ok": false, "error": e]) } }
@@ -524,7 +536,7 @@ final class BrowserServer {
             if let sendChatWithWatch {
                 sendChatWithWatch(req["conv"] as? String, (req["target"] as? String) ?? "", (req["text"] as? String) ?? "", waitFlag, (req["timeout"] as? TimeInterval) ?? 300, (req["interrupt"] as? Bool) ?? false, (req["steer"] as? Bool) ?? false, req["worktree"] as? String, req["dispatchID"] as? String, watchReq, scoped, done)
             } else if let main = (NSApp?.delegate as? AppDelegate)?.main {
-                main.commanderSendChat(caller: req["conv"] as? String, target: (req["target"] as? String) ?? "", text: (req["text"] as? String) ?? "", wait: waitFlag, timeout: (req["timeout"] as? TimeInterval) ?? 300, interrupt: (req["interrupt"] as? Bool) ?? false, steer: (req["steer"] as? Bool) ?? false, worktree: req["worktree"] as? String, dispatchID: req["dispatchID"] as? String, watchRequest: watchReq, scoped: scoped, done: done)
+                main.commanderSendChat(caller: req["conv"] as? String, target: (req["target"] as? String) ?? "", text: (req["text"] as? String) ?? "", wait: waitFlag, timeout: (req["timeout"] as? TimeInterval) ?? 300, interrupt: (req["interrupt"] as? Bool) ?? false, steer: (req["steer"] as? Bool) ?? false, worktree: req["worktree"] as? String, dispatchID: req["dispatchID"] as? String, watchRequest: watchReq, scoped: scoped, clientAlive: clientAlive, done: done)
             } else if let sendChat {
                 sendChat(req["conv"] as? String, (req["target"] as? String) ?? "", (req["text"] as? String) ?? "", waitFlag, (req["timeout"] as? TimeInterval) ?? 300, (req["interrupt"] as? Bool) ?? false, (req["steer"] as? Bool) ?? false, req["worktree"] as? String, req["dispatchID"] as? String, done)
             } else {
@@ -770,10 +782,10 @@ final class BrowserServer {
                 }
             case "export":
                 let parent = (req["out"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
-                p.exportGemini(parent: parent) { r in
+                p.exportGemini(parent: parent, progress: req["exportProgress"] as? GeminiExport.Progress) { r in
                     switch r {
                     case .success(let o):
-                        base["folder"] = o.folder.path; base["turns"] = o.turns; base["images"] = o.images; base["failed"] = o.failed; base["emptyUsers"] = o.emptyUsers
+                        base["folder"] = o.folder.path; base["turns"] = o.turns; base["images"] = o.images; base["failed"] = o.failed; base["emptyUsers"] = o.emptyUsers; base["incomplete"] = o.incomplete; base["gaps"] = o.gaps
                         done(base)
                     case .failure(let e): done(["ok": false, "error": e.localizedDescription])
                     }
@@ -1073,6 +1085,16 @@ struct CommanderBriefTokenStore {
     }
 }
 
+/// 清醒的時間：Mac 睡眠時停住（systemUptime 不含睡眠）。監看的對象睡眠時也停著，照牆上時鐘算的話，
+/// 闔蓋一晚醒來權杖就過期、通知送不出去。獨立一個型別，免得跟 Date 混著比或拿去顯示。
+struct AwakeTime: Comparable {
+    let uptime: TimeInterval
+    static var now: AwakeTime { AwakeTime(uptime: ProcessInfo.processInfo.systemUptime) }
+    func addingTimeInterval(_ s: TimeInterval) -> AwakeTime { AwakeTime(uptime: uptime + s) }
+    func timeIntervalSince(_ o: AwakeTime) -> TimeInterval { uptime - o.uptime }
+    static func < (a: AwakeTime, b: AwakeTime) -> Bool { a.uptime < b.uptime }
+}
+
 /// 方案 A 派工自動監看之限次分槽權杖表（規格 §4.2）：
 /// - 每把 32-byte 隨機權杖綁定 `(assignerID, targetID, targetTitle, watchID, expiresAt)`。
 /// - 兩個獨立單次消費槽位：`waitingUsed`（非終結 `waiting` 限 1 次）＋ `terminalUsed`（終結事件限 1 次）。
@@ -1088,8 +1110,10 @@ final class WatchTokenStore {
         let assignerID: UUID
         let targetID: UUID
         let targetTitle: String
-        let createdAt: Date
-        let expiresAt: Date
+        let createdAt: AwakeTime
+        let expiresAt: AwakeTime
+        /// 牆上時鐘的核發時間：跟監看程序的啟動時間比對、顯示用
+        let wallCreatedAt: Date
         let ttlSeconds: TimeInterval
         let graceSeconds: TimeInterval
         let startGraceSeconds: TimeInterval
@@ -1110,6 +1134,8 @@ final class WatchTokenStore {
 
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
+    /// 過期被清掉的權杖：再拿來用時要回「已過期」（監看程式據此重新掛一次），不要跟「被撤銷」混在一起
+    private var expired: [Entry] = []
 
     private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let lhs = Array(a.utf8), rhs = Array(b.utf8)
@@ -1118,7 +1144,9 @@ final class WatchTokenStore {
         return diff == 0
     }
 
-    private func pruneLocked(now: Date) {
+    private func pruneLocked(now: AwakeTime) {
+        expired += entries.values.filter { $0.expiresAt < now && !$0.terminalUsed }
+        if expired.count > 200 { expired.removeFirst(expired.count - 200) }
         entries = entries.filter { $0.value.expiresAt >= now && !$0.value.terminalUsed }
     }
 
@@ -1133,7 +1161,7 @@ final class WatchTokenStore {
         interval: TimeInterval,
         watchFile: String? = nil,
         tokenTTL: TimeInterval? = nil,
-        now: Date = Date()
+        now: AwakeTime = .now
     ) -> Entry? {
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
@@ -1147,6 +1175,7 @@ final class WatchTokenStore {
             targetTitle: targetTitle,
             createdAt: now,
             expiresAt: now.addingTimeInterval(effectiveTTL),
+            wallCreatedAt: Date(),
             ttlSeconds: ttl,
             graceSeconds: grace,
             startGraceSeconds: startGrace,
@@ -1161,7 +1190,14 @@ final class WatchTokenStore {
         return entry
     }
 
-    func consume(token: String, callerID: UUID, event: String, now: Date = Date()) -> ConsumeResult {
+    /// 撤銷也要涵蓋已經過期的：不然被取消的監看還會收到「已過期」，自己又掛回來
+    private func revokeExpiredLocked(_ match: (Entry) -> Bool) -> [Entry] {
+        let hit = expired.filter(match)
+        expired.removeAll(where: match)
+        return hit
+    }
+
+    func consume(token: String, callerID: UUID, event: String, now: AwakeTime = .now) -> ConsumeResult {
         guard Self.allowedEvents.contains(event) else { return .invalidEvent }
         lock.lock(); defer { lock.unlock() }
         var matchedKey: String?
@@ -1170,10 +1206,9 @@ final class WatchTokenStore {
         }
         guard let key = matchedKey, var entry = entries[key] else {
             pruneLocked(now: now)
-            return .invalidToken
+            return expired.contains { Self.constantTimeEquals($0.token, token) } ? .expired : .invalidToken
         }
         if entry.expiresAt < now {
-            entries.removeValue(forKey: key)
             pruneLocked(now: now)
             return .expired
         }
@@ -1192,7 +1227,7 @@ final class WatchTokenStore {
         return .accepted(entry)
     }
 
-    func entry(watchID: String, now: Date = Date()) -> Entry? {
+    func entry(watchID: String, now: AwakeTime = .now) -> Entry? {
         let want = watchID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !want.isEmpty else { return nil }
         lock.lock(); defer { lock.unlock() }
@@ -1200,7 +1235,7 @@ final class WatchTokenStore {
         return entries.values.first { $0.watchID == want }
     }
 
-    func entry(token: String, now: Date = Date()) -> Entry? {
+    func entry(token: String, now: AwakeTime = .now) -> Entry? {
         guard !token.isEmpty else { return nil }
         lock.lock(); defer { lock.unlock() }
         pruneLocked(now: now)
@@ -1212,17 +1247,17 @@ final class WatchTokenStore {
     }
 
     @discardableResult
-    func revoke(watchID: String, now: Date = Date()) -> Entry? {
+    func revoke(watchID: String, now: AwakeTime = .now) -> Entry? {
         let want = watchID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !want.isEmpty else { return nil }
         lock.lock(); defer { lock.unlock() }
         pruneLocked(now: now)
-        guard let match = entries.first(where: { $0.value.watchID == want }) else { return nil }
+        guard let match = entries.first(where: { $0.value.watchID == want }) else { return revokeExpiredLocked { $0.watchID == want }.first }
         return entries.removeValue(forKey: match.key)
     }
 
     @discardableResult
-    func revoke(token: String, expectedWatchID: String? = nil, now: Date = Date()) -> Entry? {
+    func revoke(token: String, expectedWatchID: String? = nil, now: AwakeTime = .now) -> Entry? {
         guard !token.isEmpty else { return nil }
         let expected = expectedWatchID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         lock.lock(); defer { lock.unlock() }
@@ -1231,17 +1266,19 @@ final class WatchTokenStore {
         for k in entries.keys {
             if Self.constantTimeEquals(k, token) { matchedKey = k }
         }
-        guard let key = matchedKey, let entry = entries[key] else { return nil }
+        guard let key = matchedKey, let entry = entries[key] else {
+            return revokeExpiredLocked { Self.constantTimeEquals($0.token, token) && ((expected ?? "").isEmpty || $0.watchID == expected) }.first
+        }
         if let expected, !expected.isEmpty, entry.watchID != expected { return nil }
         return entries.removeValue(forKey: key)
     }
 
     @discardableResult
-    func revokeAll(forTarget targetID: UUID, now: Date = Date()) -> [Entry] {
+    func revokeAll(forTarget targetID: UUID, now: AwakeTime = .now) -> [Entry] {
         lock.lock(); defer { lock.unlock() }
         pruneLocked(now: now)
         let keys = entries.compactMap { $0.value.targetID == targetID ? $0.key : nil }
-        var removed: [Entry] = []
+        var removed = revokeExpiredLocked { $0.targetID == targetID }
         for k in keys {
             if let entry = entries.removeValue(forKey: k) {
                 removed.append(entry)
@@ -1250,10 +1287,17 @@ final class WatchTokenStore {
         return removed
     }
 
-    func activeEntries(now: Date = Date()) -> [Entry] {
+    func activeEntries(now: AwakeTime = .now) -> [Entry] {
         lock.lock(); defer { lock.unlock() }
         pruneLocked(now: now)
         return entries.values.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    /// 已經過期、還沒被撤銷的（取消監看時用；列表不顯示）
+    func expiredEntries(now: AwakeTime = .now) -> [Entry] {
+        lock.lock(); defer { lock.unlock() }
+        pruneLocked(now: now)
+        return expired.sorted { $0.createdAt < $1.createdAt }
     }
 
     private static func parsePsLstart(_ raw: String) -> Date? {
@@ -1335,7 +1379,7 @@ final class WatchTokenStore {
         return lowerCmd.contains(tid) && lowerCmd.contains("--target-id")
     }
 
-    func hasActiveWatch(targetID: UUID, watchPidsDir: URL? = nil, now: Date = Date()) -> Bool {
+    func hasActiveWatch(targetID: UUID, watchPidsDir: URL? = nil, now: AwakeTime = .now) -> Bool {
         var prunedDeadIDs: [String] = []
         let hasLive: Bool = {
             lock.lock(); defer { lock.unlock() }
@@ -1376,7 +1420,7 @@ final class WatchTokenStore {
                     if Self.isWatcherProcessAlive(
                         pid: pid,
                         expectedLstart: obj["lstart"] as? String,
-                        createdAt: entry.createdAt,
+                        createdAt: entry.wallCreatedAt,
                         targetID: entry.targetID
                     ) {
                         aliveCount += 1
@@ -1411,11 +1455,12 @@ final class WatchTokenStore {
     func reset() {
         lock.lock(); defer { lock.unlock() }
         entries.removeAll()
+        expired.removeAll()
     }
 }
 
 /// 無人看管模式下限制用指令開新聊天室的記憶體滾動視窗閘門：
-/// - 只在無人看管模式（.unattended）生效；人在模式（.present）完全不限制、也不計數。
+/// - 只在無人看管模式（.unattended）生效；人在模式（.present）完全不限制、也不計數。狀態檔讀不了時見 creationLimitMode。
 /// - 滾動一小時內最多成功受理 10 個開新請求；第 11 個起拒絕執行並送進「等你決定」佇列。
 /// - 防洗版：同一個一小時視窗內同名聊天室只入隊一次，且最多入隊 10 筆；超過或入隊失敗仍一律拒絕。
 final class UnattendedChatCreationGate {
@@ -1440,7 +1485,7 @@ final class UnattendedChatCreationGate {
         maxCreationsPerWindow: Int = 10,
         maxProposalsPerWindow: Int = 10,
         nowProvider: @escaping () -> Date = Date.init,
-        modeProvider: @escaping () -> PresenceMode = { UnattendedModeController.shared.mode },
+        modeProvider: @escaping () -> PresenceMode = { UnattendedModeController.shared.creationLimitMode },
         enqueueProposal: @escaping (_ title: String, _ reason: String?, _ by: String?) -> String? = { title, reason, by in
             CollabBoardModel.addUnattendedDecisionProposal(title: title, reason: reason, by: by)
         }

@@ -27,25 +27,37 @@ enum AppIcons {
     /// 圖示：image 加上是不是單色（單色的要跟著文字顏色上色）
     struct Glyph { let image: NSImage; let template: Bool }
 
-    /// 輸入框下面那條用的：Claude＝橘色星芒、Codex＝ChatGPT 線條標誌（單色跟字色）、agy＝Antigravity 的彩色「A」（去背）；
+    /// 輸入框下面那條用的：Claude＝橘色星芒、Codex＝ChatGPT 線條標誌（單色跟字色）、agy＝Antigravity 的彩色「A」（去背，沒裝就是終端機符號）；
     /// 取不到就回 nil（呼叫端退回 SF Symbols）。圖都是使用者電腦上真的 App／面板那套，不自己畫
     static func glyph(for key: String) -> Glyph? {
         switch key {
         case "cc": return ModelTab.claude.image.map { Glyph(image: $0, template: false) }
         case "codex": return ModelTab.chatgpt.image.map { Glyph(image: $0, template: true) }
-        case "agy": return agyGlyph().map { Glyph(image: $0, template: false) }
+        case "agy": return agyMark(agyGlyph())
         default: return nil
         }
     }
 
+    /// agy 的記號：彩色的「A」。沒裝 Antigravity.app 就用終端機符號（agy 是命令列工具），不能用 Gemini 星芒：
+    /// 星芒只給真的 Gemini（網頁版、桌面版、API），兩個要分得開
+    static let agySymbol = "terminal"
+    private static let agyFallback = NSImage(systemSymbolName: agySymbol, accessibilityDescription: "agy")
+    static func agyMark(_ installed: NSImage?) -> Glyph? {
+        installed.map { Glyph(image: $0, template: false) } ?? agyFallback.map { Glyph(image: $0, template: true) }
+    }
+
     private static var agyCache: NSImage??
+    /// Antigravity.app 在哪（測試換成假的 App，不靠這台電腦有沒有裝）
+    static var agyApp: () -> URL? = installedAgyApp { didSet { agyCache = nil } }
+    static func installedAgyApp() -> URL? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity")
+            ?? (FileManager.default.fileExists(atPath: "/Applications/Antigravity.app") ? URL(fileURLWithPath: "/Applications/Antigravity.app") : nil)
+    }
     /// Antigravity.app 的 App 圖示去背：拿掉白色底，只留彩色的「A」。App 不存在或圖讀不出來回 nil
     static func agyGlyph() -> NSImage? {
         if let c = agyCache { return c }
         var out: NSImage?
-        let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity")
-            ?? (FileManager.default.fileExists(atPath: "/Applications/Antigravity.app") ? URL(fileURLWithPath: "/Applications/Antigravity.app") : nil)
-        if let app, let bundle = Bundle(url: app) {
+        if let app = agyApp(), let bundle = Bundle(url: app) {
             var name = (bundle.object(forInfoDictionaryKey: "CFBundleIconFile") as? String) ?? "icon"
             if (name as NSString).pathExtension.isEmpty { name += ".icns" }
             let file = app.appendingPathComponent("Contents/Resources/" + name)

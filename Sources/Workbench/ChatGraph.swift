@@ -3416,17 +3416,20 @@ enum GraphNewChat {
     @discardableResult
     static func create(
         in store: Store,
+        session chosen: SessionLayout? = nil,      // nil＝目前的總指揮；手機版會指定
         name: String,
         engine: String = "claude",
+        model: String? = nil,
         areaGroupID: UUID? = nil,
         areaName: String? = nil,
         topic: String? = nil,
+        openedByUser: Bool = true,      // 使用者在這台電腦上按的不受總指揮的沙盒限制；手機版傳 false，照沙盒規則
         selectInPanel: Bool = true
     ) -> GraphNewChatResult {
         if let err = validate(name: name, topic: topic) {
             return GraphNewChatResult(ok: false, conversation: nil, error: err, reply: ["ok": false, "error": err])
         }
-        guard let session = store.currentSessionLayout, session.groups != nil,
+        guard let session = chosen ?? store.currentSessionLayout, session.groups != nil,
               let chiefID = session.chief, store.conversation(chiefID) != nil else {
             let msg = L("找不到目前的總指揮聊天室")
             return GraphNewChatResult(ok: false, conversation: nil, error: msg, reply: ["ok": false, "error": msg])
@@ -3451,11 +3454,12 @@ enum GraphNewChat {
                 name: name,
                 dir: nil,
                 project: nil,
-                model: nil,
+                model: model,
                 effort: nil,
                 mcp: nil,
                 topic: topicArg,
-                area: resolvedArea
+                area: resolvedArea,
+                openedByUser: openedByUser
             )
         } else {
             res = store.commanderCreateEngine(
@@ -3464,11 +3468,12 @@ enum GraphNewChat {
                 engine: normalizedEngine,
                 dir: nil,
                 project: nil,
-                model: nil,
+                model: model,
                 effort: nil,
                 mcp: nil,
                 topic: topicArg,
-                area: resolvedArea
+                area: resolvedArea,
+                openedByUser: openedByUser
             )
         }
         if res.reply["ok"] as? Bool == true, let created = res.conversation {
@@ -3524,8 +3529,8 @@ enum GraphNewChat {
     }
 
     /// 對話框「位置」選單：single 總指揮可選「總指揮底下（不分區）」；所有區（含巢狀，縮排顯示）。multi 總指揮不提供 root。
-    static func locationOptions(in store: Store) -> [(title: String, areaID: UUID?)] {
-        guard let session = store.currentSessionLayout, session.groups != nil else { return [(L("總指揮底下（不分區）"), nil)] }
+    static func locationOptions(in store: Store, session chosen: SessionLayout? = nil) -> [(title: String, areaID: UUID?)] {
+        guard let session = chosen ?? store.currentSessionLayout, session.groups != nil else { return [(L("總指揮底下（不分區）"), nil)] }
         var out: [(title: String, areaID: UUID?)] = []
         if !store.commanderIsMulti(session) { out.append((L("總指揮底下（不分區）"), nil)) }
         // allAreaNodes：連還沒有聊天室的空區也要能選（areaNodes 只回有未封存聊天室的區，會讓空區永遠建不了第一個聊天室）

@@ -42,6 +42,7 @@ enum DataFolderMigration {
         var resolveRealPath: (URL) -> String?
         var fileExists: (URL) -> Bool
         var fileSize: (URL) -> Int64?
+        var createDirectory: (URL) throws -> Void
         var renameItem: (URL, URL) throws -> Void
         var createRelativeSymlink: (URL, String) throws -> Void
         var withLock: (URL, () -> Outcome) -> Outcome?
@@ -81,6 +82,9 @@ enum DataFolderMigration {
                 var st = stat()
                 guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
                 return Int64(st.st_size)
+            },
+            createDirectory: { url in
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
             },
             renameItem: { src, dst in
                 // 使用 macOS 原子 renamex_np + RENAME_EXCL，避免目標意外存在（含空目錄）時遭到覆蓋。
@@ -357,11 +361,25 @@ enum DataFolderMigration {
                 }
 
             case (.missing, .missing):
-                // 狀態 4：全新安裝，什麼都不建（後續照常建新資料夾）。
+                // 狀態 4：全新安裝 → 建好新資料夾，馬上補舊名連結。codenv-todo、codenv-browser 寫死舊名，
+                // 等第二次啟動才補的話，第一次執行期間寫看板就會建出另一個真的舊名資料夾，之後永遠分成兩份。
+                do {
+                    try fs.createDirectory(newURL)
+                    try fs.createRelativeSymlink(oldURL, newName)
+                } catch {
+                    let errDesc = error.localizedDescription
+                    return Outcome(
+                        status: .symlinkFailed,
+                        effectiveFolderName: newName,
+                        message: "全新安裝，但建立新資料夾或相容符號連結失敗（\(errDesc)）",
+                        userWarningTitle: "相容符號連結建立失敗",
+                        userWarningMessage: "codenv 會使用「\(newName)」；但建立舊名「\(chosenLegacyName)」的符號連結失敗（\(errDesc)）。請先重開 codenv 讓它再試一次，再使用 codenv-todo 等指令，不然看板會分成兩份。"
+                    )
+                }
                 return Outcome(
                     status: .freshInstall,
                     effectiveFolderName: newName,
-                    message: "新舊資料夾皆不存在（全新安裝）",
+                    message: "新舊資料夾皆不存在（全新安裝），已建立新資料夾與舊名相對符號連結",
                     userWarningTitle: nil,
                     userWarningMessage: nil
                 )

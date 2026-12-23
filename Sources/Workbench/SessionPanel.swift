@@ -16,6 +16,7 @@ struct SessionPanelRow: Identifiable, Equatable {
 final class SessionPanelModel: ObservableObject {
     @Published var rows: [SessionPanelRow] = []
     @Published var canClose = false
+    @Published var closesCommander = false      // 目前的 Session 是總指揮：那一項要寫明是刪除
     @Published var keyIndex: Int?          // 用鍵盤選到第幾行（nil＝還沒按方向鍵）
     var onPick: ((SessionPanelRow) -> Void)?
     var onNew: (() -> Void)?
@@ -54,13 +55,17 @@ struct SessionPanel: View {
             Divider().opacity(0.4).padding(.vertical, 4).padding(.horizontal, 12)
             action(L("新 Session…"), key: "", m.onNew)
             action(L("幫這個 Session 改名…"), key: "Ctrl+A $", m.onRename)
-            if m.canClose { action(L("關掉這個 Session（對話留在側欄）"), key: "", m.onCloseSession) }
+            if m.canClose { action(Self.closeTitle(commander: m.closesCommander), key: "", m.onCloseSession) }
             Spacer().frame(height: 8)
         }
         .frame(width: 320)
         .background(RoundedRectangle(cornerRadius: 14).fill(Color(white: 0.16)))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.1)))
         .environment(\.colorScheme, .dark)
+    }
+
+    static func closeTitle(commander: Bool) -> String {
+        commander ? L("刪除這個總指揮…（聊天室留在側欄）") : L("關掉這個 Session（對話留在側欄）")
     }
 
     private func action(_ title: String, key: String, _ f: (() -> Void)?) -> some View {

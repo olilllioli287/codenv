@@ -290,6 +290,10 @@ struct QuotaWakeRecord: Codable, Equatable, Identifiable {
     var unscheduledLimitKind: QuotaWakeUnscheduledLimitKind? = nil
     /// 是否因達 2 次上限或排程逾期超過 6 小時而停在未排程狀態（選填欄位以相容舊版 App；`true`＝未排程停止、`false`＝已明確清除、`nil`＝未標記或舊存檔由既有欄位推導）。
     var unscheduledStopped: Bool? = nil
+    /// 撞限當時 5 小時窗已用的百分比（沒有可信讀數就是 nil），用來判斷之後有沒有提早歸零。
+    var used: Int? = nil
+    /// 因官方額外重置提早接續的時間；每筆只提早一次，使用者親自送訊息移除紀錄後才重新算。
+    var earlyWakeAt: Date? = nil
 }
 
 /// 主檔寫入失敗時的旁路作廢紀錄，防止取消後立即重開 App 讓舊排程復活
@@ -363,6 +367,10 @@ final class QuotaWakeStore: ObservableObject {
     // 找不到對話時沿用原流程，等到期後由 preflight 決定是否清除。
     var accountID: (UUID) -> UUID? = { _ in nil }
     var roleOf: (UUID) -> QuotaWakeRole? = { _ in nil }
+    /// 5 小時窗目前可信的已用百分比；沒有就 nil。
+    var fiveHourUsed: (Date) -> Int? = { _ in nil }
+    /// 撞限之後的新讀數是否證明額度已提早歸零（官方額外重置，原訂重置時間不變）。
+    var wasZeroed: (QuotaWakeRecord, Date) -> Bool = { _, _ in false }
     var preflight: (UUID) -> QuotaWakePreflight = { _ in .deferRetry(reason: "尚未接線") }
     var deliver: (_ conversationID: UUID, _ message: String) -> Bool = { _, _ in false }
     var notifyPane: (_ conversationID: UUID, _ message: String, _ markUnread: Bool) -> Void = { _, _, _ in }
@@ -404,6 +412,8 @@ final class QuotaWakeStore: ObservableObject {
                 return
             }
             records = payload.records
+            // 重開後仍要跟上一次送出錯開；存檔時間在未來（改過時鐘）就不採計，免得一直不送
+            lastGlobalSendAt = records.compactMap(\.lastAttemptAt).filter { $0 <= nowProvider() }.max()
         } else {
             let err = errno
             if err != ENOENT {
@@ -668,6 +678,7 @@ final class QuotaWakeStore: ObservableObject {
                 records[idx].resetAt = resetAt
                 records[idx].wakeAt = effectiveWakeAt
                 records[idx].lastHitAt = now
+                records[idx].used = fiveHourUsed(now)
                 records[idx].expiredNotifiedAt = nil
                 records[idx].unscheduledLimitKind = nil
                 clearPersistedUnscheduledStopped(at: idx)
@@ -683,7 +694,8 @@ final class QuotaWakeStore: ObservableObject {
                     expiredNotifiedAt: nil,
                     exhaustedNotifiedAt: nil,
                     unscheduledLimitKind: nil,
-                    unscheduledStopped: nil
+                    unscheduledStopped: nil,
+                    used: fiveHourUsed(now)
                 ))
             }
 
@@ -816,6 +828,7 @@ final class QuotaWakeStore: ObservableObject {
         }
 
         let now = explicitNow ?? nowProvider()
+        advanceZeroedWakes(now: now)
         let dueIDs = records
             .filter { record in
                 guard accountID(record.conversationID) == nil, !unscheduledRateLimitIDs.contains(record.conversationID),
@@ -942,6 +955,24 @@ final class QuotaWakeStore: ObservableObject {
         }
 
         return deliveredIDs
+    }
+
+    /// 額度提早歸零時，把還在等的排程提前到現在；送出前檢查、錯開間隔與次數上限都照原流程。
+    private func advanceZeroedWakes(now: Date) {
+        for idx in records.indices {
+            let record = records[idx]
+            guard record.earlyWakeAt == nil, let wakeAt = record.wakeAt, wakeAt > now,
+                  isWaitingForQuotaReset(record.conversationID, now: now),
+                  accountID(record.conversationID) == nil, wasZeroed(record, now) else { continue }
+            records[idx].earlyWakeAt = now
+            records[idx].wakeAt = now
+            guard save() else {
+                records[idx] = record
+                EventLog.log("額度續做", "\(Self.shortTag(record.conversationID))：額度已提早歸零，但寫入 quota-wakes.json 失敗，仍照原訂時間")
+                continue
+            }
+            EventLog.log("額度續做", "\(Self.shortTag(record.conversationID))：額度已提早歸零，不等原訂的 \(Self.formatTime(wakeAt))，準備接續")
+        }
     }
 
     // MARK: - 磁碟持久化

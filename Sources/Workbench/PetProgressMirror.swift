@@ -194,15 +194,19 @@ enum RunningPanelHeaderLogic {
         }.count
     }
 
+    /// 一格裡有 N 個工作就算 N（沒有工作、只有主對話在忙算 1）：基本數已經每格算 1，這裡補上其餘的
+    static func extraRows(itemCounts: [Int]) -> Int { itemCounts.reduce(0) { $0 + max(0, $1 - 1) } }
+
     static func totalCount(
         activeChats: Int,
         hiddenWatchOnlyChats: Int = 0,
         attachedOnlyIdleChats: Int = 0,
         aggregatedCount: Int,
-        longTaskCount: Int
+        longTaskCount: Int,
+        extraRows: Int = 0
     ) -> Int {
         let visibleActiveChats = max(0, max(0, activeChats) - max(0, hiddenWatchOnlyChats)) + max(0, attachedOnlyIdleChats)
-        return visibleActiveChats + max(0, aggregatedCount) + max(0, longTaskCount)
+        return visibleActiveChats + max(0, aggregatedCount) + max(0, longTaskCount) + max(0, extraRows)
     }
 
     static func isExpanded(userOverride: Bool?, totalCount: Int) -> Bool {
@@ -341,6 +345,7 @@ struct PetProgressStateMachine {
     /// - 對得到有效聊天室且在 `visibleChatIDs` 內 → 掛在該格底下
     /// - 對得到有效聊天室但不在 `visibleChatIDs` → 留「長任務」區並附聊天室名
     /// - 沒有 `claude_pid` 或對不到（含已封存／草稿）→ 留「長任務」區且不加前綴
+    /// 屬於別的總指揮的任務不會進到這裡，先由 `belongsToOtherCommander` 濾掉。
     static func partition(
         tasks: [PetProgressTask],
         visibleChatIDs: [UUID],
@@ -391,6 +396,18 @@ struct PetProgressStateMachine {
         return PetProgressOwnerInfo(conversationID: convID, chatTitle: conv.title)
     }
 
+    /// 右欄只列目前這個總指揮的長任務：任務的聊天室屬於別的總指揮就不列、也不計數。
+    /// 照列的：沒選聊天室時、對不到聊天室的（沒 pid、手開終端機，藏了會找不到）、查不出總指揮的、以及就開在目前視窗裡的格子。
+    /// 封存與草稿的聊天室查得出總指揮，一樣照這條判斷。桌寵旁的進度清單不經過這裡，仍是全部。
+    static func belongsToOtherCommander(_ task: PetProgressTask, store: Store, activity: SessionActivity) -> Bool {
+        guard let selected = store.selected, store.conversation(selected) != nil,
+              let pid = task.claudePID,
+              let owner = activity.conversationID(forClaudePID: pid),
+              let commander = store.commander(of: owner)?.id,
+              commander != store.commander(of: selected)?.id else { return false }
+        return !(store.currentWindow?.root?.leaves ?? []).contains(owner)
+    }
+
     static func partition(
         tasks: [PetProgressTask],
         store: Store,
@@ -404,7 +421,8 @@ struct PetProgressStateMachine {
             let hasSelected = store.selected.flatMap(store.conversation) != nil
             effectiveVisibleIDs = hasSelected ? RunningActivitySummary.visibleChatIDs(store) : []
         }
-        return partition(tasks: tasks, visibleChatIDs: effectiveVisibleIDs) { pid in
+        let shown = tasks.filter { !belongsToOtherCommander($0, store: store, activity: activity) }
+        return partition(tasks: shown, visibleChatIDs: effectiveVisibleIDs) { pid in
             resolveEligibleOwner(forClaudePID: pid, activity: activity, store: store)
         }
     }

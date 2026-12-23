@@ -18,6 +18,9 @@ import base64, json, os, socket, sys, tempfile, time
 DIR = os.environ.get("CODENV_BROWSER_DIR") or os.path.expanduser("~/Library/Application Support/codenv/browser")
 
 
+EXPORT_TIMEOUT = 930      # 要比 codenv 那邊的上限（GeminiExport.swift 的 Limit.server，900 秒）長，不然結果回來前這裡就先放棄
+
+
 def die(msg):
     print(msg, file=sys.stderr)
     sys.exit(1)
@@ -120,13 +123,16 @@ def main(argv):
                 f.write(png)
         print(out)
     elif cmd == "export":
-        r = ask({"cmd": "export", "pane": pane, "out": os.path.abspath(os.path.expanduser(opts["--out"])) if opts.get("--out") else ""}, timeout=300)
+        r = ask({"cmd": "export", "pane": pane, "out": os.path.abspath(os.path.expanduser(opts["--out"])) if opts.get("--out") else ""}, timeout=EXPORT_TIMEOUT)
         print(r["folder"])
         line = "%d 輪，%d 張圖" % (r["turns"], r["images"])
         if r.get("failed"):
             line += "；%d 張沒抓到（chat.md 裡留原網址）" % len(r["failed"])
         if r.get("emptyUsers"):
             line += "；有 %d 輪使用者的內容沒抓到（文字和圖片都是空的），看資料夾裡的 diag.json" % r["emptyUsers"]
+        if r.get("incomplete"):
+            line += "\n可能不完整，刪掉網頁上的對話之前請先核對："
+            line += "".join("\n- " + g for g in r.get("gaps") or [])
         print(line)
     else:
         die(f"不認得「{cmd}」：只有 ls、url、text、shot、export（codenv-browser help 看說明）")

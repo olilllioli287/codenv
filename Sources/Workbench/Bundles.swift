@@ -291,6 +291,17 @@ extension Store {
     }
 }
 
+extension ReorderDrop {
+    /// 聊天室放到掛件框的標題列
+    static func acceptIntoBundle(_ providers: [NSItemProvider], then: @escaping (UUID) -> Void) -> Bool {
+        guard let d = dragging, Date().timeIntervalSince(d.at) < 60 else { return false }
+        dragging = nil
+        // 內容要真的是剛才拖的那段：拖到一半取消、接著把別的文字拖來，不能把之前那段搬進來
+        verifyOwnDrag(providers, expect: DropOverlay.prefix + d.id.uuidString) { then(d.id) }
+        return true
+    }
+}
+
 /// 側欄的掛件框：紫框包住「{＋聊天室」和底下的掛件列，中間一條兩端不碰框的紫線
 struct BundleBox<Rows: View>: View {
     @Environment(\.uiScale) private var s
@@ -386,11 +397,8 @@ struct BundleBox<Rows: View>: View {
         .background(RoundedRectangle(cornerRadius: 5).fill(barTargeted ? accent.opacity(0.18) : Color.clear))
         .contentShape(Rectangle())
         .onDrag(dragItem)
-        .onDrop(of: [.text], isTargeted: $barTargeted) { _ in
-            guard let d = ReorderDrop.dragging, Date().timeIntervalSince(d.at) < 60 else { return false }
-            ReorderDrop.dragging = nil
-            onDropConversation(d.id)
-            return true
+        .onDrop(of: [.text], isTargeted: $barTargeted) { providers in
+            ReorderDrop.acceptIntoBundle(providers, then: onDropConversation)
         }
         .contextMenu {
             Button(L("解散這個框…")) { confirmDissolve = true }

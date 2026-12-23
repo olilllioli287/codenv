@@ -62,6 +62,7 @@ final class MainWindowController: NSWindowController {
     /// 測試實例（--state-dir）專用：confirm() 被要求的次數與 sweepDrafts() 刪掉的聊天室數。
     private(set) var testConfirmRequestCount = 0
     var testSweepDraftsDeletedCount = 0
+    private weak var saveProblemSheet: NSWindow?
     /// 測試實例（--state-dir）專用：若設定則由回呼直接決定 confirm() 結果（true＝確定、false＝取消），不真的彈出 NSAlert。
     var testConfirmHandler: ((String, String, String) -> Bool)?
     lazy var floatingTerminal = FloatingTerminalController(parent: window!, store: store, workspace: workspace)
@@ -282,13 +283,15 @@ final class MainWindowController: NSWindowController {
         // 設定檔存不進去：在這個視窗上跳一次說明（sheet，不把 App 叫到前景、不搶別的 App 的焦點）
         store.onSaveProblem = { [weak self] msg in
             // 測試實例不跳（會出現在使用者的螢幕上），只記一行
-            if CommandLine.arguments.contains("--state-dir") { EventLog.log("檔案", "（測試）會跳「設定還沒存好」"); return }
-            guard let w = self?.window, w.attachedSheet == nil else { return }
+            if CommandLine.arguments.contains("--state-dir") { EventLog.log("檔案", "（測試）會跳「設定還沒存好」"); return true }
+            guard let w = self?.window, w.attachedSheet == nil else { return false }   // 被別的 sheet 擋住：回報沒跳成，下次存檔失敗再試
             let a = NSAlert(); a.alertStyle = .warning
             a.messageText = L("設定還沒存好")
             a.informativeText = msg
             a.addButton(withTitle: L("好"))
             a.beginSheetModal(for: w)
+            self?.saveProblemSheet = a.window
+            return true
         }
         // 關掉的格子（不在任何 Window 裡）閒著就收掉 Claude；版面變了、或某段做完了都檢查一次（Workspace.releaseUnplaced）
         // 背景工作、背景模型結束也要再查一次：不然前景做完時被背景擋住的格子，背景結束後沒有事件再來檢查，一直收不掉（Codex 11/6）
@@ -601,6 +604,7 @@ final class MainWindowController: NSWindowController {
         let m = sessionPanelModel
         m.rows = sessionRows()
         m.canClose = store.areaSessions.count > 1
+        m.closesCommander = store.currentSessionLayout?.isCommander == true
         m.keyIndex = anchor == nil ? m.rows.firstIndex(where: { $0.checked && !$0.isSession }) : nil
         let done = { [weak self] (f: () -> Void) in self?.sessionPanel?.close(); f() }
         m.onPick = { [weak self] r in done { self?.pick(r) } }
@@ -699,7 +703,7 @@ final class MainWindowController: NSWindowController {
         ren.target = self
         m.addItem(ren)
         if store.areaSessions.count > 1 {
-            let close = NSMenuItem(title: L("關掉這個 Session（對話留在側欄）"), action: #selector(closeSessionAction), keyEquivalent: "")
+            let close = NSMenuItem(title: SessionPanel.closeTitle(commander: store.currentSessionLayout?.isCommander == true), action: #selector(closeSessionAction), keyEquivalent: "")
             close.target = self
             m.addItem(close)
         }
@@ -720,7 +724,12 @@ final class MainWindowController: NSWindowController {
     }
     @objc private func renameSessionAction() { renameSession() }
     @objc private func closeSessionAction() {
-        confirm(L("關掉 Session「\(store.currentSessionLayout?.name ?? "")」？"), L("裡面的對話都會留在側欄。")) { [weak self] in self?.store.closeSession() }
+        guard let s = store.currentSessionLayout else { return }
+        let p = store.sessionRemovalPrompt(s)
+        // 總指揮不能當成一般 Session 關掉：說清楚會移除什麼，走刪除總指揮那條（可以復原）
+        confirm(p.title, p.info, button: p.button) { [weak self] in
+            if s.isCommander { self?.store.deleteCommander(s.id) } else { self?.store.closeSession() }
+        }
     }
 
     /// Ctrl+A Ctrl+A：中文指令選單（跟 tmux-kit 的選單一樣的意思）
@@ -822,7 +831,7 @@ final class MainWindowController: NSWindowController {
         guard let w = window else { return false }
         let focusedChat = store.currentWindow?.focused.flatMap { workspace.panes[$0] as? ChatPane }
         let responderView = w.firstResponder as? NSView
-        let responderInCodeLab = focusedChat.map { inCodeLab($0, responderView) || inVocab($0, responderView) } ?? false
+        let responderInCodeLab = focusedChat.map { Self.inCodeLab($0, responderView) || Self.inVocab($0, responderView) } ?? false
         let responderIsOtherEditableTextView: Bool = {
             guard let c = focusedChat, let t = w.firstResponder as? NSTextView else { return false }
             return t.isEditable && t !== c.inputBar.textView   // 正在別的欄位打字（改名、搜尋）
@@ -839,12 +848,16 @@ final class MainWindowController: NSWindowController {
 
     /// 輸入框以外按 /（注音的 ㄥ 同一顆鍵）：回到輸入框。正在打字的地方（輸入框、改名、終端機）照常
     func slashFocus() -> Bool {
-        guard let w = window else { return false }
+        guard let w = window, let f = store.currentWindow?.focused, let c = workspace.panes[f] as? ChatPane else { return false }   // 瀏覽器、終端機格的 / 照常，不記（打字時太多筆）
+        return Self.slashFocus(in: w, pane: c)
+    }
+
+    /// 主視窗與獨立視窗（DetachedWindow.swift）共用。w＝按鍵所在的視窗，c＝那個視窗目前的聊天格
+    static func slashFocus(in w: NSWindow, pane c: ChatPane) -> Bool {
         // 沒跳回去的原因記進事件紀錄（紫框在聊天室、沒在打字，按 / 卻沒進去；只記種類，不記內容）
         func no(_ why: String) -> Bool { EventLog.log("焦點", "按 / 沒跳回輸入框：\(why)"); return false }
-        guard let f = store.currentWindow?.focused, let c = workspace.panes[f] as? ChatPane else { return false }   // 瀏覽器、終端機格的 / 照常，不記（打字時太多筆）
         let v = w.firstResponder as? NSView
-        if inCodeLab(c, v) || inVocab(c, v) { return false }   // 程式碼區與單字卡有自己的鍵盤焦點
+        if Self.inCodeLab(c, v) || Self.inVocab(c, v) { return false }   // 程式碼區與單字卡有自己的鍵盤焦點
         // 網頁編輯中只有焦點真的在這格網頁裡才算，免得旗標卡住就一直跳不回來
         if c.webEditing, v?.isDescendant(of: c) == true, !(v === c.inputBar.textView) { return no("聊天網頁裡有欄位在編輯") }
         if let t = v as? NSTextView, t.isEditable {
@@ -864,7 +877,7 @@ final class MainWindowController: NSWindowController {
         // Tab 很常用：只在按鍵是按在主視窗上（不是設定視窗等別的視窗）、焦點就在這格聊天室裡（對話內容上）、而且不在任何可輸入的地方時才攔。
         // 設定視窗、看板輸入框、程式碼區的編輯器、終端機格、瀏覽器格的網頁表單都照常
         guard eventWindow === w, let v = w.firstResponder as? NSView, v.isDescendant(of: c) else { return false }
-        if inCodeLab(c, v) || inVocab(c, v) { return false }   // 程式碼區與單字卡有自己的鍵盤焦點
+        if Self.inCodeLab(c, v) || Self.inVocab(c, v) { return false }   // 程式碼區與單字卡有自己的鍵盤焦點
         if let t = v as? NSTextView, t.isEditable { return false }
         if sequence(first: v, next: { $0.superview }).contains(where: { $0 is TerminalPane || $0 is BrowserPane }) { return false }
         guard c.focusInput() else { return false }
@@ -876,7 +889,7 @@ final class MainWindowController: NSWindowController {
     func chatCtrlKey(sendNow: Bool) -> Bool {
         guard let w = window, let f = store.currentWindow?.focused, let c = workspace.panes[f] as? ChatPane, !c.webEditing else { return false }
         if w.firstResponder === c.inputBar.textView { return false }
-        if inCodeLab(c, w.firstResponder as? NSView) || inVocab(c, w.firstResponder as? NSView) { return false }   // 在程式碼區／單字卡按 ⌃ C 不能停掉聊天室
+        if Self.inCodeLab(c, w.firstResponder as? NSView) || Self.inVocab(c, w.firstResponder as? NSView) { return false }   // 在程式碼區／單字卡按 ⌃ C 不能停掉聊天室
         if let t = w.firstResponder as? NSTextView, t.isEditable { return false }
         if let v = w.firstResponder as? NSView, sequence(first: v, next: { $0.superview }).contains(where: { $0 is TerminalPane }) { return false }
         if sendNow { c.inputBar.sendNowFromOutside() } else { return c.inputBar.stopFromInput() }
@@ -891,13 +904,13 @@ final class MainWindowController: NSWindowController {
     }
 
     /// 焦點在這格的程式碼區（編輯器、執行畫面）裡：聊天室的快捷鍵與切回焦點都要讓給它
-    func inCodeLab(_ c: ChatPane, _ v: NSView?) -> Bool {
+    static func inCodeLab(_ c: ChatPane, _ v: NSView?) -> Bool {
         guard let v, let lab = c.codeLab else { return false }
         return v.isDescendant(of: lab)
     }
 
     /// 焦點在這格的單字卡區裡：聊天室的快捷鍵與切回焦點都要讓給它
-    func inVocab(_ c: ChatPane, _ v: NSView?) -> Bool {
+    static func inVocab(_ c: ChatPane, _ v: NSView?) -> Bool {
         guard let v, let vocab = c.vocabPanel else { return false }
         return v.isDescendant(of: vocab)
     }
@@ -912,7 +925,7 @@ final class MainWindowController: NSWindowController {
     func cycleChatMode() -> Bool {
         guard let f = store.currentWindow?.focused, let c = workspace.panes[f] as? ChatPane else { return false }
         // 程式碼區（編輯器、執行畫面）裡的 ⇧ Tab 是退縮排／倒退焦點，不能被拿去換權限模式
-        if inCodeLab(c, window?.firstResponder as? NSView) || inVocab(c, window?.firstResponder as? NSView) { return false }
+        if Self.inCodeLab(c, window?.firstResponder as? NSView) || Self.inVocab(c, window?.firstResponder as? NSView) { return false }
         c.cycleMode()
         return true
     }
@@ -1028,7 +1041,7 @@ final class MainWindowController: NSWindowController {
         var account: ClaudeEnvironment?
         if let key = c.claudeAccountID {
             do {
-                guard c.sandbox != true, !background, directory == store.workingDirectory(for: c) else { throw ClaudeBlock("非預設帳號不支援沙盒或自動交接") }
+                guard !store.isSandboxed(c.id), !background, directory == store.workingDirectory(for: c) else { throw ClaudeBlock("非預設帳號不支援沙盒或自動交接") }
                 let env = try store.claudeAccountManager.checked(key, cwd: directory, probe: true, requireLogin: true)
                 guard try env.hasHistory(c.claudeSession) else { throw ClaudeBlock("找不到原帳號歷史") }
                 account = env
@@ -1055,7 +1068,7 @@ final class MainWindowController: NSWindowController {
         if background { bgHandoffs[c.id] = BackgroundHandoff(completion: completion) }
         handingOff.insert(c.id)
         pane.notice(L("正在寫交接…（文字會先存檔，確認送達新聊天室後才換格）"))
-        Handoff.write(session: c.claudeSession, directory: directory, model: c.model, effort: c.effort, account: account, proposals: { MemoryAdvice.submit($0, from: c.title) }) { [weak self] r in
+        Handoff.write(session: c.claudeSession, directory: directory, model: c.model, effort: c.effort, account: account, sandbox: store.isSandboxed(c.id), proposals: { [weak self] in self?.store.submitMemoryProposals($0, of: c) ?? false }) { [weak self] r in
             guard let self else { return }
             var waitingForDelivery = false
             defer { if !waitingForDelivery { self.endHandoff(c.id) } }
@@ -1069,7 +1082,7 @@ final class MainWindowController: NSWindowController {
                     self.handoffNotice(c.id, L("交接文字存檔失敗，沒有切換或封存：\(error.localizedDescription)")); return
                 }
                 if background, Prefs.shared.e4bDailyReviewEnabled {
-                    E4BReview.review(handoffFile: file, conversationTitle: c.title)
+                    self.store.reviewHandoff(file, of: c)
                 }
                 // 一定先存檔再檢查：即使舊對話已被刪掉、程序剛開始下一輪，寫好的文字也留得住。
                 guard self.handoffSourceUnchanged(c, directory: directory, version: version),
@@ -1081,21 +1094,17 @@ final class MainWindowController: NSWindowController {
                     oldPane.notice(reason + L(" 交接文字已存在 \(file.path)，這次沒有切換。")); return
                 }
                 let projectBefore = self.store.selectedProject
-                var n = self.store.createConversation(in: old.projectID)
+                let n = self.store.createConversation(in: old.projectID)
                 if self.bgHandoffs[c.id] != nil { self.store.selectedProject = projectBefore }   // 背景交接不改「新對話開在哪」
                 if let i = self.store.conversations.firstIndex(where: { $0.id == n.id }) {
-                    self.store.conversations[i].claudeAccountID = old.claudeAccountID
-                    self.store.conversations[i].groupID = old.groupID
                     self.store.conversations[i].model = old.model
                     self.store.conversations[i].effort = old.effort
-                    self.store.conversations[i].permissionMode = old.permissionMode
-                    self.store.conversations[i].sandbox = old.sandbox
                     self.store.conversations[i].order = old.order
                     self.store.conversations[i].lastHandoffAt = ScheduleStore.now()   // 新的繼承交接時間，每日交接不會又把它當待交接
-                    n = self.store.conversations[i]
                 }
                 let base = old.title.replacingOccurrences(of: #"^\d{8}_"#, with: "", options: .regularExpression)
                 self.store.rename(n.id, to: base, byUser: true)
+                self.store.inheritHandoffFields(from: old, to: n.id)     // 排在改名後面：改名會清掉「名字是總指揮取的」
                 let message = Handoff.firstMessage(from: old.title, text)
                 // 先保存新聊天室的編號，再送出；此時舊名字、草稿、掛件框與版面都還沒動。
                 guard self.store.saveNow() else {
@@ -1128,6 +1137,7 @@ final class MainWindowController: NSWindowController {
     }
 
     private func handoffBlockReason(_ c: Conversation, pane: ChatPane) -> String? {
+        if let reason = store.vocabHandoffBlockReason(for: c) ?? store.sandboxHandoffBlockReason(for: c) { return reason }
         if pane.session.hasPendingPermission || pane.session.hasPendingHeldPeerMessage || pane.session.status == .waiting || store.status[c.id] == .waiting {
             return L("交接沒有開始：這格有權限詢問或問題還沒回覆，請先處理。")
         }
@@ -1240,6 +1250,7 @@ final class MainWindowController: NSWindowController {
         else if !store.replacePane(old.id, with: new) { store.show(new) }
         // 總指揮換代：Session 的總指揮聊天室指向舊的，就改指新的
         for i in store.sessions.indices where store.sessions[i].chief == old.id { store.sessions[i].chief = new }
+        store.completeHandoffFields(from: old.id, to: new)
         // 一般框直接繼承 bundle；Window 框通常由 windowFrames 現算，必要時補明確記號，保證封存前新成員已在框裡。
         if let bundle, store.conversation(new)?.bundle != bundle, store.windowFrames[new]?.window != bundle { store.setBundle(new, bundle) }
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyyMMdd"
@@ -1402,21 +1413,50 @@ final class MainWindowController: NSWindowController {
         }
     }
 
-    func removeProject(_ id: UUID) {
+    /// ⌘ Q 要跳自己的存檔提醒：把還開著的「設定還沒存好」收掉，不要兩張疊在一起
+    func dismissSaveProblemSheet() {
+        if let window, let sheet = saveProblemSheet, window.attachedSheet === sheet { window.endSheet(sheet) }
+        saveProblemSheet = nil
+    }
+
+    /// again＝視窗開著的時候專案多了聊天室，重問一次
+    func removeProject(_ id: UUID, again: Bool = false) {
         // 從側欄移除（資料夾不刪）：程式碼區有沒存的修改先存，存不了就不移除（Codex 11/6）
         guard let p = store.project(id) else { return }
         let convs = store.conversations(in: id)
         let busy = convs.filter { store.status[$0.id].map { $0 != .idle } == true || ClaudeSessions.live()[$0.claudeSession] != nil }
-        let detail = busy.isEmpty ? "" : L("\n\n有 \(busy.count) 段對話正在跑；確認後會關閉它們。")
-        confirm(L("移除專案「\(p.name)」？"), L("只從工作台清單移除，不會刪除資料夾。\(detail)"), button: L("移除")) { [weak self] in
-            self?.saveCodeLabs(convs.map(\.id)) { ok in if ok { self?.reallyRemoveProject(id) } }
+        guard let prompt = store.projectRemovalPrompt(id, busy: busy.count) else { return }
+        let info = (again ? L("剛才視窗開著的時候，這個專案多了聊天室，所以沒有移除，請再確認一次。\n\n") : "") + prompt.info
+        let removeAll = { [weak self] in
+            guard let self else { return }
+            // 只處理視窗上看到的那幾間；多出來的由 removeProjectKeepingBackup 擋下，不先去動它們
+            self.saveCodeLabs(Array(prompt.chats)) { ok in if ok { self.reallyRemoveProject(id, confirmed: prompt.chats) } }
+        }
+        guard prompt.total > 0 else { return confirm(prompt.title, info, button: L("移除"), removeAll) }
+        guard let window else { return }
+        // 有聊天室：預設是留著（跟資料夾選單的「從清單移除」一樣），要一起移走得另外按破壞性按鈕
+        let a = NSAlert(); a.alertStyle = .warning
+        a.messageText = prompt.title
+        a.informativeText = info
+        a.addButton(withTitle: L("聊天室留著"))
+        a.addButton(withTitle: L("取消")).keyEquivalent = "\u{1b}"
+        a.addButton(withTitle: L("連同聊天室移走")).hasDestructiveAction = true
+        a.beginSheetModal(for: window) { [weak self] r in
+            if r == .alertFirstButtonReturn { self?.store.removeFromEnvs(p.path) }
+            // 等這張 sheet 收掉再做：後面可能還要跳別的視窗
+            if r == .alertThirdButtonReturn { DispatchQueue.main.async(execute: removeAll) }
         }
     }
 
-    private func reallyRemoveProject(_ id: UUID) {
-        for c in store.conversations(in: id) { workspace.close(c.id, reason: .removeProject) }
-        if let p = store.project(id) { store.removeFromEnvs(p.path) }
-        store.removeProject(id)
+    private func reallyRemoveProject(_ id: UUID, confirmed: Set<UUID>) {
+        do {
+            try store.removeProjectKeepingBackup(id, confirmed: confirmed) { workspace.close($0, reason: .removeProject) }
+        } catch is ProjectRemovalChanged {
+            // 等上一張 sheet 收掉再跳
+            DispatchQueue.main.async { [weak self] in self?.removeProject(id, again: true) }
+        } catch {
+            confirm(L("沒有移除"), L("\(error.localizedDescription)專案和聊天室都沒動。"), button: L("好")) {}
+        }
     }
 }
 
@@ -1463,6 +1503,16 @@ extension MainWindowController {
         // state.json 沒讀到時對話清單不可信：排程整個暫停，也不再用差集清理（改成對話被明確刪除時才跟著清）
         sched.suspended = store.loadFailed
         sched.backupOncePerLaunch()
+        store.onSandboxRegisterProblem = { [weak self] why in
+            if CommandLine.arguments.contains("--state-dir") { EventLog.log("沙盒", "（測試）會跳「沙盒名冊沒有存好」"); return true }
+            guard let window = self?.window, window.attachedSheet == nil else { return false }     // 被別的 sheet 擋住：下次重試再講
+            let a = NSAlert(); a.alertStyle = .warning
+            a.messageText = L("沙盒名冊沒有存好")
+            a.informativeText = why
+            a.addButton(withTitle: L("好"))
+            a.beginSheetModal(for: window)
+            return true
+        }
         store.onConversationRemoved = { id in ScheduleStore.shared.removeSchedules(for: id) }
         // 測試用：--schedule-fake-send 檔案＝不真的送，把要送的訊息寫進檔案
         let args = CommandLine.arguments

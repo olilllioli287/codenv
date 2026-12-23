@@ -38,11 +38,26 @@ codesign --verify --strict -R="notarized" "$APP" || fail "App 沒有公證"
 xcrun stapler validate -q "$APP" || fail "App 沒有裝訂票據"
 assess --type execute "$APP"
 
-# -R 只驗最外層，裡面每個 Mach-O 都要各自屬於同一個 Team
+entitlements() {  # 每個架構都看，只准有允許清單裡的
+    local A LIST
+    LIST="$(lipo -archs "$1")" && [ -n "$LIST" ] || return 1
+    for A in $LIST; do
+        codesign -d -a "$A" --entitlements - --xml "$1" 2>/dev/null | python3 -I -c '
+import plistlib, sys
+raw = sys.stdin.buffer.read()
+got = plistlib.loads(raw) if raw.strip() else {}
+allowed = {x for x in sys.argv[1].split(",") if x}
+bad = sorted(k for k, v in got.items() if k not in allowed or v is not True)
+sys.exit("多出來的 entitlement：%s" % bad if bad else 0)' "$ENTS" || return 1
+    done
+}
+
+# -R 只驗最外層，裡面每個 Mach-O（包括主程式）都要各自屬於同一個 Team、每個架構都有效、沒有多的權限
 while IFS= read -r -d '' F; do
     case "$(head -c 4 "$F" | xxd -p)" in
         cffaedfe|cefaedfe|feedfacf|feedface|cafebabe|bebafeca|cafebabf|bfbafeca)
-            codesign --verify --strict -R="$REQ" "$F" || fail "內含的執行檔簽章不對：${F#"$MNT/"}" ;;
+            codesign --verify --strict --all-architectures -R="$REQ" "$F" || fail "內含的執行檔簽章不對：${F#"$MNT/"}"
+            entitlements "$F" || fail "內含的執行檔 entitlement 不對：${F#"$MNT/"}" ;;
     esac
 done < <(find "$APP" -type f -print0)
 
@@ -57,11 +72,5 @@ done
 EXE="$APP/Contents/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$PL")"
 GOT="$(lipo -archs "$EXE")"
 [ "$GOT" = "$ARCHS" ] || fail "架構是 ${GOT}，不是 $ARCHS"
-codesign -d --entitlements - --xml "$APP" 2>/dev/null | python3 -I -c '
-import plistlib, sys
-raw = sys.stdin.buffer.read()
-got = plistlib.loads(raw) if raw.strip() else {}
-allowed = {x for x in sys.argv[1].split(",") if x}
-bad = sorted(k for k, v in got.items() if k not in allowed or v is not True)
-sys.exit("驗收失敗：多出來的 entitlement：%s" % bad if bad else 0)' "$ENTS"
+entitlements "$EXE" || fail "主程式的 entitlement 不對"
 echo "驗收通過：$BUNDLE ${VERSION}（Team ${TEAM}，${ARCHS}）"

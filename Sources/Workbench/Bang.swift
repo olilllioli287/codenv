@@ -42,13 +42,30 @@ enum BangStore {
     }
     /// 檔案在、但讀不了或解不開（格式壞了、欄位對不上）的聊天室：save 不能拿空的紀錄蓋掉它
     private static var unreadable = Set<UUID>()
+    /// 連備援檔（.recovery.json）都讀不懂又另存不了：這次不寫，免得蓋掉唯一一份
+    private static var recoveryLocked = Set<UUID>()
+    private static func recoveryURL(_ chat: UUID) -> URL { dir.appendingPathComponent(chat.uuidString.lowercased() + ".recovery.json") }
     static func load(_ chat: UUID) -> [BangRecord] {
         guard FileManager.default.fileExists(atPath: url(chat).path) else { unreadable.remove(chat); return [] }
-        guard let data = try? Data(contentsOf: url(chat)), var all = try? coder.1.decode([BangRecord].self, from: data) else {
+        guard let data = try? Data(contentsOf: url(chat)), let all = try? coder.1.decode([BangRecord].self, from: data) else {
             unreadable.insert(chat)
-            return []
+            return loadRecovery(chat)
         }
         unreadable.remove(chat)
+        return settled(all)
+    }
+    /// 主檔壞掉之後的紀錄都存在備援檔：接著讀它，不然每次重開都從空的開始、把上次的蓋掉
+    private static func loadRecovery(_ chat: UUID) -> [BangRecord] {
+        recoveryLocked.remove(chat)
+        let file = recoveryURL(chat)
+        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        let data = try? Data(contentsOf: file)
+        if let data, let all = try? coder.1.decode([BangRecord].self, from: data) { return settled(all) }
+        if data.map({ UnreadableFile.setAside(file, data: $0) }) != true { recoveryLocked.insert(chat) }
+        return []
+    }
+    private static func settled(_ records: [BangRecord]) -> [BangRecord] {
+        var all = records
         // 上次執行到一半 codenv 就被關了：標成中斷（卡片不要一直轉圈）
         for i in all.indices where all[i].running { all[i].status = "interrupted" }
         return all
@@ -56,14 +73,15 @@ enum BangStore {
     /// 紀錄檔存在但讀不懂（或有 .recovery 備份）：呼叫端（sweepDrafts）不能把這個聊天室當空草稿刪掉。每次都重讀磁碟，不靠記憶體裡的 unreadable
     static func hasUnreadableFile(_ chat: UUID) -> Bool {
         let fm = FileManager.default
-        if fm.fileExists(atPath: dir.appendingPathComponent(chat.uuidString.lowercased() + ".recovery.json").path) { return true }
+        if fm.fileExists(atPath: recoveryURL(chat).path) { return true }
         guard fm.fileExists(atPath: url(chat).path) else { return false }
         guard let data = try? Data(contentsOf: url(chat)), (try? coder.1.decode([BangRecord].self, from: data)) != nil else { return true }
         return false
     }
     static func save(_ chat: UUID, _ records: [BangRecord]) {
-        let destination: URL = unreadable.contains(chat)
-            ? dir.appendingPathComponent(chat.uuidString.lowercased() + ".recovery.json") : url(chat)
+        let recovering = unreadable.contains(chat)
+        guard !(recovering && recoveryLocked.contains(chat)) else { return }
+        let destination: URL = recovering ? recoveryURL(chat) : url(chat)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         // 留最近 200 筆，檔案不會一直長
         if let d = try? coder.0.encode(Array(records.suffix(200))) { try? d.write(to: destination, options: .atomic) }

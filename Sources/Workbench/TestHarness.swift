@@ -306,6 +306,7 @@ private final class KeyGuardAsyncProbeController {
     private var stepNowSendBase = 0
     private var stepScanBase = 0
     private var stepStopBase = 0
+    private var sentSynchronously = false
     private var sendInvocationMilliseconds: Int?
     private var actionsPending = 0
     private var sendCount = 0
@@ -448,10 +449,17 @@ private final class KeyGuardAsyncProbeController {
         maxRunLoopGap = 0
         lastBeatAt = ProcessInfo.processInfo.systemUptime
         let bar = pane.inputBar
+        if caseID == "C428" {
+            // 附件已無確認視窗，改由引用觸發同一套確認與切室守衛。
+            let needsWarning = current.mutateOnFileWarning || current.switchOnFileWarning
+            bar.quotesProvider = {
+                needsWarning ? [MessageQuote(qid: "1", role: "user", text: "sk-" + String(repeating: "A", count: 40))] : []
+            }
+        }
         if current.switchOnFileWarning {
             KeyGuard.testFileDecision = nil
             E74DraftLifecycleProbeRuntime.installModalOverride { [weak self] alert in
-                guard let self, alert.messageText == L("附的檔案裡有像 API 金鑰的內容") else { return nil }
+                guard let self, alert.messageText == KeyGuard.quoteAlertText().title else { return nil }
                 let switched = self.switchChat?() ?? false
                 self.fileEvents.append(["event": "askFilesModal", "messageText": alert.messageText,
                                         "buttons": alert.buttons.map(\.title)])
@@ -512,6 +520,7 @@ private final class KeyGuardAsyncProbeController {
         }
         let sendInvocationStarted: TimeInterval = ProcessInfo.processInfo.systemUptime
         bar.startKeyGuardSendForTest()
+        sentSynchronously = sendCount == stepSendBase + 1 && !bar.isKeyScanInProgress && bar.textView.isEditable
         sendInvocationMilliseconds = Int(((ProcessInfo.processInfo.systemUptime - sendInvocationStarted) * 1000).rounded())
     }
 
@@ -639,6 +648,7 @@ private final class KeyGuardAsyncProbeController {
             "sendCount": sendCount - stepSendBase, "sent": sendCount > stepSendBase,
             "sendNowCount": nowSendCount - stepNowSendBase, "stopCalls": stopCount - stepStopBase,
             "mainRunLoopMaxGapMilliseconds": Int((maxRunLoopGap * 1000).rounded()),
+            "sentSynchronously": sentSynchronously,
             "sendInvocationMilliseconds": sendInvocationMilliseconds ?? NSNull() as Any,
             "scanAndSendMilliseconds": sendAt.map { Int((($0 - stepStartedAt) * 1000).rounded()) } ?? NSNull() as Any,
             "lastScanElapsedMilliseconds": bar.keyGuardLastScanElapsedMillisecondsForTest,
@@ -1873,6 +1883,7 @@ extension AppDelegate {
             bridge.send = { sent.append($0) }
             bridge.emit = { emitted.append($0) }
             bridge.start()
+            bridge.outgoing(["type": "user", "uuid": "provider-next", "message": ["role": "user", "content": "接著做"]])   // 交接跟這則同一個回合送
             let resume = sent.first(where: { $0["method"] as? String == "thread/resume" })
             if let resumeID = resume?["id"] {
                 bridge.incoming(["id": resumeID, "error": ["message": "This chat uses openai, but your current provider is magpie. Switch to openai to continue."]])
@@ -1882,6 +1893,7 @@ extension AppDelegate {
                 bridge.incoming(["id": freshID, "result": ["thread": ["id": "new-provider-thread"]]])
             }
             let handoffTurn = sent.first(where: { $0["method"] as? String == "turn/start" })
+            if let turnID = handoffTurn?["id"] { bridge.incoming(["id": turnID, "result": ["turn": ["id": "handoff-turn"]]]) }
             let handoffInput = ((handoffTurn?["params"] as? [String: Any])?["input"] as? [[String: Any]])?
                 .compactMap { $0["text"] as? String }.joined(separator: "\n") ?? ""
             let provider: [String: Any] = [
@@ -2150,25 +2162,20 @@ extension AppDelegate {
                 }
             }
             let before = describe(request["scans"] as? [String] ?? [])
-            let stateIndex = args.firstIndex(of: "--state-dir")!
-            let probeState = URL(fileURLWithPath: args[stateIndex + 1], isDirectory: true)
-            try? FileManager.default.createDirectory(at: probeState, withIntermediateDirectories: true)
-            func fileWarning(_ source: String, name: String, index: Int) -> KeyGuardFileWarning? {
-                let url = probeState.appendingPathComponent("keyguard-probe-attachment-\(index).txt")
-                guard (try? source.write(to: url, atomically: true, encoding: .utf8)) != nil,
-                      let scanned = KeyGuard.scanFile(url) else { return nil }
-                return KeyGuardFileWarning(name: name, source: scanned.source, hits: scanned.hits)
+            func fileWarning(_ source: String, name: String) -> KeyGuardFileWarning? {
+                let hits = KeyScan.scan(source)
+                return hits.isEmpty ? nil : KeyGuardFileWarning(name: name, source: source, hits: hits)
             }
             KeyGuard.testFileDecision = { .notAKey }
             let feedbackResults = (request["notAKey"] as? [String] ?? []).enumerated().map { index, source in
-                guard let warning = fileWarning(source, name: "探針附件 \(index + 1)", index: index) else { return false }
+                guard let warning = fileWarning(source, name: "探針附件 \(index + 1)") else { return false }
                 return KeyGuard.askFiles([warning])
             }
             let strongNotAKeyAccepted = (request["strongNotAKey"] as? String).flatMap { source in
-                fileWarning(source, name: "強規則探針", index: 100).map { KeyGuard.askFiles([$0]) }
+                fileWarning(source, name: "強規則探針").map { KeyGuard.askFiles([$0]) }
             }
             let mixedWarnings = (request["mixedNotAKey"] as? [String] ?? []).enumerated().compactMap { index, source in
-                fileWarning(source, name: "混合探針 \(index + 1)", index: 200 + index)
+                fileWarning(source, name: "混合探針 \(index + 1)")
             }
             let mixedNotAKeyAccepted = mixedWarnings.isEmpty ? nil : KeyGuard.askFiles(mixedWarnings)
             KeyGuard.testFileDecision = nil
@@ -3857,6 +3864,7 @@ extension AppDelegate {
             }
         }
         installAgyBackgroundProbes(args)
+        installDetachedSlashProbe(args)
         installWindowDiagInjectHooks(args)
         installActivationFocusProbe(args)
         installCommanderRowProbe(args)
@@ -6144,7 +6152,7 @@ extension AppDelegate {
                     .map { $0.split(whereSeparator: \.isNewline).compactMap { line in (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] } } ?? []
                 let expectedFilePrompt = fileURLs.map { TerminalPane.shellEscape($0.path) }.joined(separator: " ")
                 let result: [String: Any] = ["sent": sent, "sent1": sent1, "input1": input1, "input2": input2, "asked": asked, "fileAsked": fileAsked, "bigAsked": bigAsked,
-                                             "filesSentExactly": mode == "mixfile" && sent == [expectedFilePrompt],
+                                             "filesSentExactly": !fileURLs.isEmpty && sent == [expectedFilePrompt],
                                              "learningRecords": learningRecords,
                                              "saved": key ?? "", "last4": KeyVault.status(service: svc).last4 ?? ""]
                 if let d = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]) { try? d.write(to: URL(fileURLWithPath: out)) }
@@ -8441,19 +8449,20 @@ extension AppDelegate {
                 }
             }
         }
-        // --codelab-recovery-probe "秒數:edit|inspect|restore|discard|save|close:原始檔:輸出檔"
+        // --codelab-recovery-probe "秒數:edit|inspect|restore|discard|keep|delete|deleteConfirmed|deleteTwice|clickDelete|save|close[@聊天室]:原始檔:輸出檔"
         // 只在 --state-dir 啟用：保留一個沒有視窗的 CodeLab，測真正的 JS 防抖、復原與清除。
         for (i, a) in args.enumerated() where a == "--codelab-recovery-probe" && i + 1 < args.count && args.contains("--state-dir") {
             let parts = args[i + 1].split(separator: ":", maxSplits: 3).map(String.init)
-            guard parts.count == 4, let sec = Double(parts[0]),
-                  ["edit", "inspect", "restore", "discard", "save", "close"].contains(parts[1]),
+            let act = parts.count > 1 ? parts[1].split(separator: "@", maxSplits: 1).map(String.init) : []
+            guard parts.count == 4, let sec = Double(parts[0]), let action = act.first,
+                  ["edit", "inspect", "restore", "discard", "keep", "delete", "deleteConfirmed", "deleteTwice", "clickDelete", "save", "close"].contains(action),
                   parts[2].hasPrefix("/"), parts[3].hasPrefix("/") else { continue }
             DispatchQueue.main.asyncAfter(deadline: .now() + sec) { [weak self] in
                 guard let self else { return }
                 let lab = CodeLabView(directory: (parts[2] as NSString).deletingLastPathComponent,
-                                      key: "recovery-probe", theme: self.appearance.theme)
+                                      key: act.count > 1 ? act[1] : "recovery-probe", theme: self.appearance.theme)
                 self.recoveryProbeLabs.append(lab)
-                lab.recoveryProbe(path: parts[2], action: parts[1]) { output in
+                lab.recoveryProbe(path: parts[2], action: action) { output in
                     print(output)
                     try? output.write(toFile: parts[3], atomically: true, encoding: .utf8)
                 }
@@ -8852,6 +8861,8 @@ extension AppDelegate {
                 case "before": if v < self.store.conversations.count { self.store.reorder(id, before: self.store.conversations[v].id) }
                 case "after": if v < self.store.conversations.count { self.store.reorder(id, after: self.store.conversations[v].id) }
                 case "compact": (self.workspace.panes[id] as? ChatPane)?.compact()
+                case "pressstop": (self.workspace.panes[id] as? ChatPane)?.inputBar.onStop?()   // 按停止（走輸入框同一個入口）
+                case "usersay": _ = (self.workspace.panes[id] as? ChatPane)?.sendText("[[\(v):天氣很好]]")   // 使用者自己打一句（假引擎過 v 秒回「天氣很好」）
                 case "handoff":
                     guard let c = self.store.conversation(id) else { break }
                     let dir = self.store.workingDirectory(for: c)
@@ -10316,7 +10327,7 @@ extension AppDelegate {
                     b4.outgoing(["type": "user", "uuid": "q-preserve-1", "message": ["role": "user", "content": "queued msg"]])
                     let queueOnlyNotIncomplete = !b4.hasIncompleteTurn && b4.processExitFailure(code: 1, stderr: "err") == nil
                     let stopRet4 = b4.interrupt()
-                    let queuePreservedAfterStop = !stopRet4 && b4.queuedMessageIDsForTest == ["q-preserve-1"]
+                    let queueCancelledAfterStop = stopRet4 && b4.queuedMessageIDsForTest.isEmpty   // 對話還沒開好就停：收成已停止，之後不能自動送出
 
                     // R2：撞額度後 next() 仍送出排隊中的下一則，且同輪遲到 turn/completed 不重複呼叫 next() 或重複發 result
                     let b5 = CodexBridge(session: UUID(), directory: projectPath.path, model: "gpt-6-luna",
@@ -10404,7 +10415,7 @@ extension AppDelegate {
                     return ["lateItemIgnoredAfterFailedTurn": lateItemIgnored,
                             "errorThenCompletedSingleResult": resultCount == 1,
                             "unexpectedExitProducesErrorResult": exitReported,
-                            "stopWithoutTurnPreservesQueue": queuePreservedAfterStop,
+                            "stopBeforeThreadCancelsQueue": queueCancelledAfterStop,
                             "usageLimitAdvancesQueuedNext": usageLimitAdvancesNext,
                             "staleTurnCompletedDoesNotClearNewTurn": staleCompletedPreservesNewTurn,
                             "stopWhileStartingInterruptsOnTurnStarted": stopWhileStartingWorks,
@@ -11736,6 +11747,90 @@ extension AppDelegate {
         if let e { NSApp.postEvent(e, atStart: false) }
     }
 
+    /// --detached-slash-probe <state-dir 內的 JSON>：真的主視窗與獨立視窗各走一遍「焦點在對話內容 → 按 / → 選指令」，結果逐格寫進檔案。
+    /// 第一次啟動依序測主視窗、拉出來、關掉收回，最後再拉出去留著；第二次啟動已經有獨立視窗，只測還原的那個就結束。
+    /// 每個位置都先測「引擎沒開」（塞 alpha…假指令），再清掉假指令、開引擎，等它自己送來指令後測「已啟動」。
+    private func installDetachedSlashProbe(_ args: [String]) {
+        guard let i = args.firstIndex(of: "--detached-slash-probe"), i + 1 < args.count,
+              let s = args.firstIndex(of: "--state-dir"), s + 1 < args.count else { return }
+        let output = URL(fileURLWithPath: args[i + 1])
+        guard isTestProbeOutput(output, inside: URL(fileURLWithPath: args[s + 1], isDirectory: true)) else { exit(2) }
+        var rows: [[String: Any]] = []
+        func after(_ sec: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + sec, execute: f) }
+        func check(_ place: String, _ w: NSWindow?, _ next: @escaping () -> Void) {
+            let bound = w.flatMap(detachedID)
+            guard let w, let id = bound.map({ b in store.sessions.flatMap(\.windows).first { $0.id == b }?.focused }) ?? store.scoped(nil, { store.currentWindow?.focused }),
+                  let pane = workspace.panes[id] as? ChatPane else { rows.append(["place": place, "error": "找不到聊天格"]); return next() }
+            func one(_ started: Bool, _ done: @escaping () -> Void) {
+                let tv = pane.inputBar.textView, atFirst = w.firstResponder.map { String(describing: type(of: $0)) } ?? "nil"
+                tv.string = ""; tv.didChangeText()
+                if !started { pane.inputBar.commands = ["alpha", "beta", "gamma"].compactMap { SlashCommand(["name": $0, "description": $0]) } }
+                let webTook = pane.makeWebFirstResponderForSlashProbe()
+                let focusBefore = w.firstResponder.map { String(describing: type(of: $0)) } ?? "nil"
+                let focusMoved = webTook && w.firstResponder is WKWebView && (w.firstResponder as? NSView)?.isDescendant(of: pane) == true
+                let running = pane.session.isRunning
+                // NSApp.sendEvent 把按鍵交給 App 裡的 key 視窗，不看事件寫的是哪個視窗：先讓它成為 key（只在 App 內部，不會把 App 叫到前景）
+                w.makeKey()
+                Self.dispatchKeyEvent(code: 44, chars: "/", window: w)
+                let jumped = w.firstResponder === tv, afterFirst = tv.string
+                Self.dispatchKeyEvent(code: 44, chars: "/", window: w)
+                let text = tv.string, menu = pane.inputBar.slash
+                let r = w.contentView.map { menu.convert(menu.bounds, to: $0) } ?? .zero
+                let visible = !menu.isHidden && menu.window === w && w.contentView?.bounds.contains(r) == true
+                let count = menu.items.count
+                Self.dispatchKeyEvent(code: 125, chars: "\u{F701}", mods: [.function, .numericPad], window: w)
+                let second = menu.current?.name ?? ""
+                Self.dispatchKeyEvent(code: 36, chars: "\r", window: w)
+                rows.append(["place": place, "started": started, "running": running, "focusMoved": focusMoved, "appActive": NSApp.isActive, "alpha": Double(w.alphaValue), "focusOnArrival": atFirst, "focusBefore": focusBefore, "jumped": jumped,
+                             "afterFirst": afterFirst, "text": text, "menuVisible": visible, "menuItems": count, "picked": tv.string,
+                             "ok": focusMoved && running == started && jumped && afterFirst.isEmpty && text == "/" && visible && !second.isEmpty && tv.string == "/\(second) "])
+                tv.string = ""; tv.didChangeText()
+                done()
+            }
+            pane.session.terminate()      // 每個位置都從「引擎沒開」開始
+            after(0.5) {
+                one(false) {
+                    pane.inputBar.commands = []      // 假指令清掉：接下來選單裡只會有引擎送來的
+                    pane.session.start()
+                    func wait(_ left: Int) {
+                        if left == 0 || (pane.session.isRunning && !pane.inputBar.commands.isEmpty) { return one(true, next) }
+                        after(0.2) { wait(left - 1) }
+                    }
+                    wait(50)
+                }
+            }
+        }
+        /// 把目前這個 Window 拉出去（收回後分頁列前面會多一個空的 Window，不能固定拉第 0 個）
+        func detach() {
+            let tabs = store.sessionIndex.map { store.sessions[$0].windows.filter { !$0.detached } } ?? []
+            if let i = tabs.firstIndex(where: { $0.root != nil }) { main.detachWindowTab(i, at: .zero) }
+        }
+        func detachedID(_ w: NSWindow) -> UUID? { main.detachedWindows.first { $0.value.window === w }?.key }
+        func finish() {
+            if let d = try? JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys, .prettyPrinted]) { try? d.write(to: output, options: .atomic) }
+        }
+        after(4) { [self] in
+            if let restored = main.detachedWindows.values.first?.window {
+                check("重開後還原", restored) { finish() }
+                return
+            }
+            check("主視窗", main.window) { [self] in
+                detach()
+                after(1.5) { [self] in
+                    check("拉出來", main.detachedWindows.values.first?.window) { [self] in
+                        main.detachedWindows.values.first?.window?.close()
+                        after(1.5) { [self] in
+                            check("關掉收回", main.window) {
+                                detach()      // 留成獨立視窗，下一次啟動測還原
+                                after(1.5) { finish() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// App 內部直接派送按鍵事件（不用 CGEvent，背景測試不搶前景、不需輔助取用權限）
     static func dispatchKeyEvent(code: UInt16, chars: String, unmodChars: String? = nil, mods: NSEvent.ModifierFlags = [], window: NSWindow) {
         let unmod = unmodChars ?? chars
@@ -12165,7 +12260,7 @@ extension AppDelegate {
                             "class": r.map { String(describing: type(of: $0)) } ?? "nil",
                             "isChatInput": r === inputTV,
                             "inEditorWeb": (r as? NSView).map { $0 === editorWeb || $0.isDescendant(of: editorWeb) } ?? false,
-                            "inCodeLab": self.main.inCodeLab(p, r as? NSView),
+                            "inCodeLab": MainWindowController.inCodeLab(p, r as? NSView),
                         ]
                         lab.testAction("js=\(domJS)") { res in
                             var dom: [String: Any] = ["raw": res]
@@ -12399,7 +12494,7 @@ extension AppDelegate {
                     func snapResponder() -> [String: Any] {
                         let r = w.firstResponder
                         let cls = r.map { String(describing: type(of: $0)) } ?? "nil"
-                        let inLab = self.main.inCodeLab(p, r as? NSView)
+                        let inLab = MainWindowController.inCodeLab(p, r as? NSView)
                         let isInput = (r === inputTV)
                         return [
                             "responderClass": cls,

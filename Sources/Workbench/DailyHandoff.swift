@@ -197,8 +197,9 @@ final class DailyHandoff {
     }
 
     /// 測試接縫：從額度桶清單判斷是否因 Claude 5 小時或每週額度低於門檻而需暫停。
-    static func usageLowReason(in buckets: [UsageBucket]) -> String? {
-        for b in buckets where isClaudeQuotaBucketLabel(b.label) && b.remaining < Self.lowUsagePercent {
+    /// 已過重置時間的窗是上一期的數字，不算（下一次查詢成功前可能一直留著）。
+    static func usageLowReason(in buckets: [UsageBucket], now: Date = Date()) -> String? {
+        for b in buckets where isClaudeQuotaBucketLabel(b.label) && !b.isResetExpired(now: now) && b.remaining < Self.lowUsagePercent {
             return L("Claude \(b.label)額度只剩 \(b.remaining)%")
         }
         return nil

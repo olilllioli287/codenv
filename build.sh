@@ -10,6 +10,10 @@ IDENTITY="${CODENV_SIGN_IDENTITY:-$(cat .sign-identity 2>/dev/null || echo -)}"
 # 自簽憑證不在系統信任清單裡：不能加 -v（只列受信任的），不然會一直退回臨時簽章，每次編譯完整磁碟取用權限都會掉
 [ "$IDENTITY" = "-" ] || security find-identity -p codesigning 2>/dev/null | grep -q "\"$IDENTITY\"" || IDENTITY=-
 
+# 公版沒有手機版；私人版少了網頁檔就別編，不然「手機」分頁會無聲消失
+EDITION="$(/usr/libexec/PlistBuddy -c 'Print :CodenvEdition' Info.plist 2>/dev/null || true)"
+[ "$EDITION" = public ] || [ -f Resources/remote/index.html ] || { echo "錯誤：缺少手機版的網頁檔 Resources/remote" >&2; exit 1; }
+
 echo "編譯…"
 swift build -c release
 
@@ -44,6 +48,8 @@ rm -rf "$APP/Contents/Resources/i18n"
 rsync -a Resources/i18n "$APP/Contents/Resources/"   # 英文介面的對照表（I18n.swift 用）
 rm -rf "$APP/Contents/Resources/icons"
 rsync -a Resources/icons "$APP/Contents/Resources/"   # 模型選單分頁的圖示（Claude、Gemini）
+rm -rf "$APP/Contents/Resources/remote"
+[ "$EDITION" = public ] || rsync -a Resources/remote "$APP/Contents/Resources/"   # 手機版網頁（Remote/；預設關）
 rm -rf "$APP/Contents/Resources/help"
 rsync -a Resources/help "$APP/Contents/Resources/"
 

@@ -209,7 +209,7 @@ final class BackgroundShellProgressTests: XCTestCase {
         let items = Dictionary(uniqueKeysWithValues: activity.running(convID).map { ($0.id, $0) })
         XCTAssertEqual(items["t1"]?.timeoutSeconds, 600)
         XCTAssertEqual(items["t2"]?.timeoutSeconds, 300)
-        XCTAssertEqual(items["t2"]?.tag, "Gemini 4 Neon・high")
+        XCTAssertEqual(items["t2"]?.tag, "agy Gemini 4 Neon・high")
         XCTAssertEqual(items["t3"]?.timeoutSeconds, 1_800)
         XCTAssertEqual(items["t4"]?.timeoutSeconds, 1_800)
         XCTAssertNil(items["t5"]?.timeoutSeconds)
@@ -382,7 +382,7 @@ final class BackgroundShellProgressTests: XCTestCase {
         XCTAssertEqual(specs?[0].timeoutSeconds, 1_800)
         XCTAssertEqual(specs?[1].elapsedSeconds, 1_620)
         XCTAssertEqual(specs?[1].timeoutSeconds, 1_800)
-        XCTAssertEqual(specs?[1].tag, "Gemini 4 Carbon・high")
+        XCTAssertEqual(specs?[1].tag, "agy Gemini 4 Carbon・high")
         XCTAssertEqual(specs?[2].elapsedSeconds, 120)
         XCTAssertNil(specs?[2].timeoutSeconds)
         XCTAssertEqual(specs?[2].text, "sleep 999")
@@ -395,7 +395,7 @@ final class BackgroundShellProgressTests: XCTestCase {
         XCTAssertEqual(injected.count, 2)
         XCTAssertEqual(injected[0].timeoutSeconds, 600)
         XCTAssertEqual(injected[1].timeoutSeconds, 600)
-        XCTAssertEqual(injected[1].tag, "Gemini 4 Carbon・high")
+        XCTAssertEqual(injected[1].tag, "agy Gemini 4 Carbon・high")
         XCTAssertEqual(Date().timeIntervalSince(injected[0].since), 540, accuracy: 2.0)
     }
 

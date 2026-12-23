@@ -41,6 +41,54 @@ enum GeminiExport {
         var failed: [String]
         /// 有 user-query 但文字、檔名、圖片都沒抓到的輪數（網頁結構跟預期不同、或畫面外的輪沒渲染出來）
         var emptyUsers: Int = 0
+        /// 可能不完整的原因，一句一個；空的＝看起來完整
+        var gaps: [String] = []
+        var incomplete: Bool { !gaps.isEmpty }
+    }
+
+    /// 匯出各階段的時間上限（秒，從按下匯出算起）。後一個一定比前一個長：伺服器要等得到工作自己收尾，codenv-browser 又要等得到伺服器的回覆
+    /// （scripts/codenv-browser 的 EXPORT_TIMEOUT 是 930，改這裡要一起改；單元測試會核對）
+    enum Limit {
+        static let load = 300            // 載入舊訊息
+        static let render = 600          // 逐輪捲進畫面等圖；到了就不再等，直接收
+        static let images = 780          // 之後不再開始抓新的圖；最後一批最多再 90 秒（一張試三種網址、各 30 秒）
+        static let server = 900
+    }
+
+    /// 匯出到一半的狀態：伺服器等到上限時，還是能告訴對方存在哪裡
+    final class Progress {
+        private let lock = NSLock()
+        private var _folder: URL?, _turns = 0
+        var snapshot: (folder: URL, turns: Int)? { lock.lock(); defer { lock.unlock() }; return _folder.map { ($0, _turns) } }
+        func started(_ folder: URL, turns: Int) { lock.lock(); _folder = folder; _turns = turns; lock.unlock() }
+    }
+
+    /// 伺服器等到上限還沒結果時的回覆：資料夾已經建好就給位置並標明沒做完，不然才算失敗
+    static func timeoutReply(_ progress: Progress) -> [String: Any] {
+        guard let p = progress.snapshot else { return ["ok": false, "error": "匯出 \(Limit.server) 秒都沒結果（對話太長或網頁卡住了）"] }
+        return ["ok": true, "folder": p.folder.path, "turns": p.turns, "images": 0, "failed": [String](), "emptyUsers": 0, "incomplete": true,
+                "gaps": ["匯出超過 \(Limit.server) 秒還沒做完；資料夾裡有 chat.md 才算寫好"]]
+    }
+
+    /// 只抓到一邊的輪數（只有提問或只有回答，包含抓到元素但內容是空的）：多半是網頁改版、元素換了名字
+    static func oneSidedTurns(_ turns: [[String: Any]]) -> Int {
+        turns.filter { t in
+            let u = t["user"] as? [String: Any] ?? [:]
+            let asked = !((u["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !((u["files"] as? [Any]) ?? []).isEmpty || !((u["images"] as? [Any]) ?? []).isEmpty
+            let answered = !(((t["model"] as? [String: Any])?["md"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return !asked || !answered
+        }.count
+    }
+
+    /// 網頁回來的結果 → 哪裡可能有缺
+    static func gaps(load: [String: Any], turns: [[String: Any]]) -> [String] {
+        var out: [String] = []
+        if (load["complete"] as? Bool) != true { out.append(L("舊的訊息沒有全部載入，前面可能還有沒匯出的對話。")) }
+        if (load["rendered"] as? Bool) == false { out.append(L("對話太長，後面幾輪沒等畫面載入就先抓，內容或圖片可能有缺。")) }
+        let n = oneSidedTurns(turns)
+        if n > 0 { out.append(L("有 \(n) 輪只抓到一邊（只有提問或只有回答），可能是 Gemini 網頁改版。")) }
+        return out
     }
 
     struct Failure: LocalizedError {
@@ -208,8 +256,33 @@ enum GeminiExport {
 
     // MARK: 匯出：讀 DOM
 
+    /// 舊的訊息捲到上面才會一批一批載入：一直捲到頂，直到夠久沒有新東西、也沒有在轉圈才算到頂。
+    /// 固定次數或只等一兩秒會把載入慢、很長的對話截斷。等不到就回 complete: false，結果要標「可能不完整」，不能當成備份好了。
+    static let loadOlderJS = loadOlderSource.replacingOccurrences(of: "__LIMIT__", with: String(Limit.load * 1000))
+    private static let loadOlderSource = #"""
+    async function loadOlder(env) {
+      const STEP = 600, QUIET = 6000, STUCK = 60000, LIMIT = __LIMIT__;
+      const t0 = env.now();
+      let count = -1, height = -1, countAt = t0, changedAt = t0, loops = 0;
+      const end = (complete, reason) => ({ complete: complete, reason: reason, loops: loops, seconds: Math.round((env.now() - t0) / 1000) });
+      for (;;) {
+        env.top();
+        await env.sleep(STEP);
+        loops++;
+        const n = env.count(), h = env.height(), t = env.now();
+        if (n !== count) { count = n; countAt = t; changedAt = t; }
+        if (h !== height) { height = h; changedAt = t; }
+        if (t - changedAt >= QUIET && !env.busy()) return end(true, 'top');
+        if (t - countAt >= STUCK) return end(false, 'stuck');      // 一直在轉圈或高度一直變，卻沒有多出訊息
+        if (t - t0 >= LIMIT) return end(false, 'limit');
+      }
+    }
+    """#
+
     /// callAsyncJavaScript 的函式本體：先捲到最上面把舊的訊息都載入，再轉成 { title, url, turns, imgs }；抓不到對話回 { error }
-    static let collectJS = #"""
+    static let collectJS = loadOlderJS + "\nconst RENDER_LIMIT = \(Limit.render * 1000);" + #"""
+
+    const began = performance.now();
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const Q = (s, r) => Array.from((r || document).querySelectorAll(s));
     const TURN = 'user-query, model-response';
@@ -225,20 +298,22 @@ enum GeminiExport {
       }
       return document.scrollingElement || document.documentElement;
     }
-    // 舊的訊息捲到上面才會載入：一直捲到頂，直到數量連三次不變；做完把使用者原本的位置還回去
+    // 舊的訊息捲到上面才會載入（loadOlder）；做完把使用者原本的位置還回去
     const sp = scrollParent(first);
     const fromBottom = sp.scrollHeight - sp.scrollTop;
-    let stable = 0, last = -1;
-    for (let i = 0; i < 80 && stable < 3; i++) {
-      sp.scrollTop = 0;
-      await sleep(600);
-      const n = Q(TURN).length;
-      if (n === last) stable++; else { stable = 0; last = n; }
-    }
+    // 第一則訊息上面還有看得見的轉圈＝舊的還在載入
+    const SPIN = 'mat-progress-spinner, mat-spinner, mat-progress-bar, [role="progressbar"], [class*="loading-history"]';
+    const loadingAbove = () => {
+      const top = document.querySelector(TURN);
+      return !!top && Q(SPIN, sp).some(e => e.getClientRects().length > 0 && (e.compareDocumentPosition(top) & Node.DOCUMENT_POSITION_FOLLOWING) && !e.contains(top));
+    };
+    const load = await loadOlder({ top: () => { sp.scrollTop = 0; }, count: () => Q(TURN).length, height: () => sp.scrollHeight, busy: loadingAbove, sleep: sleep, now: () => performance.now() });
     // 畫面外的輪是 content-visibility: auto，不會被渲染（innerText 是空的、預覽圖還沒插進來）：逐輪捲進畫面，等它的圖出現再收
     const hasPlaceholder = el => !!el.querySelector('user-query-file-preview, user-query-file-carousel, [class*="file-preview"], [class*="preview-image"]');
     const lazyImgs = el => Q('img', el).filter(i => !(i.currentSrc || i.src) || (!i.complete && i.naturalWidth === 0));
+    load.rendered = true;
     for (const el of Q(TURN)) {
+      if (performance.now() - began > RENDER_LIMIT) { load.rendered = false; break; }
       el.scrollIntoView({ block: 'center' });
       await sleep(180);
       for (let w = 0; w < 8; w++) {
@@ -437,7 +512,7 @@ enum GeminiExport {
     }
     const raw = (document.querySelector('[data-test-id="conversation-title"]') || {}).textContent || document.title || '';
     const title = raw.replace(/\s*[-–|]\s*Google Gemini\s*$/i, '').replace(/^\s*Google Gemini\s*$/i, '').trim();
-    return { title: title, url: location.href, turns: turns, imgs: imgs, diag: diag, ua: navigator.userAgent };
+    return { title: title, url: location.href, turns: turns, imgs: imgs, diag: diag, load: load, ua: navigator.userAgent };
     """#
 
     /// 在網頁裡抓一張圖：回 { type, data(base64) }；失敗丟錯
@@ -608,14 +683,15 @@ enum GeminiExport {
     }
 
     /// 把網頁回來的 turns 組成 chat.md；paths[i] 是第 i 張圖存好的相對路徑（沒抓到＝nil，退回原網址）
-    static func markdown(title: String, url: String, turns: [[String: Any]], imgs: [[String: Any]], paths: [Int: String], now: Date = Date()) -> String {
+    static func markdown(title: String, url: String, turns: [[String: Any]], imgs: [[String: Any]], paths: [Int: String], gaps: [String] = [], now: Date = Date()) -> String {
         let df = DateFormatter(); df.locale = Locale(identifier: "en_US_POSIX"); df.dateFormat = "MMMM d, yyyy 'at' h:mm a"
         func ref(_ i: Int, alt: String) -> String {
             if let p = paths[i] { return "![\(alt)](\(p))" }
             let src = (i < imgs.count ? imgs[i]["src"] as? String : nil) ?? ""
             return src.hasPrefix("http") ? "![\(alt)](\(src))" : "*[\(L("圖片沒有抓到"))]*"
         }
-        var out = "# \(title.isEmpty ? "Gemini" : title)\n\n**Date**: \(df.string(from: now))\n**Turns**: \(turns.count)\n**Source**: [Gemini Chat](\(url))\n\n---\n"
+        let warn = gaps.isEmpty ? "" : "> ⚠️ \(L("可能不完整，刪掉網頁上的對話之前請先核對："))\n" + gaps.map { "> - \($0)\n" }.joined() + "\n"
+        var out = "# \(title.isEmpty ? "Gemini" : title)\n\n\(warn)**Date**: \(df.string(from: now))\n**Turns**: \(turns.count)\n**Source**: [Gemini Chat](\(url))\n\n---\n"
         for (n, t) in turns.enumerated() {
             out += "\n## Turn \(n + 1)\n\n### 👤 使用者\n\n"
             let u = t["user"] as? [String: Any] ?? [:]
@@ -653,15 +729,18 @@ enum GeminiExport {
 
 extension BrowserPane {
     /// 匯出這格 Gemini 的整段對話到 parent（預設 ~/Downloads）底下的新資料夾；只讀網頁
-    func exportGemini(parent: URL? = nil, done: @escaping (Result<GeminiExport.Output, Error>) -> Void) {
+    func exportGemini(parent: URL? = nil, progress: GeminiExport.Progress? = nil, done: @escaping (Result<GeminiExport.Output, Error>) -> Void) {
         guard Prefs.shared.webFeaturesEnabled else { return done(.failure(GeminiExport.Failure(L("網頁外掛功能已關閉（設定可打開）")))) }
         guard GeminiExport.isGemini(webView.url) else { return done(.failure(GeminiExport.Failure(L("這一格不是 Gemini 網頁（gemini.google.com）")))) }
         Task { @MainActor in
-            do { done(.success(try await self.runGeminiExport(parent: parent))) } catch { done(.failure(error)) }
+            do { done(.success(try await self.runGeminiExport(parent: parent, progress: progress))) } catch { done(.failure(error)) }
         }
     }
 
-    @MainActor private func runGeminiExport(parent: URL?) async throws -> GeminiExport.Output {
+    @MainActor private func runGeminiExport(parent: URL?, progress: GeminiExport.Progress?) async throws -> GeminiExport.Output {
+        let began = Date()
+        // 抓圖的時間用完了：剩下的當成沒抓到（chat.md 留原網址），先把文字存好
+        func imagesOutOfTime() -> Bool { Date().timeIntervalSince(began) > TimeInterval(GeminiExport.Limit.images) }
         func checkEnabled() throws {
             guard Prefs.shared.webFeaturesEnabled else { throw GeminiExport.Failure(L("網頁外掛功能已關閉（設定可打開）")) }
         }
@@ -678,6 +757,7 @@ extension BrowserPane {
         guard !turns.isEmpty else { throw GeminiExport.Failure(L("這一頁沒有對話內容可以匯出")) }
 
         let folder = try GeminiExport.makeFolder(title: title, parent: parent ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0])
+        progress?.started(folder, turns: turns.count)
         let assets = folder.appendingPathComponent("assets", isDirectory: true)
         var paths: [Int: String] = [:], failed: [String] = []
         // 先在網頁裡抓（blob:、data:、同網域、有 CORS 的）；抓不到的（Gemini 的圖在 lh3.googleusercontent.com，跨網域沒 CORS）收集起來，
@@ -689,6 +769,7 @@ extension BrowserPane {
         var cookieInfo: [String: Any] = [:]
         for (i, im) in imgs.enumerated() {
             try checkEnabled()
+            if imagesOutOfTime() { break }
             let (r, err) = await pageImage((im["src"] as? String) ?? "")
             if let r { blobs[i] = r } else { pending.append(i); pageErrors[i] = err }
         }
@@ -703,7 +784,7 @@ extension BrowserPane {
             }
             defer { NotificationCenter.default.removeObserver(observer); session.finishTasksAndInvalidate() }
             var at = 0
-            while at < pending.count {
+            while at < pending.count, !imagesOutOfTime() {
                 try checkEnabled()
                 let chunk = Array(pending[at..<min(at + 4, pending.count)]); at += 4
                 let got = await withTaskGroup(of: (Int, GeminiExport.DownloadInfo, String).self) { g -> [(Int, GeminiExport.DownloadInfo, String)] in
@@ -743,11 +824,13 @@ extension BrowserPane {
             guard let n = d["turn"] as? Int, n >= 1, n <= turns.count, let u = turns[n - 1]["user"] as? [String: Any] else { continue }
             if ((u["text"] as? String) ?? "").isEmpty, ((u["files"] as? [Any]) ?? []).isEmpty, ((u["images"] as? [Any]) ?? []).isEmpty { emptyUsers += 1 }
         }
-        let summary: [String: Any] = ["userAgent": (r["ua"] as? String) ?? "", "turns": turns.count, "images": imgs.count, "imagesSaved": paths.count, "emptyUserTurns": emptyUsers, "userQueries": diag, "downloadCookies": cookieInfo, "failedImages": diagImages, "savedImages": savedImages]
+        let load = r["load"] as? [String: Any] ?? [:]
+        let gaps = GeminiExport.gaps(load: load, turns: turns)
+        let summary: [String: Any] = ["userAgent": (r["ua"] as? String) ?? "", "load": load, "turns": turns.count, "images": imgs.count, "imagesSaved": paths.count, "emptyUserTurns": emptyUsers, "userQueries": diag, "downloadCookies": cookieInfo, "failedImages": diagImages, "savedImages": savedImages]
         if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: folder.appendingPathComponent("diag.json")) }
-        let md = GeminiExport.markdown(title: title, url: (r["url"] as? String) ?? currentURL, turns: turns, imgs: imgs, paths: paths)
+        let md = GeminiExport.markdown(title: title, url: (r["url"] as? String) ?? currentURL, turns: turns, imgs: imgs, paths: paths, gaps: gaps)
         try md.write(to: folder.appendingPathComponent("chat.md"), atomically: true, encoding: .utf8)
-        return GeminiExport.Output(folder: folder, turns: turns.count, images: paths.count, failed: failed, emptyUsers: emptyUsers)
+        return GeminiExport.Output(folder: folder, turns: turns.count, images: paths.count, failed: failed, emptyUsers: emptyUsers, gaps: gaps)
     }
 
     /// 網頁裡抓一張：data: 直接解、其他用網頁的 fetch（blob:、同網域、有開 CORS 的才行）；失敗時回錯誤訊息（診斷用）

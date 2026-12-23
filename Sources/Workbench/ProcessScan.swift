@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Darwin
 
@@ -17,6 +18,13 @@ struct ScannedProcess: Equatable {
     let pid: Int32
     let command: String      // argv 接起來（給 externalModel 看是哪個模型）
     let started: Date
+    /// 它在哪一次 Bash 裡跑。被 launchd 收養的（`&` 丟出去的）找不到，是 nil
+    var shell: Shell? = nil
+    /// 派工工具寫明的工作種類（codenv-agy review → 審查）
+    var job: String? = nil
+
+    /// key：整段指令的指紋（ProcessScan.key），只拿來比對是哪一次；不留指令內容
+    struct Shell: Equatable { let pid: Int32, started: Date, key: String }
 }
 
 enum ProcessScan {
@@ -57,6 +65,20 @@ enum ProcessScan {
         }
         guard names.contains(head) else { return nil }
         return ([head] + rest).joined(separator: " ")
+    }
+
+    /// 整段指令的指紋，nil＝空的。同一段指令在事件裡和在 shell 的參數裡，引號與跳脫的寫法不同，都拿掉再算；
+    /// Claude Code 還會自己補一個 < /dev/null，也拿掉。指令可能有幾十 KB，每次 Bash 只算一次、存起來比
+    static func key(_ command: String) -> String? {
+        let skip = Set("'\"\\ \t\r\n".utf8)
+        let text = String(decoding: command.utf8.filter { !skip.contains($0) }, as: UTF8.self).replacingOccurrences(of: "</dev/null", with: "")
+        return text.isEmpty ? nil : SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Claude Code 跑 Bash：zsh -c 'source … && eval '<指令>' && pwd -P >| …'。回中間那段指令的指紋，寫法不是這樣就回 nil
+    static func shellKey(_ argv: [String]) -> String? {
+        guard argv.count == 3, argv[1] == "-c", let a = argv[2].range(of: "eval "), let b = argv[2].range(of: " && pwd -P >| ", options: .backwards), a.upperBound <= b.lowerBound else { return nil }
+        return key(String(argv[2][a.upperBound..<b.lowerBound]))
     }
 
     struct Entry { let pid: Int32; let ppid: Int32; let comm: String; let started: Date }
@@ -167,6 +189,7 @@ enum ProcessScan {
         hits: [Hit],
         claudePIDs: Set<Int32>,
         homeDirectory: String = NSHomeDirectory(),
+        about: (Entry) -> About = { _ in About() },
         executablePath: (Int32) -> String?
     ) -> [Int32: [ScannedProcess]] {
         guard !claudePIDs.isEmpty, !hits.isEmpty else { return [:] }
@@ -204,9 +227,27 @@ enum ProcessScan {
                 if !blocked { owner = pid }
             }
             guard let owner else { continue }
-            out[owner, default: []].append(ScannedProcess(pid: p.pid, command: hit.command, started: p.started))
+            var found = ScannedProcess(pid: p.pid, command: hit.command, started: p.started)
+            // 直接接在 claude 底下的那個就是跑這次 Bash 的 shell
+            if let top = chain.last, top.pid != p.pid, top.ppid == owner, let key = about(top).shell { found.shell = .init(pid: top.pid, started: top.started, key: key) }
+            for e in chain.dropFirst() where found.job == nil && isInterpreter(e.comm) { found.job = about(e).job }
+            out[owner, default: []].append(found)
         }
         return out.mapValues { $0.sorted { $0.started < $1.started } }
+    }
+
+    /// 中間那幾層程序的參數裡看得出來的事。參數不會變，同一個程序（pid＋啟動時間）只讀一次
+    struct About { var shell: String? = nil, job: String? = nil }
+    private static var known: [Int32: (started: Date, about: About)] = [:]
+    private static let knownLock = NSLock()
+    private static func about(_ e: Entry) -> About {
+        knownLock.lock(); defer { knownLock.unlock() }
+        if let k = known[e.pid], k.started == e.started { return k.about }
+        if known.count > 500 { known.removeAll() }
+        let argv = args(of: e.pid)?.argv ?? []
+        let a = About(shell: shellKey(argv), job: AgentJob.name(argv: argv))
+        known[e.pid] = (e.started, a)
+        return a
     }
 
     /// 每個 claude pid 底下的 agy／codex／copilot（同一個程序只算給一個 claude）
@@ -220,6 +261,69 @@ enum ProcessScan {
                   let command = matchedCommand(comm: p.comm, argv: a.argv) else { continue }
             hits.append(Hit(entry: p, command: command, env: a.env))
         }
-        return resolveOwnership(processes: procs, hits: hits, claudePIDs: claudePIDs, executablePath: Self.executablePath(of:))
+        return resolveOwnership(processes: procs, hits: hits, claudePIDs: claudePIDs, about: Self.about, executablePath: Self.executablePath(of:))
+    }
+}
+
+/// 派工工具（toolchain/workflow 的 codenv-agy、codenv-codex）在做什麼：只看它的第一個位置參數（模式），其他一律不猜
+enum AgentJob {
+    static let tools: Set<String> = ["codenv-agy", "codenv-codex"]
+    static func isTool(_ word: String) -> Bool { tools.contains((unquoted(word) as NSString).lastPathComponent) }
+    private static func unquoted(_ s: String) -> String { s.trimmingCharacters(in: CharacterSet(charactersIn: "'\"")) }
+
+    /// 一段指令拆成詞：引號裡的空白、\\ 跳脫的不拆（路徑可能有空白）。只看前段
+    static func words(_ part: Substring) -> [String] {
+        var out: [String] = [], word: String?, quote: Character?, escaped = false
+        for ch in part.prefix(4000) {
+            if escaped { word = (word ?? "") + String(ch); escaped = false }
+            else if ch == "\\", quote != "'" { escaped = true }
+            else if let q = quote { if ch == q { quote = nil } else { word = (word ?? "") + String(ch) } }
+            else if ch == "'" || ch == "\"" { quote = ch; word = word ?? "" }
+            else if ch == " " || ch == "\t" { if let w = word { out.append(w); word = nil } }
+            else { word = (word ?? "") + String(ch) }
+        }
+        if let w = word { out.append(w) }
+        return out
+    }
+
+    /// python3 …/codenv-agy review …：回從工具名開始的那一段，不是就回 nil
+    static func scriptTool(_ words: [String]) -> [String]? {
+        guard let first = words.first, ProcessScan.isPythonInterpreter((first as NSString).lastPathComponent) else { return nil }
+        let rest = words.dropFirst().drop { $0.hasPrefix("-") }
+        return rest.first.map(isTool) == true ? Array(rest) : nil
+    }
+
+    /// 工具名後面的參數。--model、--effort 後面跟著值；其他旗標（--help）就不知道後面是什麼
+    private static func name(_ args: ArraySlice<String>) -> String? {
+        var rest = args.map(unquoted)[...]
+        while let w = rest.first, w.hasPrefix("-") {
+            guard ["--model", "--effort"].contains(w.prefix { $0 != "=" }) else { return nil }
+            rest = rest.dropFirst(w.contains("=") ? 1 : 2)
+        }
+        switch rest.first {
+        case "review": return L("審查")
+        case "inspect": return L("整理")
+        case "ui", "work", "deep", "autonomous": return L("寫程式")
+        default: return nil
+        }
+    }
+
+    /// 程序的參數：python3 …/codenv-agy review …
+    static func name(argv: [String]) -> String? {
+        let words = argv.count > 1 && isTool(argv[1]) ? Array(argv.dropFirst()) : scriptTool(argv)      // python3 -u 這種帶旗標的
+        return words.flatMap { name($0.dropFirst()) }
+    }
+
+    /// 指令裡用派工工具開頭的那一段
+    static func name(command: String) -> String? {
+        // << 之後可能是派工內容，不看
+        let head = command.range(of: "<<").map { command[..<$0.lowerBound] } ?? command[...]
+        for part in head.split(whereSeparator: { ";|\n&".contains($0) }) {
+            var words = words(part)[...]
+            while let w = words.first, w.contains("="), !w.hasPrefix("/"), !w.hasPrefix("-") { words.removeFirst() }
+            if let tool = scriptTool(Array(words)) { words = tool[...] }
+            if let w = words.first, isTool(w) { return name(words.dropFirst()) }
+        }
+        return nil
     }
 }

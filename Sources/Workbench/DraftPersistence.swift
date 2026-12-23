@@ -50,7 +50,7 @@ final class DraftPersistence {
     let fileURL: URL
     private var work: DispatchWorkItem?
     private var scheduledCompletion: ((Bool) -> Void)?
-    private let largeWriteState: LargeDraftWriteState
+    let largeWriteState: LargeDraftWriteState
 
     /// The sole size boundary for choosing synchronous vs background persistence.
     static func requiresBackground(text: String) -> Bool { text.utf8.count >= 1_048_576 }
@@ -163,6 +163,23 @@ final class DraftPersistence {
         return result.value
     }
 
+    /// 結束前存大草稿：馬上開始在背景寫，回傳的函式等到 deadline 為止。新檔換上去就算存好，不等舊圖清理；
+    /// 拿不到鎖或逾時算沒存好（背景那次照樣寫完，不作廢）
+    func beginWriteBeforeQuit(text: String, quotes: [MessageQuote], filePaths: [String], images: [Image], deadline: Date) -> () -> Bool {
+        work?.cancel(); work = nil
+        scheduledCompletion = nil
+        guard let snapshot = largeWriteState.begin(before: deadline, { revision in
+            largeSnapshot(revision: revision, text: text, quotes: quotes, filePaths: filePaths, images: images)
+        }) else { return { false } }
+        let state = largeWriteState, finished = DispatchSemaphore(value: 0), result = DraftWriteResult()
+        state.queue.async(qos: .userInitiated, flags: .enforceQoS) {
+            let succeeded = LargeDraftFileWriter.writePrimary(snapshot, state: state) { result.set(true); finished.signal() }
+            state.finish(snapshot.revision, succeeded: succeeded)
+            finished.signal()
+        }
+        return { finished.wait(timeout: .now() + max(0, deadline.timeIntervalSinceNow)) == .success && result.value }
+    }
+
     func schedule(text: String, quotes: [MessageQuote], filePaths: [String], images: [Image],
                   completion: ((Bool) -> Void)? = nil) {
         work?.cancel()
@@ -184,7 +201,7 @@ final class DraftPersistence {
     /// 回傳草稿 JSON 有沒有真的寫進磁碟（寄件匣要等這個成功才能刪）
     @discardableResult
     func write(text rawText: String, quotes: [MessageQuote], filePaths: [String], images: [Image],
-               completion: ((Bool) -> Void)? = nil) -> Bool {
+               completion: ((Bool) -> Void)? = nil, lockDeadline: Date? = nil) -> Bool {
         let completion = completion ?? scheduledCompletion
         scheduledCompletion = nil
         work?.cancel(); work = nil
@@ -196,12 +213,12 @@ final class DraftPersistence {
         }
         let text = KeyScan.redact(rawText, strongOnly: true)      // 還沒送出的草稿也不把明確的 API 金鑰寫進檔案（只遮有前綴的，KeyVault.swift）
         guard !text.isEmpty || !quotes.isEmpty || !filePaths.isEmpty || !images.isEmpty else {
-            remove()
+            let removed = remove(lockDeadline: lockDeadline)
             completion?(false)
-            return true
+            return removed
         }
         do {
-            try largeWriteState.withInvalidatedLock {
+            try largeWriteState.withInvalidatedLock(before: lockDeadline) {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 var records: [ImageRecord] = []
                 for image in images {
@@ -331,17 +348,25 @@ final class DraftPersistence {
         }
     }
 
-    func remove() {
+    /// 回傳刪好了沒有（本來就沒有檔案也算）。刪不掉、或 lockDeadline 之前拿不到鎖回 false
+    @discardableResult
+    func remove(lockDeadline: Date? = nil) -> Bool {
         work?.cancel(); work = nil
         scheduledCompletion = nil
-        largeWriteState.withInvalidatedLock {
-            do {
-                if FileManager.default.fileExists(atPath: fileURL.path) { try FileManager.default.removeItem(at: fileURL) }
-                try removeImages(except: [])
-                if FileManager.default.fileExists(atPath: recoveryURL.path) { try FileManager.default.removeItem(at: recoveryURL) }
-                try removeRecoveryImages(except: [])
-            } catch { NSLog("codenv 草稿刪除失敗：%@", String(describing: error)) }
+        do {
+            try largeWriteState.withInvalidatedLock(before: lockDeadline, removeFiles)
+            return true
+        } catch {
+            NSLog("codenv 草稿刪除失敗：%@", String(describing: error))
+            return false
         }
+    }
+
+    private func removeFiles() throws {
+        if FileManager.default.fileExists(atPath: fileURL.path) { try FileManager.default.removeItem(at: fileURL) }
+        try removeImages(except: [])
+        if FileManager.default.fileExists(atPath: recoveryURL.path) { try FileManager.default.removeItem(at: recoveryURL) }
+        try removeRecoveryImages(except: [])
     }
 
     private func isAllowedImageFile(_ file: String, no: Int, mediaType: String) -> Bool {
@@ -435,7 +460,7 @@ final class DraftPersistence {
     }
 }
 
-private final class DraftWriteResult {
+private final class DraftWriteResult: @unchecked Sendable {
     private let lock = NSLock()
     private var storage = false
     func set(_ value: Bool) { lock.lock(); storage = value; lock.unlock() }

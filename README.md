@@ -22,7 +22,7 @@ Open five Claude Code terminal tabs, and an hour later it’s hard to tell which
 ### Quota, accounts, and models
 
 - **Visible usage and multi-account Claude**: See remaining 5-hour and weekly quotas for Claude and Codex under the input box and in the sidebar footer, plus a “usage sprint” card that nudges you to spend leftover quota before it resets. Under Settings → “Claude Accounts (Claude 帳號)”, you can assign an account per chat, switch accounts manually (copying the conversation and backing up any existing file with the same name), or enable three per-chat auto-switch toggles (off by default): weekly quota exhausted, 5-hour all-model quota exhausted, or daily weekly usage up by 12 percentage points. When triggered, a chat switches to a backup account and automatically switches back once the original recovers and the chat is idle (click “Continue” to resume after switching). Commanders that hit their 5-hour limit resume automatically after reset, and weekly quota limit states persist across app restarts.
-- **Auto-detected model menus and local external servers**: Codex and agy chats query their CLIs at launch and once a day for available models and reasoning efforts (with a “Re-detect” button under Settings → Chat), marking removed selected models as deprecated instead of silently replacing them. The Local tab detects local OpenAI-compatible servers and supports file reading plus confirmation-gated file writes/edits and command execution, protected by Claude Code `PreToolUse` hooks and `permissions.deny`.
+- **Auto-detected model menus and local external servers**: Codex and agy (the command-line version of Google Antigravity) chats query their CLIs at launch and once a day for available models and reasoning efforts (with a “Re-detect” button under Settings → Chat), marking removed selected models as deprecated instead of silently replacing them. The Local tab detects local OpenAI-compatible servers and supports file reading plus confirmation-gated file writes/edits and command execution, protected by Claude Code `PreToolUse` hooks and `permissions.deny`.
 
 ### Workspace, extras, and reliability
 
@@ -74,7 +74,7 @@ codenv started as one person’s daily tool, so a few features rely on extras th
 
 ## agy (Google Antigravity CLI) — please read before using
 
-Gemini chats, gray next-message suggestions, usage checks, and the Board feature that lets Claude hand work to agy all work by having codenv call Google’s `agy`. Google’s official FAQ (<https://antigravity.google/docs/faq/>) draws two distinctions:
+agy chats, gray next-message suggestions, usage checks, and the Board feature that lets Claude hand work to agy all work by having codenv call Google’s `agy`. Google’s official FAQ (<https://antigravity.google/docs/faq/>) draws two distinctions:
 
 1. Using agy’s sign-in to run third-party software (such as Claude Code or OpenCode) violates the Terms of Service and may get your account suspended. codenv does not do this: it never reads or reuses your sign-in and only invokes the official `agy -p`.
 
@@ -92,7 +92,7 @@ codenv checks GitHub Releases for a new version 30 seconds after launch, then ev
 
 ## Reporting a problem
 
-Open “Report a problem… (回報問題…)” in Settings or the menu to email codenvstudio@gmail.com or file a GitHub issue. Error logs are not attached by default—you have to select the option yourself. Before anything is attached, usernames in file paths are replaced, and common sensitive data (such as environment variable / JSON passwords, keys, JWTs, connection strings with credentials, and multi-line private keys) are masked.
+Open “Report a problem… (回報問題…)” in Settings or the menu to create a report file (zip). You then choose whether to email it to codenvstudio@gmail.com, file a GitHub issue, or just save it; codenv never sends anything by itself. The report **always includes the last 3 days of the event log** (`events.log`), the version, screen information, and your note. Reports started from a browser pane also include a screenshot, which you can uncheck. The event log has no conversation content or full URLs, and before it is added, chat titles, your home folder and username, email addresses, and common sensitive data (such as environment variable / JSON passwords, keys, JWTs, connection strings with credentials, and multi-line private keys) are masked. Masking cannot catch everything (file or project names may remain), so open `events.log` and check it before posting it publicly.
 
 ## Building from source
 

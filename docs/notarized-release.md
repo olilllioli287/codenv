@@ -20,6 +20,8 @@
 3. 新增變數 `NOTARIZE_TEAM_ID`：協作者的 Apple Team ID，10 碼。發布前會用它確認簽署者，沒設或不符就停下。
 4. 變數 `NOTARIZE_PRERELEASE`：要發布測試版時才設，見下面。
 
+5. **Rules → Rulesets** 要有一條對 `v*` 標籤生效的規則：禁止更新、刪除與強制推送，沒有人可以略過。
+
 變數放在 repo 或 `notarize` 環境都可以；兩邊都有時，以環境的為準。
 
 ### 測試版
@@ -32,11 +34,12 @@
 測試完記得刪掉這個變數，不然下一版還是測試版。已經發布的版本不會因為改變數而轉換，要轉成正式版請自己到 Release 頁改。
 
 ## 發布一版
-1. 寫好說明檔（Markdown），執行 `./release-public.sh --tag 說明.md`，會在本機打好標籤。
-2. 執行它印出的 `git push` 指令。
-3. 等協作者核准。之後 Release 會自動建立。
+1. 先把要發布的內容推上 `main`，等 CI 通過。
+2. 寫好說明檔（Markdown），執行 `./release-public.sh --tag 說明.md`，會在本機打好標籤。不在 `main`、跟 GitHub 上的 `main` 不同、兩個版本欄位不一致時會停下，不打標籤。
+3. 執行它印出的 `git push` 指令，只會推標籤。
+4. 等協作者核准。之後 Release 會自動建立。
 
-標籤一旦推上去就不能改指向；要改內容請升版號。沒收到請求時，可到 Actions → Request notarization → Run workflow，填同一個標籤重送。
+標籤一旦推上去就不能改指向，也不能刪除（repo 的標籤規則會擋）；要改內容請升版號。沒收到請求時，可到 Actions → Request notarization → Run workflow，填同一個標籤重送。
 
 ### release 被取消時
 一次只發布一個版本，另外最多留一個在等。同時有第三個進來時，原本在等的那個會顯示 *Cancelled*，那一版還沒發布。打開那次 *Publish signed release*，對 `release` 按重跑（Re-run job）就會接著發布，不用重新簽章。驗過的安裝檔保留 7 天，超過就改按 *Re-run all jobs*。

@@ -111,7 +111,7 @@ extension MainWindowController {
     func newVocabConversation() {
         guard !store.isVocabSaveProtected else {
             if let message = store.vocabSaveProtectionMessage {
-                store.onSaveProblem?(message)
+                _ = store.onSaveProblem?(message)
             }
             return
         }

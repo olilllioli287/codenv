@@ -8,11 +8,9 @@ import XCTest
 /// （空位開著時 onHeightChange 直接 return，不會遞迴；WindowHost.swift 的 guard。）
 final class PetTimersHeightTests: XCTestCase {
     private func makeIsolatedDefaults() throws -> UserDefaults {
-        let suiteName = "codenv-test-pettimers-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defaults.removePersistentDomain(forName: suiteName)
-        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
-        return defaults
+        let suiteName = temporaryTestSuiteName("pettimers")
+        addTeardownBlock { removeTestSuiteFile(suiteName) }
+        return try XCTUnwrap(UserDefaults(suiteName: suiteName))
     }
 
     /// 以現有內部 API 清空全域單例 PetTimers.shared，避免其他測試殘留任務影響斷言

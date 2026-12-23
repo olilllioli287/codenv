@@ -57,11 +57,11 @@ extension Store {
         return true
     }
 
-    func accountTranscript(_ c: Conversation) throws -> URL {
+    func accountTranscript(_ c: Conversation, leaving: Bool = false) throws -> URL {
         let cwd = workingDirectory(for: c)
         guard let id = c.claudeAccountID else { return Self.claudeTranscript(c.claudeSession, path: cwd) }
         let matches = claudeAccounts.filter { $0.id == id }
         guard matches.count == 1 else { throw ClaudeBlock("帳號未登記或重複") }
-        return try ClaudeEnvironment.historyURL(matches[0], cwd: cwd, session: c.claudeSession)
+        return try ClaudeEnvironment.historyURL(matches[0], cwd: cwd, session: c.claudeSession, allowDisabled: leaving)
     }
 }

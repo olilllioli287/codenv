@@ -70,6 +70,7 @@ enum ClaudeAccountUsageFormatting {
         now: Date = Date(),
         timeZone: TimeZone = .current
     ) -> ResetDisplay {
+        if window.isIdle { return ResetDisplay(text: L("尚未開始"), isExpired: false, isUnknown: true) }
         guard let resetAt = window.resetAt, UsageMonitor.validResetDate(resetAt) != nil else {
             return ResetDisplay(text: L("重置時間：未知"), isExpired: false, isUnknown: true)
         }
@@ -98,11 +99,13 @@ enum ClaudeAccountUsageFormatting {
         let remaining = remainingPercent(fromUsedPercent: window.usedPercent)
         let resetInfo = resetDisplay(for: window, now: now, timeZone: timeZone)
         let effectiveDimmed = dimmed || resetInfo.isExpired
-        let barColor = remainingBarColor(remaining, dimmed: effectiveDimmed)
+        // 過了重置點的舊百分比、沒在計時的 5 小時窗都不是現在的剩餘，跟其他卡片一樣寫「—」
+        let hidesPercent = resetInfo.isExpired || window.isIdle
+        let barColor = remainingBarColor(remaining, dimmed: effectiveDimmed || window.isIdle)
         return WindowRowStyle(
             remainingPercent: remaining,
-            percentText: remainingPercentText(fromUsedPercent: window.usedPercent),
-            barFraction: remainingBarFraction(fromUsedPercent: window.usedPercent),
+            percentText: hidesPercent ? "—" : remainingPercentText(fromUsedPercent: window.usedPercent),
+            barFraction: hidesPercent ? 0 : remainingBarFraction(fromUsedPercent: window.usedPercent),
             resetInfo: resetInfo,
             effectiveDimmed: effectiveDimmed,
             barColor: barColor

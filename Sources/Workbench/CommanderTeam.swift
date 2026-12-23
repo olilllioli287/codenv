@@ -306,6 +306,9 @@ extension Store {
         guard hit.claudeAccountID == nil else { return (me.caller, me.session, nil, "非預設帳號不支援派工交接") }
         guard hit.id != me.session.chief else { return (me.caller, me.session, nil, "不能交接總指揮聊天室自己") }
         guard !isArchived(hit) else { return (me.caller, me.session, nil, "已封存的聊天室不能交接") }
+        // codenv-todo handoff 拿到對話紀錄位置後，在沙盒外開模型讀整段寫摘要：沙盒聊天室不能走這條
+        if let reason = sandboxHandoffBlockReason(for: hit) { return (me.caller, me.session, nil, reason) }
+        guard !isSandboxed(hit.id) else { return (me.caller, me.session, nil, "這是沙盒聊天室，不能從指令列交接（摘要會在沙盒外讀整段對話）；請使用者在 codenv 裡對它按右鍵選「交接」") }
         guard hit.model == nil || !hit.model!.contains(":") else { return (me.caller, me.session, nil, "handoff 只支援 Claude 聊天室") }
         if let state = status[hit.id], state == .working || state == .waiting {
             return (me.caller, me.session, nil, "聊天室正在工作或等待回答，請等它閒下來再交接")
@@ -319,9 +322,9 @@ extension Store {
         let project = project(old.projectID)
         let nodes = areaNodes(session)
         return ["ok": true, "id": old.id.uuidString.lowercased(), "name": old.title,
-                "projectID": old.projectID.uuidString.lowercased(), "dir": project?.path ?? "",
+                "projectID": old.projectID.uuidString.lowercased(), "dir": workingDirectory(for: old),
                 "model": old.model ?? "", "summaryEngine": Prefs.shared.archiveSummaryByEngine ? "engine" : "legacy",
-                "transcript": Store.claudeTranscript(old.claudeSession, path: project?.path ?? "").path,
+                "transcript": Store.claudeTranscript(old.claudeSession, path: workingDirectory(for: old)).path,
                 "project": project?.name ?? "", "topic": old.topic ?? "",
                 "mcp": McpMode.from(old.mcp).rawValue,
                 "groupID": old.groupID?.uuidString.lowercased() ?? "",
@@ -353,7 +356,7 @@ extension Store {
 
     /// 取得建立者的權限上限快照（跨引擎、非 Claude、終端機與未確認模式切換皆套用）。
     func permissionCreator(for caller: Conversation, generalDefault: String?) -> PermissionCreator {
-        let confirmed = PermissionMode.effectiveMode(stored: caller.permissionMode ?? launchPermissionModes[caller.id], generalDefault: generalDefault)
+        let confirmed = PermissionMode.effectiveMode(category: caller.modelCategory, stored: caller.permissionMode ?? launchPermissionModes[caller.id], generalDefault: generalDefault)
         let pending = pendingPermissionModes[caller.id]
         return PermissionCreator(
             modelCategory: caller.modelCategory,
@@ -409,6 +412,7 @@ extension Store {
         let normalized = Store.normalizeModel(rawModel)
         guard let model = normalized.value else { return (["ok": false, "error": normalized.error ?? "模型不正確"], nil) }
         guard !nameTaken(name, in: session, except: nil) else { return (["ok": false, "error": "名稱已被使用：\(name)"], nil) }
+        if let reason = vocabHandoffBlockReason(for: old) { return (["ok": false, "error": reason], nil) }
         // handoff 直接以舊格 old 作為 predecessor（不走同名已封存搜尋；規格 §10.4），並受建立者權限上限約束
         let engineDefault = permissionOverrides.map { $0.engineDefault(for: .claude) } ?? Prefs.shared.commanderChatPermission(for: .claude)
         let generalDefault = permissionOverrides.map(\.generalDefault) ?? Prefs.shared.permissionMode
@@ -425,14 +429,11 @@ extension Store {
         guard let index = conversations.firstIndex(where: { $0.id == created.id }) else { return (["ok": false, "error": "建立聊天室失敗"], nil) }
         conversations[index].title = name
         conversations[index].renamed = true
+        inheritHandoffFields(from: old, to: created.id)
         conversations[index].namedByCommander = true
-        conversations[index].groupID = old.groupID
-        conversations[index].topic = old.topic
-        conversations[index].topicByCommander = old.topicByCommander
-        conversations[index].mcp = old.mcp
         conversations[index].model = model
         conversations[index].effort = nil
-        conversations[index].permissionMode = permission
+        conversations[index].permissionMode = permission       // 不直接沿用舊的：要受建立者權限上限約束
         created = conversations[index]
         guard belongsToCommander(created, session: session) else {
             conversations.removeAll { $0.id == created.id }
@@ -458,7 +459,8 @@ extension Store {
         return (reply, created)
     }
 
-    /// 確認後一次完成：舊聊天室封存釋名，新聊天室改回舊名。
+    /// 確認後一次完成：舊聊天室封存釋名，新聊天室改回舊名，存好了才回成功（codenv-todo 收到成功就會拿掉待完成紀錄）。
+    /// 存檔失敗回錯誤，記憶體的改動留著；同一個指令再跑一次只補存檔。沒補存就重開的話，磁碟上還是收尾前的樣子，從頭再做
     func commanderFinishHandoff(caller: String?, oldID rawOld: String, newID rawNew: String) -> [String: Any] {
         func fail(_ message: String) -> [String: Any] { ["ok": false, "error": message] }
         if let soloErr = soloModeCommandError(cmd: "handoff_finish", caller: caller) { return fail(soloErr) }
@@ -468,6 +470,15 @@ extension Store {
               belongsToCommander(old, session: me.session), belongsToCommander(new, session: me.session) else {
             return fail("舊聊天室或新聊天室不在這個總指揮下")
         }
+        func saved() -> [String: Any] {
+            let name = conversation(new.id)?.title ?? old.title
+            guard saveNow() else {
+                return fail("交接已經切換，但設定檔存不進去（磁碟滿了、沒有權限，或設定檔這次受保護），還不算完成。先不要關掉 codenv，處理好之後再跑一次同一個 handoff-finish")
+            }
+            return ["ok": true, "old": old.title, "new": name,
+                    "oldId": old.id.uuidString.lowercased(), "newId": new.id.uuidString.lowercased()]
+        }
+        if new.handoffFrom == old.id, old.manualArchive == true { return saved() }     // 上次切換完了，只差存檔
         guard old.id != new.id, !isArchived(old), Store.isChat(old), Store.isChat(new),
               old.model == nil || !old.model!.contains(":"),
               new.model == nil || !new.model!.contains(":") else { return fail("交接聊天室狀態不正確") }
@@ -476,23 +487,12 @@ extension Store {
         if nameTaken(old.title, in: me.session, except: old.id) && new.title != old.title {
             return fail("原聊天室名稱已被其他聊天室使用，沒有執行交接")
         }
-        let newGroup = groupOf(new)
-        let areaIDs = Set(allAreaNodes(me.session).map { $0.group.id })
-        let canInheritAreaLead = Store.isChat(new) && !isArchived(new) && new.modelCategory == "claude"
-            && newGroup.map { areaIDs.contains($0) && commanderSessionID(forGroup: $0) == me.session.id } == true
         let originalName = old.title
-        if canInheritAreaLead {
-            // handoff-create 將新聊天室放在舊聊天室的直接組別；轉移所有既有 lead ID，
-            // 包括舊資料中同一聊天室被多個區重複指派的情況。activeAreaLead 仍驗證每區直接隸屬。
-            for i in groups.indices where areaIDs.contains(groups[i].id) && groups[i].areaLeadID == old.id {
-                groups[i].areaLeadID = new.id
-            }
-        }
+        completeHandoffFields(from: old.id, to: new.id)
         setArchived(old.id, true)
         rename(new.id, to: originalName, byUser: true)
         if let i = conversations.firstIndex(where: { $0.id == new.id }) { conversations[i].namedByCommander = true }
-        return ["ok": true, "old": originalName, "new": originalName,
-                "oldId": old.id.uuidString.lowercased(), "newId": new.id.uuidString.lowercased()]
+        return saved()
     }
 
     /// 無視窗自測（main.swift 在建立 NSApplication 前呼叫）：只用指定的暫存 --state-dir，不開視窗、不碰正式資料
@@ -699,8 +699,10 @@ extension Store {
         guard let i = conversations.firstIndex(where: { $0.id == id }) else { return }
         let engine = conversations[i].modelCategory
         conversations[i].model = model
-        // 換了引擎（沒載入的聊天室只改這裡）：「全部不問」不沿用
-        if conversations[i].modelCategory != engine, conversations[i].permissionMode == "bypassPermissions" {
+        // 換了引擎（沒載入的聊天室只改這裡）：「全部不問」不沿用；換到 agy／Copilot 時 auto 等於全都不問，沒載入就無從確認，也不沿用
+        if conversations[i].modelCategory != engine,
+           PermissionMode.dropsOnEngineSwitch(toCategory: conversations[i].modelCategory, stored: conversations[i].permissionMode,
+                                              generalDefault: Prefs.shared.permissionMode, confirmed: false) {
             conversations[i].permissionMode = "default"
         }
         if let effort { conversations[i].effort = effort }
@@ -719,6 +721,8 @@ extension Store {
         topic rawTopic: String? = nil,
         area rawArea: String? = nil,
         worktree rawWorktree: String? = nil,
+        sandboxed: Bool = false,
+        openedByUser: Bool = false,
         permissionOverrides: CommanderPermissionOverrides? = nil
     ) -> (reply: [String: Any], conversation: Conversation?) {
         func fail(_ m: String) -> ([String: Any], Conversation?) { (["ok": false, "error": m], nil) }
@@ -752,12 +756,16 @@ extension Store {
             topic: rawTopic,
             area: rawArea,
             worktree: rawWorktree,
+            sandboxed: sandboxed,
+            openedByUser: openedByUser,
             engineConfig: config,
             permissionOverrides: permissionOverrides
         )
     }
 
     /// 共用內部建格流程（Claude 與非 Claude 引擎統一走這裡，單點 resolveNewChatPermission、單次寫入、單次 EventLog）。
+    /// 呼叫者在沙盒裡時，新聊天室只能在它本來就能寫的地方、也一定在沙盒裡、只能是 Claude（別的引擎沒有沙盒）。
+    /// 一律看呼叫者自己的設定；sandboxed 是另外從連線認出來的（呼叫者設定剛被改掉時仍算）。只有使用者自己在畫面上按的（openedByUser）不套用。
     func commanderCreateInternal(
         caller: String?,
         name raw: String,
@@ -766,6 +774,8 @@ extension Store {
         topic rawTopic: String? = nil,
         area rawArea: String? = nil,
         worktree rawWorktree: String? = nil,
+        sandboxed: Bool = false,
+        openedByUser: Bool = false,
         engineConfig: CommanderCreateEngineConfig,
         permissionOverrides: CommanderPermissionOverrides? = nil
     ) -> (reply: [String: Any], conversation: Conversation?) {
@@ -774,6 +784,8 @@ extension Store {
         if me.session.isSoloMode { return fail(Self.soloModeErrorMessage) }
         let lead = areaLeadContext(caller: caller)
         guard me.chief || lead != nil else { return fail("只有總指揮或區長能開新聊天室") }
+        let confined = !openedByUser && (sandboxed || me.caller.sandbox == true)
+        if confined, engineConfig.engine != .claude { return fail("沙盒聊天室只能開 Claude 聊天室；沙盒目前包不住其他引擎") }
         if (rawTopic?.trimmingCharacters(in: .whitespacesAndNewlines).count ?? 0) > Store.topicLimit { return fail("說明太長（上限 \(Store.topicLimit) 字）") }
         let name = cleanName(raw)
         guard !name.isEmpty else { return fail("要給新聊天室取名字") }
@@ -840,6 +852,14 @@ extension Store {
             if let ex = projects.first(where: { $0.path == sf }) { pid = ex.id }
             else { let np = addProject(path: sf); pid = np.id; if madeProject == nil { madeProject = np.id } }
         } else { pid = me.caller.projectID }
+        let own = workingDirectory(for: me.caller)
+        if confined {
+            // 在這裡比對最後的資料夾，而不是在入口擋 --project／--area：區長不帶參數也會換到區的資料夾
+            guard let target = self.project(pid)?.path, LocalBridge.isInside(target, root: own) else {
+                rollback()
+                return fail("沙盒聊天室只能在自己的資料夾裡開新聊天室；要開在別的子專案或區，請使用者或不在沙盒裡的總指揮來開")
+            }
+        }
 
         // 先找同名已封存舊格（規格 §10.4：同總指揮；區長限本區；multi 限同 projectID），再單點決策權限。
         let predecessor = findArchivedPredecessor(
@@ -848,6 +868,11 @@ extension Store {
             areaLead: lead,
             projectID: commanderIsMulti(me.session) ? pid : nil
         )
+        if predecessor?.sandbox == true, engineConfig.engine != .claude {
+            // 看目前的設定：封存前關掉沙盒的，同名的也不用包。沙盒會沿用，但沙盒只能跑 Claude：開出來也啟動不了，先擋下
+            rollback()
+            return fail("封存的「\(name)」是沙盒聊天室，同名的新聊天室也會在沙盒裡，而沙盒只能用 Claude。請換一個名字，或改開 Claude 聊天室")
+        }
         let engineDefault = permissionOverrides.map { $0.engineDefault(for: engineConfig.engine) }
             ?? Prefs.shared.commanderChatPermission(for: engineConfig.engine)
         let generalDefault = permissionOverrides.map(\.generalDefault) ?? Prefs.shared.permissionMode
@@ -874,6 +899,10 @@ extension Store {
         conversations[i].mcp = engineConfig.mcp == .full ? nil : engineConfig.mcp.rawValue
         conversations[i].effort = engineConfig.effort          // 不沿用 Prefs.defaultEffort（Sonnet 不一定支援）
         conversations[i].permissionMode = permission
+        // 接手同名封存格：權限會沿用，沙盒也要。不然封存再開同名的一格就等於脫離沙盒。
+        // 這裡抄的是「要不要包沙盒跑」；舊的內容算沙盒的（包括後來關掉的），新的另外記進名冊
+        if confined || predecessor?.sandbox == true { conversations[i].sandbox = true }
+        if let predecessor { inheritSandboxRecord(from: predecessor.id, to: c.id) }
         c = conversations[i]
         guard belongsToCommander(c, session: me.session) else {
             conversations.removeAll { $0.id == c.id }
@@ -887,7 +916,7 @@ extension Store {
                 conversations.removeAll { $0.id == c.id }; selectedProject = keepSelected; rollback()
                 return fail("找不到聊天室所屬專案，無法建立 worktree")
             }
-            do { worktreeAssignment = try CommanderWorktree.assign(repoDirectory: repoDirectory, branch: branch, engine: engineConfig.engine.rawValue, isNewChat: true) }
+            do { worktreeAssignment = try CommanderWorktree.assign(repoDirectory: repoDirectory, branch: branch, engine: engineConfig.engine.rawValue, isNewChat: true, within: confined ? own : nil) }
             catch {
                 conversations.removeAll { $0.id == c.id }; selectedProject = keepSelected; rollback()
                 return fail(error.localizedDescription)
@@ -912,6 +941,7 @@ extension Store {
         } else {
             reply["mcp"] = engineConfig.mcp.rawValue
         }
+        if c.sandbox == true { reply["sandbox"] = true }
         if let worktreeAssignment { reply["worktreePath"] = worktreeAssignment.path; reply["worktreeBranch"] = worktreeAssignment.branch }
         if let mismatchWarning = sendMessagePermissionWarning(
             newEngine: engineConfig.engine,
@@ -932,13 +962,8 @@ extension MainWindowController {
         guard store.conversation(callerPrefix: caller)?.claudeAccountID == nil else {
             return done(["ok": false, "error": "非預設帳號不支援派工"])
         }
-        let r = store.commanderCreate(caller: caller, name: name, dir: dir, project: project, model: model, effort: effort, mcp: mcp, topic: topic, area: area, worktree: worktree)
-        guard var c = r.conversation else { return done(r.reply) }
-        // 沙盒聊天室開出來的聊天室一律也在沙盒裡（先設再 wake：喚醒時才會包 nono）
-        if sandboxed, let i = store.conversations.firstIndex(where: { $0.id == c.id }) {
-            store.conversations[i].sandbox = true
-            c = store.conversations[i]
-        }
+        let r = store.commanderCreate(caller: caller, name: name, dir: dir, project: project, model: model, effort: effort, mcp: mcp, topic: topic, area: area, worktree: worktree, sandboxed: sandboxed)
+        guard let c = r.conversation else { return done(r.reply) }
         wake(name: c.title, caller: caller) { w in
             var out = r.reply
             if w["ok"] as? Bool != true { out["warn"] = "已建立，但喚醒失敗：" + String(describing: w["error"] ?? "不明原因") }

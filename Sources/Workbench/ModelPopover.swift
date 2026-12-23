@@ -4,7 +4,7 @@ import AppKit
 // 輸入框右下角按下去的浮動面板（照 Codex 的樣子，自己畫，不用系統的選單）：
 //   第一頁：上面一條拉桿（最左邊最弱），下面是思考強度的名字＋模型名稱（這整塊點了換到模型清單；10/25 使用者要的上下對調，
 //   靠近輸入框的模型按鈕）；那塊右上角 ↺ 回到「跟 Claude 的設定」。滑鼠離開面板就自動收。
-//   第二頁：選取模型。最下面一排分頁（Claude／Gemini／ChatGPT／本機），第一行「當前模型」右邊寫「Opus 5.5 — 高」，
+//   第二頁：選取模型。最下面一排分頁（Claude／agy／ChatGPT／本機），第一行「當前模型」右邊寫「Opus 5.5 — 高」，
 //   下面列出這個分頁的模型、目前的打勾；選好回第一頁。Claude 分頁裡 Claude Code 的寫 (cc)、經 agy 的寫 (agy)。
 
 struct ModelRow: Identifiable, Equatable {
@@ -39,6 +39,11 @@ enum ModelTab: String, CaseIterable {
     case claude, gemini, chatgpt, copilot, local
     /// 以下僅用於右側欄「正在跑」模型徽章，不出現在模型彈出框分頁
     case deepseek, qwen, groq, muse
+    /// 經 agy 跑的（不管裡面是 Gemini 還是 Claude 模型）：圖示代表工具，文字才寫模型
+    case agy
+
+    /// 模型彈出框的分頁圖示：Gemini 那頁列的都是經 agy 跑的
+    var popoverMark: ModelTab { self == .gemini ? .agy : self }
 
     /// 模型彈出框實際顯示的分頁清單（維持原本 5 頁，不隨徽章廠商增加）
     static let popoverCases: [ModelTab] = [.claude, .gemini, .chatgpt, .copilot, .local]
@@ -46,7 +51,7 @@ enum ModelTab: String, CaseIterable {
     var title: String {
         switch self {
         case .claude: "Claude"
-        case .gemini: "Gemini"
+        case .gemini: "agy"      // 這頁列的都是經 agy 跑的；「Gemini」指桌面版
         case .chatgpt: "ChatGPT"
         case .copilot: "Copilot"
         case .local: L("本機")
@@ -54,10 +59,11 @@ enum ModelTab: String, CaseIterable {
         case .qwen: "Qwen"
         case .groq: "Groq"
         case .muse: "Muse"
+        case .agy: "agy"
         }
     }
     /// 單色圖示（OpenAI、Copilot、本機、Groq）：跟著文字顏色上色
-    var monochrome: Bool { self == .chatgpt || self == .copilot || self == .local || self == .groq }
+    var monochrome: Bool { self == .agy ? AppIcons.glyph(for: "agy")?.template == true : self == .chatgpt || self == .copilot || self == .local || self == .groq }
     /// 圖示：Resources/icons 裡的 SVG（LobeHub Icons，MIT，見 Resources/icons/ATTRIBUTION.md）；本機用系統圖示
     var image: NSImage? {
         switch self {
@@ -69,6 +75,7 @@ enum ModelTab: String, CaseIterable {
         case .deepseek: Self.load("deepseek")
         case .qwen: Self.load("qwen")
         case .groq: Self.load("groq")
+        case .agy: AppIcons.glyph(for: "agy")?.image
         case .muse: Self.load("muse")   // Meta 圖示（上游沒有 Muse 專屬圖示，見 ATTRIBUTION.md）
         }
     }
@@ -222,7 +229,10 @@ struct ModelPanel: View {
                             Button(row.name) { m.setFallback?(row.id) }.disabled(row.blockedReason != nil)
                         }
                     } label: {
-                        Text("備援帳號：" + (manager.rows.first { $0.id == m.fallbackAccount }?.name ?? "關閉"))
+                        Text("備援帳號：" + (manager.rows.first { $0.id == m.fallbackAccount }?.name ?? (m.fallbackAccount == nil ? "關閉" : "（找不到）")))
+                    }
+                    if let reason = m.fallbackAccount.flatMap(manager.fallbackUnavailable) {
+                        Text(reason + "，目前不會切換").font(.caption).foregroundStyle(.orange)
                     }
                     if m.fallbackAccount != nil {
                         Toggle("每週額度用完自動切帳", isOn: Binding(get: { m.weekly }, set: { m.changeWindow?(.weekly, $0) }))
@@ -360,8 +370,8 @@ struct ModelPanel: View {
                 }) {
                     // 四頁要擠進 320 點寬：圖示 14、字 12、左右各 6
                     HStack(spacing: 4) {
-                        if let img = t.image {
-                            Image(nsImage: img).resizable().renderingMode(t.monochrome ? .template : .original)
+                        if let img = t.popoverMark.image {
+                            Image(nsImage: img).resizable().renderingMode(t.popoverMark.monochrome ? .template : .original)
                                 .aspectRatio(contentMode: .fit).frame(width: 14, height: 14)
                         }
                         if on || !compact { Text(t.title).font(.system(size: 12, weight: on ? .semibold : .regular)).lineLimit(1).fixedSize() }

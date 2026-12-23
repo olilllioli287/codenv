@@ -469,7 +469,9 @@ final class DataFolderMigrationTests: XCTestCase {
 
     // MARK: - 7. 全新安裝與異常狀態
 
-    func testFreshInstallCreatesNothing() throws {
+    /// 12/22 刻意改變（資料保存審查第 6 條）：原本的預期是「全新安裝什麼都不建」。但 codenv-todo、codenv-browser 寫死舊名，
+    /// 第一次執行期間用它們寫看板會建出另一個真的舊名資料夾，之後每次啟動都是資料分裂。改成一開始就建好新資料夾與舊名連結。
+    func testFreshInstallCreatesNewFolderAndLegacySymlink() throws {
         let appSupport = try makeTempRoot(prefix: "fresh-install")
         let legacyDir = appSupport.appendingPathComponent("AI 工作台", isDirectory: true)
         let newDir = appSupport.appendingPathComponent("NewFolderForTest", isDirectory: true)
@@ -484,8 +486,25 @@ final class DataFolderMigrationTests: XCTestCase {
         XCTAssertEqual(res.status, .freshInstall)
         XCTAssertEqual(res.effectiveFolderName, "NewFolderForTest")
         XCTAssertFalse(res.needsUserWarning)
-        XCTAssertEqual(DataFolderMigration.FileSystemOps.live.entryKind(legacyDir), .missing)
-        XCTAssertEqual(DataFolderMigration.FileSystemOps.live.entryKind(newDir), .missing)
+        XCTAssertEqual(DataFolderMigration.FileSystemOps.live.entryKind(newDir), .directory)
+        XCTAssertEqual(DataFolderMigration.FileSystemOps.live.entryKind(legacyDir), .symlink(destination: "NewFolderForTest"))
+
+        // 連結建不起來：仍用新資料夾、不建假的舊名資料夾，並提醒使用者
+        let failRoot = try makeTempRoot(prefix: "fresh-install-link-fail")
+        var fs = DataFolderMigration.FileSystemOps.live
+        fs.createRelativeSymlink = { _, _ in throw POSIXError(.EPERM) }
+        let failed = DataFolderMigration.migrate(
+            appSupportRoot: failRoot,
+            configuredFolderName: "NewFolderForTest",
+            isPublic: false,
+            isUnitTest: false,
+            hasStateDir: false,
+            fs: fs
+        )
+        XCTAssertEqual(failed.status, .symlinkFailed)
+        XCTAssertEqual(failed.effectiveFolderName, "NewFolderForTest")
+        XCTAssertTrue(failed.needsUserWarning)
+        XCTAssertEqual(DataFolderMigration.FileSystemOps.live.entryKind(failRoot.appendingPathComponent("AI 工作台")), .missing)
 
         // 連 Application Support 根目錄都不存在時，也不建立它
         let missingRoot = appSupport.appendingPathComponent("missing-parent", isDirectory: true)

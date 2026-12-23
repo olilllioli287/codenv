@@ -95,7 +95,7 @@ extension Store {
     }
 
     func archiveReadmeIfNeeded(_ id: UUID) {
-        guard let c = conversation(id), isArchived(c),
+        guard var c = conversation(id), isArchived(c),
               status[id] != .working, status[id] != .waiting,
               !c.isBrowser, !c.isGadget, c.draft != true, c.terminal != true,
               c.archiveReadmeAt == nil else { return }
@@ -104,6 +104,7 @@ extension Store {
             return
         }
         let path = workingDirectory(for: c)
+        if isSandboxed(id) { c.sandbox = true }      // 沙盒後來關掉了，前面的內容還是沙盒裡的
         ArchiveReadme.generate(c, transcript: ContextMonitor.transcript(c, path: path)) { [weak self] url, date, error in
             guard let self else { return }
             if let url, let date {

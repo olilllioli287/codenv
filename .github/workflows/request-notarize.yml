@@ -20,7 +20,10 @@ concurrency:
 
 jobs:
   request:
-    if: github.repository == 'olilllioli287/codenv'
+    # 環境 notarize 也有同樣的限制，這裡再擋一次：密鑰只給 main 的手動重送，和推上來的 v* 標籤
+    if: >-
+      github.repository == 'olilllioli287/codenv' && (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: notarize

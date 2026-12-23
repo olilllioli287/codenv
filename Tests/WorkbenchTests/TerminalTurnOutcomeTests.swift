@@ -41,4 +41,37 @@ final class TerminalTurnOutcomeTests: XCTestCase {
         XCTAssertEqual(tracker.failureGeneration, 1)
         XCTAssertEqual(notice?.components(separatedBy: "引擎回報失敗").count, 2)
     }
+
+    private let marker = "[Request interrupted by user]"
+
+    func testAnswerMentioningMarkerIsCompletedAndDoesNotLeakIntoNextTurn() {
+        var tracker = TerminalTurnTracker()
+        let first = tracker.observe(["type": "result", "subtype": "success", "is_error": false, "result": "chat.js 看到 \(marker) 就會標成中斷。"])
+        XCTAssertEqual(first.outcome, .completed)
+        XCTAssertFalse(TerminalTurnTracker.isStopped(first.event))
+        let next = tracker.observe(["type": "result", "subtype": "success", "is_error": false, "result": "下一輪"])
+        XCTAssertEqual(next.outcome, .completed)
+        XCTAssertEqual(next.event["result"] as? String, "下一輪")
+        XCTAssertEqual(tracker.stopGeneration, 0)
+    }
+
+    func testReplayToolResultAndSubagentMentionsAreNotStopMarkers() {
+        let events: [[String: Any]] = [
+            ["type": "user", "isReplay": true, "uuid": "x", "message": ["role": "user", "content": [["type": "text", "text": marker]]]],
+            ["type": "user", "message": ["role": "user", "content": [["type": "text", "text": "紀錄裡的 \(marker) 是什麼"]]]],
+            ["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": "t", "content": marker]]]],
+            ["type": "user", "parent_tool_use_id": "toolu_1", "message": ["role": "user", "content": [["type": "text", "text": marker]]]],
+        ]
+        for event in events {
+            var tracker = TerminalTurnTracker()
+            _ = tracker.observe(event)
+            XCTAssertEqual(tracker.observe(["type": "result", "subtype": "success", "is_error": false, "result": "ok"]).outcome, .completed, "\(event)")
+        }
+    }
+
+    func testRealMarkerInBlockFormStillStops() {
+        var tracker = TerminalTurnTracker()
+        _ = tracker.observe(["type": "user", "parent_tool_use_id": NSNull(), "message": ["role": "user", "content": [["type": "text", "text": marker]]]])
+        XCTAssertEqual(tracker.observe(["type": "result", "subtype": "error_during_execution", "is_error": true]).outcome, .stopped)
+    }
 }

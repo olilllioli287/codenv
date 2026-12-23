@@ -1,12 +1,11 @@
 import AppKit
-import Darwin
 
 // 聊天輸入框送出前的金鑰攔截（所有引擎共用：輸入框是唯一入口，Claude、Codex、Copilot、agy、OpenCode、本機模型都經過這裡）。
 // 命中就不送出，跳卡片：存到金鑰管理（輸入框裡那段換成〔金鑰：NVIDIA，已存〕）／取消／仍要送出（再確認一次）。
 // 偵測樣式在 KeyVault.swift 的 KeyScan。
 
 enum KeyGuardDecision {
-    case save(service: String, label: String)    // service＝鑰匙圈 service 全名；label＝輸入框裡顯示的名字
+    case save(service: String, label: String, overwrite: Bool = false)    // service＝鑰匙圈 service 全名；label＝輸入框裡顯示的名字；overwrite＝使用者同意蓋掉舊的
     case sendAnyway
     case notAKey                                 // 「這段不是金鑰，以後別再攔」：記錄誤攔並加入精確字串白名單
     case cancel
@@ -36,12 +35,6 @@ enum KeyGuardUnscannedReason: String {
 struct KeyGuardUnscannedFile {
     let name: String
     let reason: KeyGuardUnscannedReason
-}
-
-enum KeyGuardFileScanResult {
-    case clean(truncated: Bool)
-    case hits(KeyGuardFileWarning, truncated: Bool)
-    case unscanned(KeyGuardUnscannedFile)
 }
 
 struct KeyGuardLearnedFeature: Identifiable {
@@ -333,14 +326,23 @@ enum KeyGuard {
                     service = KeyVault.customService(named: n); label = n
                 }
                 // 這個名字已經有金鑰了：問過才覆蓋（不同的名字可能轉成同一個項目名稱）
-                if KeyVault.status(service: service).exists {
+                let taken: Bool
+                do { taken = try KeyVault.exists(service: service) } catch {
+                    let c = NSAlert()
+                    c.messageText = L("金鑰沒有存進去")
+                    c.informativeText = error.localizedDescription
+                    c.runModal()
+                    continue        // 卡片留著，可以再按一次
+                }
+                if taken {
                     let c = NSAlert()
                     c.messageText = L("「\(label)」已經有一把金鑰了，要換成這一把嗎？")
-                    c.informativeText = L("舊的會被覆蓋，沒辦法還原。")
+                    let old = KeyVault.displayName(service: service)      // 不同的名字也可能轉成同一個項目：講清楚會蓋掉哪一把
+                    c.informativeText = (old.map { $0 == label ? "" : L("原本那把的名字是「\($0)」。") } ?? "") + L("舊的會被覆蓋，沒辦法還原。")
                     c.addButton(withTitle: L("取消")); c.addButton(withTitle: L("覆蓋"))
                     if c.runModal() != .alertSecondButtonReturn { continue }
                 }
-                return .save(service: service, label: label)
+                return .save(service: service, label: label, overwrite: taken)
             case .alertThirdButtonReturn:
                 if hit.low { return .sendAnyway }          // 低信心（JWT）：不用再確認第二次
                 return confirmSend() ? .sendAnyway : .cancel
@@ -363,11 +365,16 @@ enum KeyGuard {
         return a.runModal() == .alertSecondButtonReturn
     }
 
-    /// 附件警告：只在全部命中都是弱規則時提供「不是金鑰」；強規則需保留明確警告。
-    static func askFiles(_ warnings: [KeyGuardFileWarning], truncated: Bool = false) -> Bool {      // true＝仍要送出
+    static func quoteAlertText() -> (title: String, body: String) {
+        (L("引用的訊息裡有像 API 金鑰的內容"),
+         L("送出後，引用的內容會留在聊天紀錄並傳給模型。建議先移除這段引用，要用的金鑰改存到設定的「金鑰」分頁。"))
+    }
+
+    /// 引用警告：只在全部命中都是弱規則時提供「不是金鑰」；強規則需保留明確警告。
+    static func askFiles(_ warnings: [KeyGuardFileWarning]) -> Bool {      // true＝仍要送出
         let canLearn = warnings.flatMap(\.hits).allSatisfy(\.isLearnableWeak)
         if let test = testFileDecision {
-            testFileWarningObserver?(warnings, truncated)
+            testFileWarningObserver?(warnings, false)
             switch test() {
             case .cancel: return false
             case .sendAnyway: return confirmSend()
@@ -376,8 +383,7 @@ enum KeyGuard {
             }
         }
         let a = NSAlert()
-        a.messageText = L("附的檔案裡有像 API 金鑰的內容")
-        a.informativeText = L("檔案：") + warnings.map(\.name).joined(separator: "、") + (truncated ? L("\n（有的檔案超過 8 MB，只掃了前 8 MB。）") : "") + L("\n模型讀了檔案，金鑰就會留在聊天紀錄並傳給模型。建議先把金鑰從檔案拿掉，改存到設定的「金鑰」分頁。")
+        (a.messageText, a.informativeText) = quoteAlertText()
         a.addButton(withTitle: L("取消"))
         a.addButton(withTitle: L("仍要送出…"))
         if canLearn { a.addButton(withTitle: L("不是金鑰")) }
@@ -388,89 +394,4 @@ enum KeyGuard {
         default: return false
         }
     }
-
-    /// 附的檔案超過 8 MB：只檢查了前 8 MB，後面沒檢查。true＝仍要送出
-    static func askBigFiles(_ names: [String]) -> Bool {
-        if let t = testBigFileDecision { testBigFileObserver?(names); return t() }
-        let a = NSAlert()
-        a.messageText = L("這個檔案只檢查了前 8 MB")
-        a.informativeText = L("檔案：") + names.joined(separator: "、") + L("\n超過 8 MB 的部分沒有檢查有沒有 API 金鑰。要照樣送出嗎？")
-        a.addButton(withTitle: L("取消"))
-        a.addButton(withTitle: L("照樣送出"))
-        return a.runModal() == .alertSecondButtonReturn
-    }
-
-    /// 附件沒有檢查到內容時的專用確認；不能借用「只檢查前 8 MB」文案。
-    static func askUnscannedFiles(_ files: [KeyGuardUnscannedFile]) -> Bool {
-        if let test = testUnscannedDecision { testUnscannedObserver?(files); return test() }
-        let alert = NSAlert()
-        alert.messageText = L("這個附件沒有檢查金鑰")
-        alert.informativeText = L("檔案：") + files.map(\.name).joined(separator: "、")
-            + L("\n因為檔案無法安全讀取或不是一般檔案，沒有檢查裡面是否有 API 金鑰。要照樣送出嗎？")
-        alert.addButton(withTitle: L("取消"))
-        alert.addButton(withTitle: L("照樣送出"))
-        return alert.runModal() == .alertSecondButtonReturn
-    }
-
-    static let fileScanLimit = 8_000_000
-
-    /// 同步核心供舊入口與背景掃描共用。先以 lstat/open(O_NOFOLLOW) 檢查型態，特殊檔不會被開啟讀取。
-    static func scanFileCore(_ url: URL, using snapshot: KeyScan.StateSnapshot? = nil,
-                             learnedSuppressionCollector: ((String, String, Int) -> Void)? = nil) -> KeyGuardFileScanResult {
-        var before = stat()
-        let lstatResult = url.path.withCString { path in lstat(path, &before) }
-        guard lstatResult == 0 else {
-            return .unscanned(KeyGuardUnscannedFile(name: url.lastPathComponent, reason: .unavailable))
-        }
-        if before.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK) {
-            return .unscanned(KeyGuardUnscannedFile(name: url.lastPathComponent, reason: .symbolicLink))
-        }
-        guard before.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), before.st_size >= 0 else {
-            return .unscanned(KeyGuardUnscannedFile(name: url.lastPathComponent, reason: .notRegularFile))
-        }
-
-        let fd = url.path.withCString { path in open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }
-        guard fd >= 0 else {
-            return .unscanned(KeyGuardUnscannedFile(name: url.lastPathComponent, reason: .openFailed))
-        }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        defer { try? handle.close() }
-        var opened = stat()
-        guard fstat(fd, &opened) == 0, opened.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), opened.st_dev == before.st_dev,
-              opened.st_ino == before.st_ino, opened.st_size >= 0 else {
-            return .unscanned(KeyGuardUnscannedFile(name: url.lastPathComponent, reason: .changedWhileReading))
-        }
-        let truncated = opened.st_size > off_t(fileScanLimit)
-        let data: Data
-        do {
-            data = try handle.read(upToCount: fileScanLimit) ?? Data()
-        } catch {
-            return .unscanned(KeyGuardUnscannedFile(name: url.lastPathComponent, reason: .readFailed))
-        }
-        var afterRead = stat()
-        guard fstat(fd, &afterRead) == 0, afterRead.st_dev == opened.st_dev,
-              afterRead.st_ino == opened.st_ino, afterRead.st_size == opened.st_size else {
-            return .unscanned(KeyGuardUnscannedFile(name: url.lastPathComponent, reason: .changedWhileReading))
-        }
-        if data.isEmpty {
-            guard opened.st_size == 0 else {
-                return .unscanned(KeyGuardUnscannedFile(name: url.lastPathComponent, reason: .readFailed))
-            }
-            return .clean(truncated: false)
-        }
-        let source = String(decoding: data, as: UTF8.self)
-        let hits = KeyScan.scan(source, using: snapshot, learnedSuppressionCollector: learnedSuppressionCollector)
-        guard !hits.isEmpty else { return .clean(truncated: truncated) }
-        return .hits(KeyGuardFileWarning(name: url.lastPathComponent, source: source, hits: hits), truncated: truncated)
-    }
-
-    /// 相容舊同步入口：讀不到與乾淨仍回 nil；新背景流程必須直接檢查明確的 core 結果。
-    static func scanFile(_ url: URL) -> KeyGuardFileWarning? {
-        guard case .hits(let warning, _) = scanFileCore(url) else { return nil }
-        return warning
-    }
-
-    /// 相容既有呼叫點：檔案裡是否有仍需警告的命中。
-    static func fileIsOverScanLimit(_ url: URL) -> Bool { ((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) > 8_000_000 }
-    static func fileHasKey(_ url: URL) -> Bool { scanFile(url) != nil }
 }

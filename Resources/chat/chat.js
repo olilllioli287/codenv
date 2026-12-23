@@ -63,11 +63,19 @@
     ctxMain: null,
     bulk: false,          // wb.history 整批載入中
     batch: 0,             // wb.historyAppend 的批次編號
+    openGroups: new Set(),  // 已結束、但因為裡面還有工具在跑而沒收起的步驟組：這一輪結束時重新判斷
+    stray: new Map(),        // 找不到卡片的工具結果（卡片在更早、還沒載入的那頁）：補載到那張卡時再給它
+    hadBefore: null,         // 往上補載時：補載前就有的卡片
+    olderCtx: [],            // 往上補載時：收到較早步驟的子代理
+    agentGroups: new Set(),   // 連續的補卡合成的組（AgentGroup）
+    orphans: new Map(),   // parent_tool_use_id → 補的子代理卡（原本的 Agent 卡不在畫面上）
+    agentDesc: new Map(), // 子代理編號／它的 tool_use_id → 描述
+    agentTool: new Map(), // 子代理編號 → tool_use_id
     deferred: new Set(),  // 使用者正在看、現在收會讓畫面被拉動的組：等捲走或回到底部再收
   };
 
   // DOM 骨架（index.html 與 test.html 共用；這裡自己建，HTML 只要放 script 就好）
-  let root, log, queueBox, typing, bgLine, jumpBtn, lightbox;
+  let root, log, live, queueBox, typing, bgLine, jumpBtn, lightbox;
   const queued = new Map();   // uuid → 排隊中的使用者泡泡（Claude 還沒讀進去）
   const unconfirmed = new Map();   // 一輪結束時先移進對話、但 Claude 還沒回送讀進的（下一輪結束或回送才算確定）
   function buildSkeleton() {
@@ -75,13 +83,14 @@
     root.id = 'wb-root';
     root.innerHTML = '';
     log = root.appendChild(el('main', 'log'));
-    log.setAttribute('aria-live', 'polite');
     typing = root.appendChild(el('div', 'typing'));
     typing.hidden = true;
     typing.innerHTML = `<span class="typing-dots"><i></i><i></i><i></i></span><span class="typing-t">${L('Claude 正在處理')}</span><span class="typing-s"></span>`;
     bgLine = root.appendChild(el('div', 'bg-line'));   // 背景工作還在跑：一行較淡的字，跟「正在處理」不同時出現
     bgLine.hidden = true;
     queueBox = root.appendChild(el('div', 'queue-box'));   // 排隊中的訊息放在「正在處理」下面
+    live = document.body.appendChild(el('div', 'say'));   // 給 VoiceOver 念的，畫面上看不到
+    live.setAttribute('aria-live', 'polite');
     jumpBtn = document.body.appendChild(el('button', 'jump', L('↓ 最新')));
     jumpBtn.type = 'button';
     jumpBtn.hidden = true;
@@ -90,6 +99,168 @@
     lightbox.hidden = true;
     lightbox.addEventListener('click', () => { lightbox.hidden = true; lightbox.innerHTML = ''; });
     S.ctxMain = new Ctx(log, true);
+  }
+  // 即時播報：新回覆、要使用者處理的卡、提示與錯誤。不能把整個聊天設成播報區：
+  // 每變一個字系統就整區重掃一遍，兩千則的對話逐字輸出會慢好幾倍。
+  // 念完就拿掉，免得用 VoiceOver 瀏覽時在頁尾又讀到一次
+  function announce(text) {
+    if (S.bulk || S.historyMode) return;
+    text = clip(String(text || '').replace(/\s+/g, ' ').trim(), 1000);
+    if (!text) return;
+    const n = live.appendChild(el('div', '', text));
+    setTimeout(() => n.remove(), 10000);
+  }
+
+  // ───────────────────────── 很長的對話：舊訊息分段，離畫面遠的整段略過 ─────────────────────────
+  // 不分段的話，每多一個字都要把幾千則全部重新排版、重畫一遍。每 SEG 則包成一段（.seg），最後 TAIL 則維持原樣。
+  // 離畫面遠的段用 content-visibility: auto 略過，高度照上次量到的撐著；靠近畫面前先還原，
+  // 高度變了（視窗寬度、字級、工具結果更新過）就補捲動位置，眼前的內容不會跳
+  const SEG = 20, TAIL = 30, NEAR = 2500;
+  const ANCHORS = CSS.supports('overflow-anchor', 'auto');      // 新的系統自己會補捲動位置，再補就變兩次
+  const segs = new Set();
+  let unsettled = [], leftOver = false, packedAt = -1;
+  let keepAll = false;      // 開著 VoiceOver：全部留著，略過的段讀不到文字，搜尋和標題清單會漏掉
+  const segOf = (n) => { const g = n.closest('.seg'); return g && segs.has(g) ? g : null; };
+  // 對話裡的每一則，不管有沒有包進段裡
+  const logItems = () => [...log.children].flatMap((n) => (segs.has(n) ? [...n.children] : [n]));
+  // 照 near（在畫面附近）、held（選取範圍裡，略過的字複製不到）決定每段要不要略過。
+  // 一次量完再一起改：讀寫交錯的話，每段都要整頁重新排版一次
+  function segUpdate(list) {
+    const want = (g) => !!(keepAll || g._near || g._held);
+    // 還沒有尺寸、還沒量過的（unsettled）先不略過：現在量到的高度是假的，settle 會處理
+    const off = list.filter((g) => g._on && !want(g) && !unsettled.includes(g)), on = list.filter((g) => !g._on && want(g));
+    const heights = off.map((g) => g.getBoundingClientRect().height);
+    // 舊系統不會自己補捲動位置：記住畫面最上面那則，還原後它跑了多少就補多少
+    const ref = on.length && !ANCHORS && !S.following ? logItems()[firstBelow(logItems(), 0)] : null;
+    const y = ref ? ref.getBoundingClientRect().top : 0;
+    off.forEach((g, i) => segSkip(g, heights[i]));
+    for (const g of on) { g._on = true; g.classList.add('on'); }
+    if (!ref) return;
+    const d = ref.getBoundingClientRect().top - y;
+    if (Math.abs(d) > 0.5) shiftScroll(d);
+  }
+  function segSkip(g, h) {
+    g._on = false;
+    g.style.containIntrinsicHeight = h + 'px';
+    g.classList.remove('on');
+  }
+  // 要捲到或改到某一則之前：它和附近的段先還原，不然捲過去之後上面的高度才變，位置會偏
+  function showAround(n) {
+    const at = segOf(n) || n, near = [];
+    for (const next of ['previousElementSibling', 'nextElementSibling']) {
+      let h = 0;
+      for (let k = at; k && h < NEAR + window.innerHeight; k = k[next]) {
+        if (segs.has(k) && !k._on) near.push(k);
+        if (k !== at) h += k.getBoundingClientRect().height;
+      }
+    }
+    for (const g of near) {
+      g._near = true;
+      segWatch.unobserve(g);      // 重新看一次在不在附近，不在的之後會再略過
+      segWatch.observe(g);
+    }
+    segUpdate(near);
+  }
+  const segWatch = new IntersectionObserver((entries) => {
+    const list = entries.filter((e) => segs.has(e.target));
+    for (const e of list) e.target._near = e.isIntersecting;
+    segUpdate([...new Set(list.map((e) => e.target))]);
+  }, { rootMargin: NEAR + 'px 0px' });
+  // 正在選取或有焦點的不能搬動（會消失）
+  const selected = () => { const s = getSelection(); return s && !s.isCollapsed && s.rangeCount ? s.getRangeAt(0) : null; };
+  const inUse = () => { const range = selected(), focus = document.activeElement; return (n) => (range && range.intersectsNode(n)) || n.contains(focus); };
+  document.addEventListener('selectionchange', () => {
+    const range = selected();
+    for (const g of segs) g._held = !!range && range.intersectsNode(g);
+    segUpdate([...segs]);
+    if (leftOver) setTimeout(packNew, 0, true);
+  });
+  document.addEventListener('focusout', () => { if (leftOver) setTimeout(packNew, 0, true); });
+  // 包成段。還沒排版的節點先包再量最快；已經在畫面上的搬動要重新排版，一次別搬太多
+  function wrap(items) {
+    const busy = inUse(), made = [];
+    for (let i = 0; i < items.length; i += SEG) {
+      const part = items.slice(i, i + SEG);
+      if (part.some(busy)) { leftOver = true; continue; }      // 放開之後再包
+      const g = el('div', 'seg on');
+      g._on = true;
+      part[0].before(g);
+      g.append(...part);
+      segs.add(g);
+      made.push(g);
+    }
+    return made;
+  }
+  // 記住實際高度，離畫面遠的開始略過。網頁還沒有尺寸（在背景建的）量到的是假的：等有尺寸再做
+  function settle(made) {
+    unsettled.push(...made);
+    if (!unsettled.length || !log.clientWidth || !window.innerHeight) return;
+    const list = unsettled.splice(0).filter((g) => segs.has(g));
+    const rects = list.map((g) => g.getBoundingClientRect());
+    list.forEach((g, i) => {
+      g._near = rects[i].bottom > -NEAR && rects[i].top < window.innerHeight + NEAR;
+      segWatch.observe(g);
+    });
+    segUpdate(list);
+  }
+  // 沒包的：最後面留 TAIL 則、湊滿一段才包；夾在段中間的是上次有焦點或選取而跳過的，放開了就補
+  function pack() {
+    leftOver = false;
+    const made = [];
+    let run = [];
+    for (const n of [...log.children]) {
+      if (!segs.has(n) && !n.matches('.more-top')) { run.push(n); continue; }
+      made.push(...wrap(run));
+      run = [];
+    }
+    made.push(...wrap(run.slice(0, Math.max(0, Math.floor((run.length - TAIL) / SEG) * SEG))));
+    packedAt = log.childElementCount;
+    if (S.following) stick();
+    settle(made);
+  }
+  // 新訊息一直來：則數變了（逐字輸出時不變）或跳過的放開了，才看要不要包。使用者往上捲在看的時候不動
+  function packNew(freed) {
+    if (S.following && !S.pointerDown && (freed || log.childElementCount !== packedAt)) pack();
+  }
+  // 裡面的搬到別處後剩下的空殼
+  function dropEmptySegs() {
+    for (const g of [...segs]) if (!g.childElementCount) { segs.delete(g); segWatch.unobserve(g); g.remove(); }
+  }
+  function shiftScroll(d) {
+    const s = sc();
+    s.scrollTop += d;
+    if (S.holdUnfollow) S.holdUnfollow.scrollTop += d;
+    if (S.pinnedActive) S.pinnedActive.scrollTop += d;
+    S.lastScrollTop = s.scrollTop;
+  }
+
+  // 上面要加很多東西時，眼前的內容不動：記住畫面上的幾樣東西（最裡面那層，外層和摘要列底下可能會接上別的），
+  // 改完看還在的那個跑了多少就補多少；系統自己補過也沒關係，量的是最後的差。回傳捲動位置改了多少
+  function holdPlace() {
+    const s = sc(), top = s.scrollTop, height = s.scrollHeight, seen = new Map();
+    for (let y = 1; y < window.innerHeight && seen.size < 8; y += 24) {
+      for (const x of [0.25, 0.5, 0.75]) {
+        const n = document.elementFromPoint(window.innerWidth * x, y);
+        if (n && n !== log && log.contains(n) && !n.closest('.more-top, .grp-h') && !n.querySelector('.tool, .md, .think')) seen.set(n, n.getBoundingClientRect().top);
+      }
+    }
+    return () => {
+      if (S.following && !S.jumping && !userScrolled()) stick();
+      else {
+        const n = [...seen.keys()].find((k) => k.getClientRects().length);
+        s.scrollTop += n ? n.getBoundingClientRect().top - seen.get(n) : s.scrollHeight - height;
+      }
+      return s.scrollTop - top;
+    };
+  }
+  // 節點換位置時，系統會丟掉裡面的反白和鍵盤焦點：搬完放回去
+  function holdUse() {
+    const sel = getSelection(), focus = document.activeElement;
+    const was = sel && sel.rangeCount ? [sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset] : null;
+    return () => {
+      if (focus && focus.isConnected && focus !== document.activeElement) focus.focus({ preventScroll: true });
+      if (was && was[0].isConnected && was[2].isConnected && (sel.anchorNode !== was[0] || sel.anchorOffset !== was[1] || sel.focusNode !== was[2] || sel.focusOffset !== was[3])) sel.setBaseAndExtent(...was);
+    };
   }
 
   // ───────────────────────── 捲動：跟到底／使用者往上捲就停 ─────────────────────────
@@ -192,8 +363,14 @@
     }, { passive: true });
     window.addEventListener('touchmove', () => userUp('觸控'), { passive: true });
     window.addEventListener('mousedown', () => { S.pointerDown = true; }, { passive: true, capture: true });
-    window.addEventListener('mouseup', () => { S.pointerDown = false; }, { passive: true, capture: true });
-    window.addEventListener('mousemove', (e) => { if (!e.buttons) S.pointerDown = false; }, { passive: true });   // 在視窗外放開的
+    // 按著時不搬動訊息；這段時間漏包的，放開後補（排在點擊事件之後）
+    const released = () => {
+      if (!S.pointerDown) return;
+      S.pointerDown = false;
+      if (leftOver || log.childElementCount !== packedAt) setTimeout(packNew, 0, leftOver);
+    };
+    window.addEventListener('mouseup', released, { passive: true, capture: true });
+    window.addEventListener('mousemove', (e) => { if (!e.buttons) released(); }, { passive: true });   // 在視窗外放開的
     window.addEventListener('keydown', (e) => {
       // ⌘ ↑／⌘ ↓：跳到對話最上面／最下面（焦點在對話區時；輸入框裡的由 App 處理）
       const t = e.target;
@@ -287,11 +464,11 @@
     };
     window.__codenvEditingSnapshot = editingState;
     reportEditing(true);
-    const ro = new ResizeObserver(() => { stick(); updateJump(); });
+    const ro = new ResizeObserver(() => { settle([]); stick(); updateJump(); });
     ro.observe(log);
     ro.observe(typing);
     ro.observe(queueBox);
-    window.addEventListener('resize', () => stick());
+    window.addEventListener('resize', () => { stick(); settle([]); });      // 只有高度變時 ro 不會叫：還沒量過的段在這裡補
   }
 
   // ───────────────────────── 路徑顯示 ─────────────────────────
@@ -386,8 +563,279 @@
     if (href.startsWith('~/')) { try { return decodeURI(href); } catch (_) { return href; } }
     return null;
   }
+  const isPdfPath = (p) => /\.pdf$/i.test(String(p || ''));
+  /// 在原 localImgPath 行為上加一層 PDF 頁碼後綴解析：
+  /// 只剝掉結尾的 #page=正整數 或 ?page=正整數（正整數不帶前導零）；同時有 ?page 與 #page 時以 #page 為準。
+  /// 非法或重複的 page 參數不視為頁碼後綴，整串視為路徑的一部分；一般圖片（非 PDF）與 file:///~/ 行為與原 localImgPath 完全相同。
+  function parseLocalImgHref(href) {
+    if (!href) return null;
+    if (/^file:/i.test(href)) {
+      let u, rawPath;
+      try {
+        u = new URL(href);
+        rawPath = decodeURIComponent(u.pathname);
+      } catch (_) { return null; }
+      if (!rawPath) return null;
+      if (!isPdfPath(rawPath)) return { path: rawPath, isPdf: false, page: 1 };
+      let queryPage = null, hashPage = null;
+      if (u.search) {
+        const qm = u.search.match(/^\?page=([1-9]\d*)$/);
+        const n = qm ? Number(qm[1]) : NaN;
+        if (!Number.isSafeInteger(n)) return { path: rawPath + u.search + u.hash, isPdf: false, page: 1 };
+        queryPage = n;
+      }
+      if (u.hash) {
+        const hm = u.hash.match(/^#page=([1-9]\d*)$/);
+        const n = hm ? Number(hm[1]) : NaN;
+        if (!Number.isSafeInteger(n)) return { path: rawPath + u.search + u.hash, isPdf: false, page: 1 };
+        hashPage = n;
+      }
+      // 同時有 ?page 與 #page 時以 #page 為準
+      return { path: rawPath, isPdf: true, page: hashPage || queryPage || 1 };
+    }
+    if ((href.startsWith('/') && !href.startsWith('//')) || href.startsWith('~/')) {
+      let base = href;
+      let hashPage = null, queryPage = null;
+      const hm = base.match(/#page=([1-9]\d*)$/);
+      if (hm) {
+        const n = Number(hm[1]);
+        if (Number.isSafeInteger(n)) { hashPage = n; base = base.slice(0, hm.index); }
+      }
+      const qm = base.match(/\?page=([1-9]\d*)$/);
+      if (qm) {
+        const n = Number(qm[1]);
+        if (Number.isSafeInteger(n)) { queryPage = n; base = base.slice(0, qm.index); }
+      }
+      const pdfPath = localImgPath(base);
+      if (pdfPath && isPdfPath(pdfPath)) {
+        // 同時有 ?page 與 #page 時以 #page 為準
+        return { path: pdfPath, isPdf: true, page: hashPage || queryPage || 1 };
+      }
+      const imgPath = localImgPath(href);
+      return imgPath ? { path: imgPath, isPdf: false, page: 1 } : null;
+    }
+    return null;
+  }
+  const pdfFileName = (p) => {
+    const s = String(p || '').replace(/\/+$/, '');
+    const i = s.lastIndexOf('/');
+    return i >= 0 ? s.slice(i + 1) : s;
+  };
   /// 每一段分開做百分比編碼（中文、空格、#、? 都不會弄壞網址）；~ 開頭留給 App 換成家目錄
   const localImgURL = (p) => 'codenv-img://local/' + p.replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/');
+  const localPdfURL = (p, page, rev) => `${localImgURL(p)}?page=${page}&v=${rev}`;     // v：同 imgRev，檔案換過內容時新訊息才會重讀
+  function renderPdfCardHtml(p, alt, initPage) {
+    const name = pdfFileName(p);
+    const label = alt || name;
+    const page = initPage >= 1 ? initPage : 1;
+    return `<span class="md-pdf" data-path="${esc(p)}" data-alt="${esc(alt || '')}" data-init-page="${page}">`
+      + `<span class="md-pdf-stage">`
+      + `<img class="md-pdf-img" alt="${esc(label)}" title="${esc(L('開啟 PDF'))}" loading="lazy" draggable="false">`
+      + `<span class="md-pdf-error" hidden></span>`
+      + `</span>`
+      + `<span class="md-pdf-bar">`
+      + `<span class="md-pdf-name" title="${esc(p)}">${esc(name)}</span>`
+      + `<span class="md-pdf-ctrl">`
+      + `<button class="md-pdf-btn md-pdf-prev" type="button" aria-label="${esc(L('上一頁'))}"${page <= 1 ? ' disabled' : ''}>${esc(L('上一頁'))}</button>`
+      + `<span class="md-pdf-page">${esc(L`第 ${page} 頁`)}</span>`
+      + `<button class="md-pdf-btn md-pdf-next" type="button" aria-label="${esc(L('下一頁'))}">${esc(L('下一頁'))}</button>`
+      + `</span>`
+      + `</span>`
+      + `</span>`;
+  }
+  // 每個訊息區塊（.md）各自保存 PDF 翻頁狀態（鍵＝同一訊息內序號＋起始頁＋路徑），避免串流重繪洗回第 1 頁
+  const pdfStateByContainer = new WeakMap();
+  function mountPdfCard(card, key, stateMap, rev) {
+    const path = card.dataset.path || '';
+    const alt = card.dataset.alt || '';
+    const name = pdfFileName(path);
+    const initPage = Math.max(1, parseInt(card.dataset.initPage, 10) || 1);
+    const stage = card.querySelector('.md-pdf-stage');
+    let img = card.querySelector('.md-pdf-img');
+    const errEl = card.querySelector('.md-pdf-error');
+    const ctrl = card.querySelector('.md-pdf-ctrl');
+    const prevBtn = card.querySelector('.md-pdf-prev');
+    const nextBtn = card.querySelector('.md-pdf-next');
+    const pageEl = card.querySelector('.md-pdf-page');
+
+    let state = stateMap.get(key);
+    if (!state) {
+      state = { page: initPage, maxPage: null, reqSeq: 0, probeSeq: 0, loaded: false, failed: false, switching: false };
+      stateMap.set(key, state);
+    }
+    let pageVerified = false;
+
+    function syncUI() {
+      if (pageEl) pageEl.textContent = L`第 ${state.page} 頁`;
+      const atFirst = state.page <= 1;
+      const atLast = state.maxPage != null && state.page >= state.maxPage;
+      const singlePage = atFirst && atLast;
+      if (prevBtn) prevBtn.disabled = atFirst;
+      if (nextBtn) nextBtn.disabled = atLast;
+      card.classList.toggle('is-loaded', !!state.loaded && !state.failed);
+      card.classList.toggle('is-switching', !!state.switching);
+      card.classList.toggle('is-error', !!state.failed);
+      if (ctrl) ctrl.hidden = !!state.failed || singlePage;
+    }
+
+    function showError() {
+      state.failed = true;
+      state.loaded = false;
+      state.switching = false;
+      state.probeSeq++;
+      if (errEl) {
+        errEl.textContent = '';
+        errEl.append('📄 ' + (alt || name) + L('（載不到：'));
+        errEl.appendChild(pathEl(path));
+        errEl.append(L('）'));
+        errEl.hidden = false;
+      }
+      if (img) img.hidden = true;
+      syncUI();
+    }
+
+    // 每頁載入成功後預先探測下一頁（page+1）：404 → 標記末頁並停用下一頁；若同時為第 1 頁則隱藏整個控制列（單頁 PDF）。
+    // 探測成功不改變畫面（可預熱 Swift 端快取）；序號防過期結果套到別頁。
+    function probeNext(forPage) {
+      if (state.failed) return;
+      const pSeq = ++state.probeSeq;
+      const probe = new Image();
+      probe.addEventListener('load', () => {
+        if (!card.isConnected || pSeq !== state.probeSeq || state.page !== forPage) return;
+        if (state.maxPage != null && state.maxPage <= forPage) {
+          state.maxPage = null;
+          syncUI();
+        }
+      });
+      probe.addEventListener('error', () => {
+        if (!card.isConnected || pSeq !== state.probeSeq || state.page !== forPage) return;
+        state.maxPage = forPage;
+        syncUI();
+      });
+      probe.src = localPdfURL(path, forPage + 1, rev);
+    }
+
+    function goToPage(target) {
+      if (!pageVerified || state.failed || state.switching) return;
+      target = Math.max(1, target);
+      if (state.maxPage != null && target > state.maxPage) return;
+      if (target === state.page) return;
+      const seq = ++state.reqSeq;
+      state.probeSeq++;
+      state.switching = true;
+      syncUI();
+      const nextImg = new Image();
+      nextImg.className = 'md-pdf-img';
+      nextImg.alt = alt || name;
+      nextImg.title = L('開啟 PDF');
+      nextImg.draggable = false;
+      nextImg.addEventListener('load', () => {
+        if (!card.isConnected || seq !== state.reqSeq) return;
+        state.page = target;
+        state.loaded = true;
+        state.failed = false;
+        state.switching = false;
+        if (state.maxPage != null && target > state.maxPage) state.maxPage = null;
+        if (img && img.parentNode) img.replaceWith(nextImg);
+        else if (stage) stage.insertBefore(nextImg, errEl || null);
+        img = nextImg;
+        syncUI();
+        probeNext(state.page);
+      });
+      nextImg.addEventListener('error', () => {
+        if (!card.isConnected || seq !== state.reqSeq) return;
+        state.switching = false;
+        if (target === state.page + 1) state.maxPage = state.page;
+        syncUI();
+        if (state.maxPage == null) probeNext(state.page);
+      });
+      nextImg.src = localPdfURL(path, target, rev);
+    }
+
+    if (ctrl) {
+      ctrl.addEventListener('click', (e) => { e.stopPropagation(); });
+    }
+    if (prevBtn) {
+      prevBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!pageVerified || state.failed || state.switching || state.page <= 1) return;
+        goToPage(state.page - 1);
+      });
+    }
+    if (nextBtn) {
+      nextBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!pageVerified || state.failed || state.switching) return;
+        if (state.maxPage != null && state.page >= state.maxPage) return;
+        goToPage(state.page + 1);
+      });
+    }
+
+    // 首次掛載或串流重繪重掛皆重新驗證目前頁：失敗即顯示「載不到」並隱藏控制列
+    state.failed = false;
+    const initSeq = ++state.reqSeq;
+    state.probeSeq++;
+    state.switching = false;
+    syncUI();
+
+    let initHandled = false;
+    const onInitLoad = () => {
+      if (initHandled || !card.isConnected || !img.isConnected || initSeq !== state.reqSeq) return;
+      initHandled = true;
+      pageVerified = true;
+      state.loaded = true;
+      state.failed = false;
+      syncUI();
+      probeNext(state.page);
+    };
+    const onInitError = () => {
+      if (initHandled || !card.isConnected || initSeq !== state.reqSeq) return;
+      initHandled = true;
+      showError();
+    };
+    img.addEventListener('load', onInitLoad);
+    img.addEventListener('error', onInitError);
+    img.src = localPdfURL(path, state.page, rev);
+    if (img.complete && img.naturalWidth > 0) onInitLoad();
+  }
+  function initPdfCards(node) {
+    const scope = node.closest ? (node.closest('.md') || node) : node;
+    const cards = node.classList && node.classList.contains('md-pdf')
+      ? [node]
+      : [...node.querySelectorAll('.md-pdf')];
+    let stateMap = pdfStateByContainer.get(scope);
+    if (!cards.length) {
+      if (stateMap && !scope.querySelector('.md-pdf')) stateMap.clear();
+      return;
+    }
+    if (!stateMap) { stateMap = new Map(); pdfStateByContainer.set(scope, stateMap); }
+    const allInScope = [...scope.querySelectorAll('.md-pdf')];
+    const cardKey = (card, idx) => {
+      const initPage = Math.max(1, parseInt(card.dataset.initPage, 10) || 1);
+      return `${idx}|${initPage}|${card.dataset.path || ''}`;
+    };
+    const activeKeys = new Set(allInScope.map((card, idx) => cardKey(card, idx)));
+    for (const k of stateMap.keys()) {
+      if (!activeKeys.has(k)) stateMap.delete(k);
+    }
+    for (const card of cards) {
+      if (card._pdfInit) continue;
+      card._pdfInit = true;
+      const idx = allInScope.indexOf(card);
+      mountPdfCard(card, cardKey(card, idx), stateMap, scope._imgRev || imgRev);
+    }
+  }
+  // 圖載完才決定要不要框邊（chat.css 的 .md-img.edge）：長邊也不到 48 的是小圖示，框起來像按鈕；載不到的也不留框
+  document.addEventListener('load', (e) => {
+    const img = e.target;
+    if (img instanceof HTMLImageElement && img.classList.contains('md-img')) edgeImage(img);
+  }, true);
+  function edgeImage(img) {
+    const side = Math.max(img.naturalWidth, img.naturalHeight);      // 沒寫大小的 SVG 可能是 0，照一般的圖框
+    img.classList.toggle('edge', side === 0 || side >= 48);
+  }
   // 本機圖片載不到（不存在、不是圖片）：換成「🖼 說明 + 路徑」，不要出現破圖問號
   document.addEventListener('error', (e) => {
     const img = e.target;
@@ -425,9 +873,10 @@
         }
         if (/^data:/i.test(href)) return `<img class="md-img" src="${esc(href)}" alt="${esc(text || '')}" loading="lazy">`;
         // 本機路徑（/…、~/…、file://…）：網頁只能讀 chat 資料夾，改走 codenv-img://（LocalImages.swift 讀檔，只回圖片）
-        const p = localImgPath(href);
-        if (!p) return esc(text || '');
-        return `<img class="md-img" src="${esc(localImgURL(p))}" alt="${esc(text || '')}" data-path="${esc(p)}" loading="lazy">`;
+        const parsed = parseLocalImgHref(href);
+        if (!parsed) return esc(text || '');
+        if (parsed.isPdf) return renderPdfCardHtml(parsed.path, text || '', parsed.page);
+        return `<img class="md-img" src="${esc(localImgURL(parsed.path) + '?v=' + imgRev)}" alt="${esc(text || '')}" data-path="${esc(parsed.path)}" loading="lazy">`;
       },
       table(token) {
         // 外面包一層可以左右捲的框
@@ -505,14 +954,17 @@
       if (looksLikePath(t)) markCodePath(c, t);
       else if (looksAbsPath(t) || looksRelPath(t)) askPath('e:' + (looksAbsPath(t) ? '' : S.cwd) + '|' + t, { path: t }, (hit) => { if (hit) markCodePath(c, t); });
     }
-    // 沒包反引號的完整路徑（不碰程式碼、連結、已經是路徑的地方）
+    // 沒包反引號的完整路徑（不碰程式碼、連結、已經是路徑的地方、PDF 預覽卡）
     const tw = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, {
-      acceptNode: (n) => !/[~/]/.test(n.nodeValue) || n.parentElement.closest('code, pre, a, .path, .path-wait, kbd')
+      acceptNode: (n) => !/[~/]/.test(n.nodeValue) || n.parentElement.closest('code, pre, a, .path, .path-wait, kbd, .md-pdf')
         ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
     });
     const texts = [];
     while (tw.nextNode()) texts.push(tw.currentNode);
     texts.forEach(linkBareText);
+    // 逐字輸出時同一段一直重畫，圖是重新建的：已經載過的當場就框，等 load 事件會先畫出一格沒有框的
+    for (const img of node.querySelectorAll('img.md-img')) if (img.complete && img.naturalWidth) edgeImage(img);
+    initPdfCards(node);
   }
 
   function renderMarkdownHtml(src, hlMode) {
@@ -524,7 +976,26 @@
       return math.restore(md.parse(protectedMath.text), protectedMath.items);
     } catch (e) { return `<p>${esc(src)}</p>`; } finally { md._hl = 'sync'; }
   }
+  // 一般文字，只把數學式畫出來（選擇題用）：其他符號照原樣，不當 Markdown
+  function setMathText(node, text) {
+    text = String(text ?? '');
+    try {
+      const { text: safe, items } = window.wbMath.protect(text);
+      if (items.length) {
+        node.innerHTML = window.wbMath.restore(esc(safe), items);
+        node.setAttribute('role', 'text');      // 數學式的圖形對 VoiceOver 是藏起來的：念原文
+        node.setAttribute('aria-label', text);
+        return;
+      }
+    } catch (_) {}
+    node.textContent = text;
+  }
+  // 同一頁裡網址相同的圖，WebKit 直接重用記憶體裡那張（不再問 App，no-store 也沒用）：檔案換過內容仍顯示舊圖。
+  // 所以每則訊息的圖片網址帶自己的編號：新訊息一定重讀檔；同一則重畫（逐字出現）、捲來捲去都不重讀
+  let imgRev = 0, imgSeq = 0;
+  function useImgRev(container) { imgRev = container._imgRev || (container._imgRev = ++imgSeq); }
   function setMarkdown(container, src, hlMode = 'sync') {
+    useImgRev(container);
     container.innerHTML = renderMarkdownHtml(src, hlMode);
     decorate(container);
   }
@@ -540,11 +1011,16 @@
       this.replyTime = null;
       this.turnTime = null;
       this.onStep = null;      // 子代理：有新工具時通知 Task 卡片
+      this.owner = null;       // 子代理：這是哪張卡片的步驟區
+      this.older = null;       // 往上補載中：這裡先收較早的內容，收完整批插到最前面
     }
+    // 目前這一則還在容器裡就回傳它。看容器、不看有沒有掛上畫面：往上補載時整頁先排在暫存區
+    here() { return this.turn && this.container.contains(this.turn) ? this.turn : null; }
     getTurn() {
       if (!this.main) return this.container;
-      if (!this.turn || !this.turn.isConnected) {
+      if (!this.here()) {
         this.turn = el('section', 'turn assistant');
+        this.turn._past = S.historyMode;      // 從紀錄畫出來的，不是即時長出來的
         this.turn.dataset.qid = this.quoteID || '';
         if (this.turnTime) this.turn.dataset.time = this.turnTime;
         this.container.appendChild(this.turn);
@@ -576,12 +1052,239 @@
       return m;
     }
   }
+  // 補載前就有的子代理卡又收到較早的步驟：先畫到旁邊，finishOlder 再整批插到現有步驟前面（順序才是由舊到新）
+  function beginOlder(card) {
+    const ctx = card.sub;
+    if (ctx.older) return;
+    ctx.older = { box: el('div'), last: null, card };
+    ctx.container = ctx.older.box;
+    S.olderCtx.push(ctx);
+  }
+  // 頁是照筆數切的，常切在一則回覆中間：older（舊頁最後一則）和 turn（原本最上面那則）中間沒有別的東西，其實是同一則。
+  // 留下 turn（可能還在長），把 older 的內容接到它前面；open＝older 結尾還沒結束的步驟組
+  function joinTurn(older, open, turn) {
+    const kids = [...turn.children], first = kids.find((n) => !n.matches('.agents')), next = first && first._grp;
+    if (open && next) {
+      // 使用者正在看的這組留在原地，只搬它旁邊的
+      const old = [...older.childNodes], at = old.indexOf(open.el);
+      next.el.after(...old.slice(at + 1), ...kids.slice(0, kids.indexOf(first)));
+      next.takeBefore(open);
+      // 兩頁各有一組補的子代理卡，現在相鄰了：也併成一組
+      for (let a; (a = next.el.nextElementSibling) && a._agents && a.nextElementSibling && a.nextElementSibling._agents;) a.nextElementSibling._agents.takeBefore(a._agents);
+    }
+    for (const n of older.querySelectorAll('.md')) if (n._tb && n._tb.turn === older) n._tb.turn = turn;
+    turn.prepend(...older.childNodes);
+    older.remove();
+    if (!turn.dataset.time && older.dataset.time) turn.dataset.time = older.dataset.time;
+    // 識別照一次載入時的：用第一筆的。已經被引用的不換，不然引用會對不到
+    const was = turn.dataset.qid, id = older.dataset.qid;
+    turn._ids = [...(turn._ids || []), was, id];      // 送出去的訊息記的可能是其中任何一個
+    if (id && !selectedQuotes.has(was)) {
+      if (S.pinnedActive && S.pinnedActive.id === turn.dataset.tlid) S.pinnedActive.id = id;
+      turn.dataset.qid = id;
+      delete turn.dataset.tlid;
+    }
+    invalidateTimelineTurn(turn);
+    if (turn !== S.ctxMain.turn) addTurnCopy(turn, turn.dataset.time);
+  }
+  function finishOlder() {
+    for (const ctx of S.olderCtx.splice(0)) {
+      const { box, last, card } = ctx.older;
+      ctx.older = null;
+      ctx.container = card.subEl;
+      if (!card.lastStep) card.lastStep = last;
+      keepAnchor(card.el, () => card.subEl.prepend(...box.childNodes));
+      card.refreshHead();
+    }
+  }
   function ctxFor(o) {
     const pid = o && o.parent_tool_use_id;
     if (!pid) return S.ctxMain;
-    const card = S.tools.get(pid);
-    if (card && card.sub) return card.sub;
-    return S.ctxMain;
+    const own = S.tools.get(pid);
+    const card = own && own.sub ? own : orphanCard(pid, o);
+    if (S.hadBefore && S.hadBefore.has(card)) beginOlder(card);
+    // 結束後又被續用（SendMessage）：重新開始轉；只認它自己的輸出，工具結果可能是結束後才到的
+    if (card.bg && card.state !== 'running' && !S.historyMode && (o.type === 'assistant' || o.type === 'stream_event')) { card.setState('running'); card.refreshHead(); }
+    return card.sub;
+  }
+
+  // ───────────────────────── 找不到父卡片的子代理 ─────────────────────────
+  // 對話壓縮、重開或只載入最近一段之後，原本的 Agent 卡不在畫面上，背景子代理卻還在跑（或被 SendMessage 續用）：
+  // 替它補一張收著的卡，步驟都進那張，不混進主聊天。不放進步驟組，所以也不影響主聊天的收合。
+  function orphanTitle(pid, o) {
+    const sent = S.tools.get(pid);
+    return S.agentDesc.get(pid) || (sent && sent.input && S.agentDesc.get(sent.input.to || sent.input.recipient)) || (o && (o.task_description || o.agent_description)) || '';
+  }
+  // 大括號「{」：上下兩端和中間的彎角大小固定，只有兩段直線跟著整組的高度伸縮（chat.css），線一樣粗
+  function brace() {
+    const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg');
+    const add = (to, tag, a) => { const n = to.appendChild(document.createElementNS(NS, tag)); for (const k in a) n.setAttribute(k, a[k]); return n; };
+    svg.setAttribute('class', 'brace');
+    svg.setAttribute('aria-hidden', 'true');
+    add(svg, 'path', { d: 'M11 .75 Q5.75 .75 5.75 7' });
+    add(svg, 'rect', { class: 'up', x: 5, y: 7, width: 1.5 });
+    add(add(svg, 'svg', { y: '50%', overflow: 'visible' }), 'path', { d: 'M5.75 -6 Q5.75 0 .75 0 Q5.75 0 5.75 6' });
+    add(svg, 'rect', { class: 'down', x: 5, width: 1.5 });
+    add(add(svg, 'svg', { y: '100%', overflow: 'visible' }), 'path', { d: 'M5.75 -7 Q5.75 -.75 11 -.75' });
+    return svg;
+  }
+  // 連續的補卡放同一組：兩張以上左邊畫一個大括號、每張壓成一列，整組約兩張卡的高度；只有一張時跟原本一樣。
+  // 五張以上先放四列（等你的、執行中的在前），其餘收成「還有 N 個」；等你的和你自己點開的一定看得到
+  class AgentGroup {
+    constructor(host) {
+      this.cards = [];
+      this.all = false;
+      this.el = host.appendChild(el('div', 'agents'));
+      this.el._agents = this;
+      this.el._past = S.historyMode;
+      this.el.appendChild(brace());
+      this.moreEl = this.el.appendChild(el('button', 'agents-more'));
+      this.moreEl.type = 'button';
+      this.moreEl.hidden = true;
+      this.moreEl.addEventListener('click', () => { this.all = !this.all; this.refresh(); });
+      S.agentGroups.add(this);
+    }
+    add(card) { this.el.insertBefore(card.el, this.moreEl); this.cards.push(card); card.agents = this; this.refresh(); }
+    remove(card) {
+      this.cards = this.cards.filter((c) => c !== card);
+      card.agents = null;
+      card.el.remove();
+      if (this.cards.length) this.refresh(); else { S.agentGroups.delete(this); this.el.remove(); dropEmptySegs(); }
+    }
+    // 往上補載後，前一頁結尾的組接在這組前面：併成一組
+    takeBefore(older) {
+      for (const c of older.cards) { this.el.insertBefore(c.el, this.cards[0].el); c.agents = this; }
+      this.cards = [...older.cards, ...this.cards];
+      this.all = this.all || older.all;
+      S.agentGroups.delete(older);
+      older.el.remove();
+      this.refresh();
+    }
+    refresh() {
+      const many = this.cards.length > 1, over = this.cards.length > 4;
+      for (const c of this.cards) {
+        const needs = many ? waitingFor(c) : '';
+        if (c.needs !== needs) { c.needs = needs; c.el.classList.toggle('needs', !!needs); c.refreshHead(); }
+      }
+      const rank = (c) => c.needs ? 0 : { running: 1, error: 2, denied: 2, stopped: 3 }[c.state] || 4;
+      const order = over ? [...this.cards].sort((a, b) => rank(a) - rank(b)) : this.cards;   // sort 是穩定的：同一類照出現順序
+      const shown = new Set(order.filter((c, i) => !over || this.all || i < 4 || c.needs || c.open));
+      const hidden = this.cards.length - shown.size;
+      const sig = [many, over, this.all, hidden, ...order.map((c) => c.id + (shown.has(c) ? '+' : '-'))].join();
+      if (sig === this.sig) return;
+      this.sig = sig;
+      keepAnchor(this.el, () => {
+        this.el.classList.toggle('many', many);
+        this.el.classList.toggle('over', over);
+        order.forEach((c, i) => { c.el.style.order = over ? i : ''; c.el.classList.toggle('folded', !shown.has(c)); });
+        this.moreEl.hidden = !over || !(hidden || this.all);
+        this.moreEl.textContent = this.all ? L('收起') : L`還有 ${hidden} 個`;
+        this.moreEl.setAttribute('aria-expanded', String(this.all));
+      });
+      alignBgLine();
+    }
+  }
+  // 這張卡（或它底下的子代理）有沒有在等使用者：有就回要顯示的字
+  function waitingFor(card) {
+    for (const p of S.perms.values()) {
+      if (!p.pending) continue;
+      for (let ctx = p.ctx; ctx; ctx = ctx.owner && ctx.owner.ctx) if (ctx === card.sub) return p instanceof AskCard ? L('等你回覆') : L('等你允許');
+    }
+    return '';
+  }
+  function refreshAgentGroups() { for (const g of S.agentGroups) g.refresh(); alignBgLine(); }
+  // 等你處理的卡片、除了它們沒有別的內容的輪次或整段
+  const blank = (n) => n.matches('.perm.pending, .ask.pending') || ((n.matches('.turn.assistant') || segs.has(n)) && [...n.children].every(blank));
+  // 容器最後面（edge＝'last'）或最前面（'first'）是不是一組補卡：空的輪次、等你處理完就會消失的卡片不算隔開
+  function agentGroupAt(box, edge) {
+    const next = edge === 'last' ? 'previousElementSibling' : 'nextElementSibling';
+    for (let n = box[edge + 'ElementChild']; n; n = n[next]) {
+      if (n._agents) return n._agents;
+      if (blank(n)) continue;
+      return n.matches('.turn.assistant') || segs.has(n) ? agentGroupAt(n, edge) : null;
+    }
+    return null;
+  }
+  function orphanCard(pid, o) {
+    let card = S.orphans.get(pid);
+    if (card) return card;
+    const turn = S.ctxMain.here();
+    const group = agentGroupAt(log, 'last') || new AgentGroup(turn || log);
+    const host = group.el;
+    card = new ToolCard({ quiet: true, stepParent: () => host, breakParent: () => host, addStep() {} }, pid, 'Agent', { description: orphanTitle(pid, o), subagent_type: (o && o.subagent_type) || undefined });
+    card.inputDone = true;
+    card.bg = true;
+    S.orphans.set(pid, card);
+    group.add(card);
+    stick();
+    return card;
+  }
+  // 子代理的編號 → 描述：從 Agent 的結果、背景工作事件學到。之後「傳訊息給…」和補的卡片就寫得出名字
+  function learnAgent(id, desc, toolId) {
+    if (id && toolId) S.agentTool.set(id, toolId);
+    if (!desc) return;
+    if (toolId) S.agentDesc.set(toolId, desc);
+    if (id && S.agentDesc.get(id) !== desc) {
+      S.agentDesc.set(id, desc);
+      for (const c of S.tools.values()) if (c.name === 'SendMessage') c.refreshHead();
+    }
+    renameOrphans();
+  }
+  function renameOrphans() {
+    for (const [pid, c] of S.orphans) {
+      const d = c.input.description ? '' : orphanTitle(pid);
+      if (d) { c.input = { ...c.input, description: d }; c.refreshHead(); }
+    }
+  }
+  // 主聊天提到的對象：是子代理編號就換成描述，查不到寫「子代理」；聊天室名字照原樣
+  function agentLabel(to) {
+    to = String(to || '');
+    return S.agentDesc.get(to) || (/^a[0-9a-f]{6,}$/i.test(to) ? L('子代理') : to);
+  }
+  // 往上捲載入到原本的 Agent 卡：把補的那張已經收到的步驟整個搬過去，補的拿掉（不會兩張、步驟也不漏）
+  function adoptOrphans() {
+    for (const [pid, o] of [...S.orphans]) {
+      const real = S.tools.get(pid);
+      if (!real || !real.sub || real === o) continue;
+      S.orphans.delete(pid);
+      // 原本的卡可能已經有同一頁較早的步驟：放在前面，再接補的那張（還在收新步驟，容器沿用它的）
+      o.subEl.prepend(...real.subEl.childNodes);
+      for (const [id, m] of real.sub.msgs) {
+        for (const b of m.blocks) if (b.ctx) b.ctx = o.sub;
+        const later = o.sub.msgs.get(id);
+        if (later) later.blocks.unshift(...m.blocks); else o.sub.msgs.set(id, m);
+      }
+      real.subEl.replaceWith(o.subEl);
+      real.subEl = o.subEl;
+      real.sub = o.sub;
+      real.sub.owner = real;
+      real.sub.onStep = (c) => real.countStep(c);
+      real.steps += o.steps;
+      real.lastStep = o.lastStep || real.lastStep;
+      if (o.finalEl.classList.contains('has')) { real.finalEl.replaceWith(o.finalEl); real.finalEl = o.finalEl; }
+      real.bg = true;
+      if (o.userToggled && o.open && !real.open) real.toggle();
+      o.agents.remove(o);
+      if (o.state === 'running' || o.state === 'error') real.setState(o.state);   // 原本的卡只記得「已送出」：還在跑、失敗要帶過去
+      real.refreshHead();
+    }
+    renameOrphans();
+  }
+  // 補的（或接手過的）子代理卡結束：連同裡面沒等到結果的步驟都停下來，不要一直轉。等你允許的不動
+  // told＝引擎明確說了結果（task_notification）：清單清空、一輪結束時推定的「完成」可能先到，以明確的為準
+  function endSub(card, state, summary, told) {
+    if (!card || !card.bg) return;
+    if (summary) { card.finalEl.classList.add('has'); setMarkdown(card.finalEl, summary); }
+    for (const c of S.tools.values()) if (c !== card && c.setState && c.state === 'running' && card.subEl.contains(c.el)) { c.setState('stopped'); c.refreshHead(); }
+    for (const m of card.sub.msgs.values()) for (const b of m.blocks) { if (b.type === 'text' && !b.final) b.finish(); else if (b.type === 'thinking' && !b.final) b.finish(null, true); }
+    if (card.state === 'running' || (told && card.state !== state)) { card.setState(state); card.refreshHead(); }
+  }
+  const bgCards = () => [...S.orphans.values(), ...[...S.tools.values()].filter((c) => c.bg)];
+  function endAllSubs(state) { eachRecord('子代理收尾', bgCards(), (c) => { if (c.state === 'running') endSub(c, state); }); }
+  // 一輪結束後主聊天不會再有執行中的工具：之前因為「還在跑」而攤開的組重新判斷一次
+  function settleGroups() {
+    if (!S.bgCount) endAllSubs('done');
+    for (const g of [...S.openGroups]) g.end(true);
   }
 
   // ───────────────────────── 步驟組：連續的工具卡片＋思考列，結束後收成一行 ─────────────────────────
@@ -589,7 +1292,8 @@
   // 改變某個元素的高度時，別讓使用者正在看的位置跑掉：
   // 跟到底 → 改完再貼底；元素頂端在畫面上方（使用者在看它下面的東西）→ 補回高度差
   function keepAnchor(node, change) {
-    if (S.bulk) { change(); return; }
+    const g = segOf(node);
+    if (S.bulk || (g && !g._on)) { change(); return; }      // 略過的段：高度等它靠近畫面時再補
     if (S.following && !S.jumping) { change(); stick(); return; }
     const r0 = node.getBoundingClientRect();
     if (r0.top >= 0) { change(); return; }
@@ -608,6 +1312,7 @@
       this.mode = '';
       this.born = S.historyMode ? S.batch : -1;
       this.el = turn.appendChild(el('div', 'grp'));
+      this.el._grp = this;
       this.head = null;       // 摘要列：有兩步以上、要收起時才建
       this.list = this.el.appendChild(el('div', 'grp-list'));
     }
@@ -615,6 +1320,7 @@
       this.head = this.el.insertBefore(el('div', 'grp-h'), this.list);
       this.head.tabIndex = 0;
       this.head.setAttribute('role', 'button');
+      this.head.setAttribute('aria-expanded', String(!this.collapsed));
       this.head.appendChild(el('span', 'ti'));
       this.sum = this.head.appendChild(el('span', 'grp-sum'));
       this.meta = this.head.appendChild(el('span', 'grp-meta'));
@@ -623,6 +1329,18 @@
       this.head.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.toggle(); } });
     }
     add(item) { if (item instanceof ToolCard) this.tools.push(item); if (this.ended) this.refresh(); }
+    // 往上補載後，前一頁結尾的步驟接在這組前面：併成一組
+    takeBefore(older) {
+      // 只有一步時卡片直接看得到：使用者點開了、正在反白或有焦點，或這組正是因為在眼前而先不收的，併成一組後照樣攤開
+      if (S.deferred.has(this) || (this.mode === 'single' && (this.tools.some((t) => t.userToggled && t.open) || inUse()(this.el)))) this.manual = true;
+      for (const n of older.list.children) if (n._think) n._think.group = this;
+      for (const t of older.tools) t.group = this;
+      this.list.prepend(...older.list.childNodes);
+      this.tools = [...older.tools, ...this.tools];
+      S.openGroups.delete(older);
+      older.el.remove();
+      this.refresh();
+    }
     end(forced) {
       if (forced) this.forced = true;
       this.ended = true;
@@ -639,7 +1357,8 @@
       }
       if (!this.ended || mode === 'none') return;
       // 有工具在等允許就一定展開；一輪還沒結束時，還在跑的工具也讓它展開
-      const active = this.tools.some((t) => t.state === 'waiting' || (!this.forced && t.state === 'running'));
+      const active = this.tools.some((t) => t.state === 'waiting' || (!this.forced && t.state === 'running' && !t.bg));   // bg＝背景子代理的進度，不算主聊天還在跑
+      if (active) S.openGroups.add(this); else S.openGroups.delete(this);
       const want = active ? false : this.manual != null ? !this.manual : true;
       // 會改變高度的 class 都放進 pre，讓 keepAnchor 先量到改變前的位置
       const pre = () => {
@@ -792,13 +1511,29 @@
       this.kick();
     }
     finish() { this.final = true; if (!this.animate) this.renderNow(); else this.kick(); }
-    kick() { if (!this.done) { S.animating.add(this); scheduleTick(); } }
+    kick() {
+      if (this.done) return;
+      // 看不到的頁面系統不給動畫更新：寫完了就直接畫完，不然要等使用者回來才會念
+      if (this.final && document.hidden) { this.shown = this.raw.length; this.renderNow(); return; }
+      S.animating.add(this);
+      scheduleTick();
+    }
     renderNow() {
       // 一次畫完（歷史記錄、或打字追上之後）
       this.parts = [];
       setMarkdown(this.el, this.raw, this.lazy ? 'lazy' : 'sync');
       this.el.classList.remove('streaming');
-      if (this.final) { this.done = true; S.animating.delete(this); }
+      if (this.final) { this.finished(); S.animating.delete(this); }
+    }
+    finished() {
+      if (!this.done && this.turn) announce(this.spoken());   // 只念主對話的，子代理的不念
+      this.done = true;
+    }
+    // 要念的字：收起來的、圖上的座標、按鈕、標了不念的都不算
+    spoken() {
+      const c = this.el.cloneNode(true);
+      for (const n of c.querySelectorAll('svg, button, [aria-hidden="true"], details:not([open]) > :not(summary)')) n.remove();
+      return [...c.childNodes].map((n) => n.textContent).join(' ');
     }
     tick() {
       const backlog = this.raw.length - this.shown;
@@ -818,13 +1553,14 @@
       if (this.shown >= this.raw.length && this.final) {
         this.renderPartial(this.raw, true);
         this.el.classList.remove('streaming');
-        this.done = true;
+        this.finished();
         return false;
       }
       this.el.classList.add('streaming');
       return this.shown < this.raw.length; // 還有字要出
     }
     renderPartial(src, isFinal) {
+      useImgRev(this.el);
       // 數學式先換成佔位字再切段（和整則轉換同一套），否則串流中的 $…$ 會照原文印出來
       const math = window.wbMath;
       let pm = null;
@@ -948,6 +1684,7 @@
         turn.insertBefore(this.el, g.el);
         g.el.remove();
         S.deferred.delete(g);
+        S.openGroups.delete(g);
         if (this.ctx && this.ctx.group === g) this.ctx.group = null;
       } else if (before.length && !after.length) {
         g.el.after(this.el);
@@ -1090,31 +1827,140 @@
     for (const h of hunks) for (const l of h.lines) { if (l.t === '+') add++; else if (l.t === '-') del++; }
     return { add, del };
   };
-  function diffEl(hunks, lang, absoluteLines) {
-    const box = el('div', 'diff');
-    let count = 0;
-    hunks.forEach((h, hi) => {
-      if (hi > 0) box.appendChild(el('div', 'diff-gap', '⋯'));
-      let o = h.oldStart, n = h.newStart;
-      for (const l of h.lines) {
-        if (++count > 800) { if (count === 801) box.appendChild(el('div', 'diff-gap', L('（差異太長，只顯示前 800 行）'))); continue; }
-        const row = el('div', 'dl ' + (l.t === '+' ? 'add' : l.t === '-' ? 'del' : 'ctx'));
-        const on = el('span', 'ln', l.t === '+' ? '' : String(o));
-        const nn = el('span', 'ln', l.t === '-' ? '' : String(n));
-        const sg = el('span', 'sg', l.t === ' ' ? '' : l.t === '-' ? '−' : '+');
-        const tx = el('span', 'tx');
-        const hl = hlLang(lang);
-        if (hl && l.s.length < 2000) { try { tx.innerHTML = hljs.highlight(l.s, { language: hl, ignoreIllegals: true }).value; } catch (_) { tx.textContent = l.s; } }
-        else tx.textContent = l.s;
-        if (!l.s) tx.textContent = ' ';
-        row.append(on, nn, sg, tx);
-        box.appendChild(row);
-        if (l.t !== '+') o++;
-        if (l.t !== '-') n++;
+  // 工具給的整段 diff 文字（Codex、Copilot 一次改多個檔）→ hunks；沒有行號的 @@ 從 1 開始算
+  function hunksFromDiffText(text) {
+    const hunks = [];
+    let cur = null;
+    const src = String(text || '').split('\n');
+    const hasHunk = src.some((l) => l.startsWith('@@'));
+    for (const l of src) {
+      if (l.startsWith('@@')) {
+        const m = l.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
+        cur = { oldStart: m ? Number(m[1]) : 1, newStart: m ? Number(m[2]) : 1, lines: [] };
+        hunks.push(cur);
+        continue;
       }
-    });
+      if (!cur) { if (hasHunk) continue; cur = { oldStart: 1, newStart: 1, lines: [] }; hunks.push(cur); }   // 第一個 @@ 之前是檔頭
+      if (l.startsWith('\\')) continue;     // 「\\ No newline at end of file」
+      cur.lines.push(l[0] === '+' || l[0] === '-' ? { t: l[0], s: l.slice(1) } : { t: ' ', s: l[0] === ' ' ? l.slice(1) : l });
+    }
+    return hunks.filter((h) => h.lines.length);
+  }
+  const DIFF_MAX = 800;      // ApprovalContent.fullViewLines 要一樣：原生端照同一個上限判斷「有沒有看完」
+  // 排到下一個工作。不用 setTimeout：視窗被蓋住時系統會把它壓成一秒一次
+  const nextTask = (() => {
+    const ch = new MessageChannel(), waiting = [];
+    ch.port1.onmessage = () => waiting.shift()();
+    return (fn) => { waiting.push(fn); ch.port2.postMessage(0); };
+  })();
+  // 很長的內容分批畫：每批約 10 毫秒就讓出來，畫面不會卡住。step() 做一小步，回傳 true＝做完。
+  // step 拋錯就停下來、叫 failed 而不是 done：沒畫完的不能當成畫完。
+  // box 中途離開畫面（卡片已回答、切換聊天室）就停，兩個都不叫：不能再改狀態或念出來
+  function inBatches(box, step, done, failed) {
+    let first = true;      // 有的先畫第一批才掛上畫面；之後每一批都要還在畫面上
+    const tick = () => {
+      if (!first && !box.isConnected) return;
+      first = false;
+      let end = null;
+      try {
+        const until = performance.now() + 10;
+        do { if (step()) end = done || (() => {}); } while (!end && performance.now() < until);
+      } catch (e) {
+        console.error('inBatches', e);
+        end = failed || (() => {});
+      }
+      if (end) end(); else nextTask(tick);
+    };
+    tick();
+  }
+  // onMore：給了就在底下放「顯示全部」（核准卡用），按下去、而且全部畫完之後呼叫
+  function diffEl(hunks, lang, absoluteLines, max = DIFF_MAX, onMore = null) {
+    const box = el('div', 'diff');
+    const hl = hlLang(lang);
+    const count = hunks.reduce((n, h) => n + h.lines.length, 0);
+    let hi = -1, li = 0, o = 0, n = 0, drawn = 0;
+    // 畫下一列；沒有了回傳 null（再叫也一樣）
+    const next = () => {
+      if (hi >= hunks.length) return null;
+      if (hi < 0 || li >= hunks[hi].lines.length) {
+        if (++hi >= hunks.length) return null;
+        li = 0; o = hunks[hi].oldStart; n = hunks[hi].newStart;
+        if (hi > 0) return el('div', 'diff-gap', '⋯');
+        if (!hunks[hi].lines.length) return next();
+      }
+      const l = hunks[hi].lines[li++];
+      drawn++;
+      const row = el('div', 'dl ' + (l.t === '+' ? 'add' : l.t === '-' ? 'del' : 'ctx'));
+      const on = el('span', 'ln', l.t === '+' ? '' : String(o));
+      const nn = el('span', 'ln', l.t === '-' ? '' : String(n));
+      const sg = el('span', 'sg', l.t === ' ' ? '' : l.t === '-' ? '−' : '+');
+      const tx = el('span', 'tx');
+      if (hl && l.s.length < 2000) { try { tx.innerHTML = hljs.highlight(l.s, { language: hl, ignoreIllegals: true }).value; } catch (_) { tx.textContent = l.s; } }
+      else tx.textContent = l.s;
+      if (!l.s) tx.textContent = ' ';
+      row.append(on, nn, sg, tx);
+      if (l.t !== '+') o++;
+      if (l.t !== '-') n++;
+      return row;
+    };
+    while (drawn < Math.min(count, max)) box.appendChild(next());
     if (!absoluteLines) box.classList.add('rel');
+    if (count <= max) return box;
+    const cut = box.appendChild(el('div', 'diff-gap', L('（差異太長，只顯示前 800 行）')));
+    if (onMore) {
+      const more = box.appendChild(el('button', 'more', L`顯示全部（共 ${count} 行）`));
+      more.type = 'button';
+      more.addEventListener('click', () => {
+        cut.remove();
+        more.disabled = true;
+        more.textContent = L('顯示中…');
+        inBatches(box, () => {
+          // 每 200 列包成一塊再接上去：一列一列插進同一個方塊，每批都要把前面全部重新排版，越畫越慢
+          const part = el('div', 'part');
+          for (let row; part.childElementCount < 200 && (row = next());) part.appendChild(row);
+          if (part.childElementCount) { box.insertBefore(part, more); return false; }
+          more.remove();
+          return true;
+        }, onMore);
+      });
+    }
     return box;
+  }
+  // 這個檔要改什麼看得出來嗎？空字串＝空檔案；沒有這個欄位＝對方沒給。不認得的動作也當成看不到（跟 ApprovalContent.swift 同一套）
+  const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+  const filled = (x) => typeof x === 'string' && x !== '';
+  function changeMissing(c) {
+    if (!isObj(c) || !filled(c.path)) return true;
+    if (c.kind === 'add') return typeof c.diff !== 'string';
+    if (c.kind === 'update') return !filled(c.diff) && !filled(c.move_to);
+    return c.kind !== 'delete';
+  }
+  // 一次改多個檔：每個檔一列「動作＋路徑」，點開看內容。draw(hunks, lang, onFull)、code(文字, lang, onFull) 由呼叫端決定怎麼畫。
+  // onDone：核准卡用，全部畫完後呼叫；有截斷的檔會展開並標出來。onFail：有檔案畫不出來
+  const CHANGE_KIND = { add: [L('新增'), 'add'], update: [L('修改'), 'mod'], delete: [L('刪除'), 'del'] };
+  function changesEl(box, changes, draw, code, onDone = null, onFail = null) {
+    const one = (c) => {
+      c = isObj(c) ? c : {};
+      const kind = c.move_to ? [L('移動'), 'mod'] : CHANGE_KIND[c.kind] || [L('不明動作'), 'del'];
+      const det = box.appendChild(el('details', 'args chg'));
+      const sum = det.appendChild(el('summary'));
+      sum.append(el('span', 'chg-k ' + kind[1], kind[0]), pathEl(c.path || L('（沒有路徑）')));
+      if (c.move_to) sum.append(' → ', pathEl(c.move_to));
+      det.open = changes.length <= 3;
+      const lang = langFromPath(c.move_to || c.path);
+      let cut = null;
+      const onFull = () => { if (cut) cut.remove(); };
+      if (changeMissing(c)) det.appendChild(el('div', 'note', L('對方沒有提供修改內容')));
+      else if (c.kind === 'add' || (c.kind === 'delete' && c.diff && !/^@@/m.test(c.diff))) det.appendChild(code(c.diff || L('（空的檔案）'), lang, onFull));
+      else if (c.diff) det.appendChild(draw(hunksFromDiffText(c.diff), lang, onFull));
+      else det.appendChild(el('div', 'note', c.kind === 'delete' ? L('整個檔案會被刪掉') : L('只改位置或名稱')));
+      if (onDone && det.querySelector('.more')) {
+        det.open = true;
+        cut = sum.appendChild(el('span', 'chg-cut', L('未顯示完整')));
+      }
+    };
+    let i = 0;
+    inBatches(box, () => { if (i < changes.length) one(changes[i++]); return i >= changes.length; }, onDone, onFail);
   }
 
   // 選擇題的答案是把選的 label 用「、」（或 ", "）接起來的一串字：選項文字本身含「、」「, 」時不能直接 split，
@@ -1172,7 +2018,20 @@
     if (!/^[\[{]/.test(t) || t.length > 200000) return null;
     try { return JSON.stringify(JSON.parse(t), null, 2); } catch (_) { return null; }
   }
-  function preEl(text, cls, maxLines = 400) {
+  // 「顯示全部」：剩下的行分段接在後面（每段自己一塊，前面排好的不用重排）
+  function showRest(target, lines, from, more, onMore) {
+    let i = from;
+    more.disabled = true;
+    more.textContent = L('顯示中…');
+    target.appendChild(document.createTextNode('\n'));
+    inBatches(target, () => {
+      const part = lines.slice(i, i + 200);
+      i += part.length;
+      target.appendChild(el('span', 'blk', part.join('\n') + (i < lines.length ? '\n' : '')));
+      return i >= lines.length;
+    }, () => { more.remove(); if (onMore) onMore(); });
+  }
+  function preEl(text, cls, maxLines = 400, onMore = null) {
     const wrap = el('div', 'out' + (cls ? ' ' + cls : ''));
     const pre = wrap.appendChild(el('pre'));
     const t = stripAnsi(text || '');
@@ -1181,11 +2040,12 @@
       pre.textContent = ls.slice(0, maxLines).join('\n');
       const more = wrap.appendChild(el('button', 'more', L`顯示全部（共 ${ls.length} 行）`));
       more.type = 'button';
-      more.addEventListener('click', () => { pre.textContent = t; more.remove(); });
+      more.addEventListener('click', () => showRest(pre, ls, maxLines, more, onMore));
     } else pre.textContent = t;
     return wrap;
   }
-  function codeEl(text, lang, maxLines = 400) {
+  function codeEl(text, lang, maxLines = 400, onMore = null) {
+    text = String(text);
     const wrap = el('div', 'out code-out');
     const pre = wrap.appendChild(el('pre'));
     const code = pre.appendChild(el('code'));
@@ -1195,7 +2055,10 @@
     if (ls.length > maxLines) {
       const more = wrap.appendChild(el('button', 'more', L`顯示全部（共 ${ls.length} 行）`));
       more.type = 'button';
-      more.addEventListener('click', () => { highlightTo(code, String(text), lang); more.remove(); });
+      more.addEventListener('click', () => {
+        if (text.length > 50000) return showRest(code, ls, maxLines, more, onMore);      // 太長：後面的不上色，分段接上
+        highlightTo(code, String(text), lang); more.remove(); if (onMore) onMore();
+      });
     }
     return wrap;
   }
@@ -1228,6 +2091,26 @@
     return 'tool';
   }
 
+  // 一行寫出指令在做什麼：有說明文字就用說明，沒有才用指令，並去掉開頭的變數設定與 cd（右欄「正在跑」同一套：RunningActivityProgress.gist）
+  function commandGist(card) {
+    const d = String(card.field('description') || '').trim();
+    if (d) return { verb: '', target: d };
+    const cmd = String(card.field('command') || '');
+    const word = /^(?:"(?:[^"\\]|\\.)*"|'[^']*'|\$\([^)]*\)|`[^`]*`|\\.|[^\s;&|"'`\\])+/;
+    let s = cmd;
+    for (;;) {
+      s = s.replace(/^[\s;&]+/, '');
+      if (s[0] === '#') { const n = s.indexOf('\n'); if (n < 0) { s = ''; break; } s = s.slice(n); continue; }
+      const w = (s.match(word) || [''])[0];
+      if (/^[A-Za-z_]\w*=/.test(w)) { s = s.slice(w.length); continue; }
+      if (!/^(cd|export|set)$/.test(w)) break;
+      // 跳過整句，到下一個 ;、&& 或換行（cd 失敗就離開的「|| exit」也算在內）
+      let i = w.length;
+      while (i < s.length && s[i] !== ';' && s[i] !== '\n' && !s.startsWith('&&', i)) i += (s.slice(i).match(word) || [s[i]])[0].length;
+      s = s.slice(i);
+    }
+    return { verb: L('執行'), target: firstLine(s.trim() || cmd.trim()) };
+  }
   class ToolCard {
     constructor(ctx, id, name, input) {
       this.ctx = ctx;
@@ -1240,6 +2123,7 @@
       this.isError = false;
       this.state = 'running';
       this.kind = toolKind(this.name);
+      this.ctx = ctx;
       // 計畫（ExitPlanMode）要讓人看得到，不收進步驟組
       const parent = this.kind === 'plan' ? ctx.breakParent() : ctx.stepParent();
       this.el = parent.appendChild(el('div', 'tool k-' + this.kind));
@@ -1262,21 +2146,54 @@
         this.subEl = this.body.appendChild(el('div', 'sub'));
         this.finalEl = this.body.appendChild(el('div', 'task-final md'));
         this.sub = new Ctx(this.subEl, false);
+        this.sub.owner = this;
         this.steps = 0;
-        this.sub.onStep = (card) => { this.steps++; this.lastStep = card; this.refreshHead(); };
+        this.sub.onStep = (card) => this.countStep(card);
       }
       if (this.kind === 'todo' || this.kind === 'plan') this.open = true;
+      try { this.start(); } catch (e) {
+        if (S.historyMode) { this.discard(); throw e; }
+        this.markBroken(e);
+        this.open = this.kind === 'todo' || this.kind === 'plan';      // 可能展開到一半
+        this.start();
+      }
+    }
+    start() {
+      const ctx = this.ctx;
       this.setState('running');
       this.refreshHead();
       // 還沒跑完的展開（內容邊來邊顯示），跑完自動收起；舊對話載入時不展開
-      if (!S.historyMode && !this.open) {
+      if (!S.historyMode && !this.open && !ctx.quiet) {
         this.autoOpened = true;
         this.open = true;
+        this.el.classList.add('auto');      // 自動展開的內容有高度上限（chat.css），使用者自己點開的沒有
         if (this.kind === 'task') { this.body.hidden = false; this.el.classList.add('open'); } else this.buildBody(false);
       }
-      if (ctx.onStep) ctx.onStep(this);
+    }
+    // 即時的：內容壞了也要看得到正在做什麼，後面的結果、核准才接得上。留最基本的一列（工具名），展開是原始參數
+    markBroken(e) {
+      console.error('工具卡的內容畫不出來', this.name, e);
+      this.broken = true;
+    }
+    // 內容壞了畫不出來：半張卡不留在畫面和步驟組裡，不然會一直轉、整組收不起來
+    discard() {
+      this.el.remove();
+      const g = this.group;
+      if (!g) return;
+      g.tools = g.tools.filter((t) => t !== this);
+      if (g.list.childElementCount) { g.refresh(); return; }
+      g.el.remove();
+      S.deferred.delete(g);
+      S.openGroups.delete(g);
+      if (this.ctx.group === g) this.ctx.group = null;
     }
     get hasBody() { return true; }
+    // 較早的步驟只算數量，不能變成「正在做的那一步」
+    countStep(c) {
+      this.steps++;
+      if (this.sub.older) this.sub.older.last = c; else this.lastStep = c;
+      this.refreshHead();
+    }
     setPartialJson(chunk) {
       this.partial += chunk;
       if (!this._pq) { this._pq = true; raf(() => { this._pq = false; this.refreshHead(); if (this.open && !this.inputDone && this.kind !== 'task') { this.buildBody(true); this.followInner(); } }); }
@@ -1287,11 +2204,20 @@
       try { return JSON.parse('"' + m[1].replace(/\\$/, '') + '"'); } catch (_) { return m[1]; }
     }
     setInput(input) {
-      this.input = input || {};
-      this.partial = '';
-      this.inputDone = true;
-      this.refreshHead();
-      if (this.open) { this.buildBody(true); if (this.autoOpened && !this.result) this.followInner(); }
+      const { partial, inputDone, broken, _hunks, _hunksFrom, _absLines } = this;
+      const was = { input: this.input, partial, inputDone, broken, _hunks, _hunksFrom, _absLines };
+      const draw = () => { this.refreshHead(); if (this.open) this.buildBody(true); };
+      Object.assign(this, { input: input || {}, partial: '', inputDone: true, broken: false, _hunks: null });      // 差異要照新內容重算
+      try { draw(); } catch (e) {
+        if (S.historyMode || inputDone) {      // 新內容壞了：換回原本的，不然之後每次重畫這張都會出錯
+          Object.assign(this, was);
+          draw();
+          throw e;
+        }
+        this.markBroken(e);      // 即時的、還沒有過完整內容：沒有能換回去的
+        draw();
+      }
+      if (this.open && this.autoOpened && !this.result) this.followInner();
     }
     setResult(content, tur, isError) {
       this.result = normResult(content);
@@ -1306,7 +2232,11 @@
         isError = false;
       }
       this.isError = !!isError;
-      if (this.kind === 'task') this.refreshTask();
+      if (this.kind === 'task') {
+        this.refreshTask();
+        const t = this.tur && typeof this.tur === 'object' ? this.tur : {};
+        learnAgent(t.agentId || (this.result.text.match(/\bagentId:\s*([\w-]+)/) || [])[1], this.input.description, this.id);
+      }
       this.autoClose();
       this.setState(this.isError ? (this.denied ? 'denied' : 'error') : 'done');
       this.refreshHead();
@@ -1316,13 +2246,14 @@
     // 自動展開、還在長的時候：框裡的內容捲到最新一行，整頁也貼底（使用者往上捲了就不動）
     followInner() {
       if (!S.following || S.jumping || !this.body) return;
-      for (const p of this.body.querySelectorAll('.out pre, .diff')) p.scrollTop = p.scrollHeight;
+      for (const p of this.body.querySelectorAll('.cmd, .out pre, .diff')) p.scrollTop = p.scrollHeight;
       stick();
     }
     // 自動展開的跑完了：收起來（使用者自己點過的不動）
     autoClose() {
       if (!this.autoOpened || this.userToggled || !this.open) return;
       this.open = false;
+      this.el.classList.remove('auto');
       if (this.body) this.body.hidden = true;
       this.el.classList.remove('open');
     }
@@ -1332,6 +2263,7 @@
       this.el.classList.remove('running', 'done', 'error', 'waiting', 'denied', 'stopped');
       this.el.classList.add(s);
       if (this.group) this.group.changed();
+      if (this.agents) this.agents.refresh();
     }
     // 標題列
     field(k) { const v = this.input[k]; return v !== undefined ? v : this.partialField(k); }
@@ -1343,7 +2275,8 @@
         if (target.nodeType) this.sum.appendChild(target); else this.sum.appendChild(el('span', 'tgt', target));
       }
       let m = meta || '';
-      if (this.state === 'waiting') m = L('等你允許');
+      if (this.needs) m = this.needs;
+      else if (this.state === 'waiting') m = L('等你允許');
       else if (this.state === 'denied') m = L('已拒絕');
       else if (this.state === 'stopped') m = L('已停止');
       this.meta.innerHTML = '';
@@ -1351,6 +2284,7 @@
     }
     summary() {
       const n = this.name, f = (k) => this.field(k);
+      if (this.broken) return { verb: n, target: L('內容無法顯示') };
       const codeT = (s) => { const c = el('code', 'tgt', clip(firstLine(s), 120)); c.title = s; return c; };
       const p = (k) => { const v = f(k); return v ? pathEl(v) : null; };
       switch (n) {
@@ -1383,14 +2317,18 @@
           return { verb: L('編輯'), target: p('file_path') || L('檔案…'), meta };
         }
         case 'NotebookEdit': return { verb: L('編輯筆記本'), target: p('notebook_path') };
+        case 'ApplyPatch': {
+          const cs = this.input.changes || [];
+          return { verb: L('修改檔案'), target: cs.length === 1 ? pathEl(cs[0].path || '') : '', meta: cs.length > 1 ? L`${cs.length} 個檔案` : '' };
+        }
         case 'Glob': return { verb: L('找檔案'), target: f('pattern') ? codeT(f('pattern')) : '', meta: this.countMeta(L('個檔案')) };
         case 'Grep': return { verb: L('搜尋'), target: f('pattern') ? codeT(f('pattern')) : '', meta: f('path') ? L('於 ') + shortPath(f('path')) : this.countMeta(L('筆')) };
         case 'LS': return { verb: L('列出'), target: p('path') };
         case 'WebFetch': { const u = f('url') || ''; return { verb: L('讀取網頁'), target: el('span', 'tgt', clip(u.replace(/^https?:\/\//, ''), 80)) }; }
         case 'WebSearch': return { verb: L('搜尋網路'), target: f('query') ? L`「${clip(f('query'), 80)}」` : '' };
         case 'TodoWrite': {
-          const t = this.input.todos || [];
-          const done = t.filter((x) => x.status === 'completed').length;
+          const t = Array.isArray(this.input.todos) ? this.input.todos : [];      // 模型偶爾把清單給成字串
+          const done = t.filter((x) => x && x.status === 'completed').length;
           return { verb: L('待辦清單'), target: '', meta: t.length ? L`完成 ${done}/${t.length}` : '' };
         }
         case 'Task': case 'Agent': return this.taskSummary();
@@ -1399,7 +2337,7 @@
         case 'EnterPlanMode': return { verb: L('進入規劃模式'), target: '' };
         case 'Skill': return { verb: L('使用技能'), target: f('skill') ? codeT(f('skill')) : '' };
         case 'ToolSearch': return { verb: L('載入工具'), target: f('query') ? codeT(f('query')) : '' };
-        case 'SendMessage': return { verb: L('傳訊息給'), target: f('to') || f('recipient') || '' };
+        case 'SendMessage': return { verb: L('傳訊息給'), target: agentLabel(f('to') || f('recipient')) };
         case 'TaskStop': return { verb: L('停止子代理'), target: '' };
         default: {
           const mm = n.match(/^mcp__(.+?)__(.+)$/);
@@ -1424,7 +2362,7 @@
       const type = this.field('subagent_type');
       let meta = '';
       if (this.state === 'running' && this.lastStep) {
-        const s = this.lastStep.summary();
+        const s = this.lastStep.name === 'Bash' && this.lastStep.input && !this.lastStep.broken ? commandGist(this.lastStep) : this.lastStep.summary();
         const t = s.target && s.target.nodeType ? s.target.textContent : (s.target || '');
         meta = clip(`${s.verb} ${t}`.trim(), 60);
       } else if (this.tur && this.tur.totalToolUseCount != null) {
@@ -1444,10 +2382,12 @@
     }
     toggle() {
       this.userToggled = true;
+      this.el.classList.remove('auto');
       if (this.kind === 'task') {
         this.open = !this.open;
         this.body.hidden = !this.open;
         this.el.classList.toggle('open', this.open);
+        if (this.agents) this.agents.refresh();
         return;
       }
       this.open = !this.open;
@@ -1470,7 +2410,7 @@
       // 參數還在串流：先用已經收到的部分畫（指令、檔名、內容）
       const inp = this.inputDone ? this.input : Object.fromEntries(['command', 'file_path', 'content', 'description', 'pattern', 'path'].map((k) => [k, this.field(k)]).filter(([, v]) => v !== undefined));
       const errBox = () => { if (r && this.isError) b.appendChild(preEl(r.text, 'err')); };
-      switch (this.name) {
+      switch (this.broken ? '' : this.name) {      // 畫不出來的走最後的一般畫法：原始參數＋結果
         case 'Bash': {
           const cmd = el('div', 'cmd');
           cmd.appendChild(el('span', 'prompt', '$'));
@@ -1516,9 +2456,15 @@
           b.appendChild(diffEl(h, langFromPath(inp.file_path), this._absLines));
           return;
         }
+        case 'ApplyPatch': {
+          if (r && this.isError) errBox();
+          if (Array.isArray(inp.changes)) changesEl(b, inp.changes, (h, lang) => diffEl(h, lang, false), (text, lang) => codeEl(text, lang));
+          else b.appendChild(codeEl(JSON.stringify(inp, null, 2), 'json', 200));      // 以前的紀錄只有檔名
+          return;
+        }
         case 'TodoWrite': {
           const ul = b.appendChild(el('ul', 'todos'));
-          for (const t of inp.todos || []) {
+          for (const t of Array.isArray(inp.todos) ? inp.todos.filter((x) => x) : []) {
             const li = ul.appendChild(el('li', 'todo ' + (t.status || 'pending')));
             li.appendChild(el('span', 'tb'));
             li.appendChild(el('span', 'tt', t.status === 'in_progress' && t.activeForm ? t.activeForm : t.content));
@@ -1576,23 +2522,50 @@
     constructor(ctx, toolId, input) {
       this.toolId = toolId;
       this.input = input || {};
+      this.ctx = ctx;
       this.reqId = null;
       this.pending = false;
       this.answers = null;
       this.el = ctx.breakParent().appendChild(el('div', 'ask'));   // 選擇題不收進步驟組
-      this.render();
+      try { this.render(); } catch (e) { this.el.remove(); throw e; }
     }
-    setInput(input) { this.input = input || {}; if (!this.pending) this.render(); }
+    setInput(input) {
+      if (this.pending) return;      // 使用者正在回答：題目不能換掉
+      const was = this.input;
+      this.input = input || {};
+      try { this.draw(); this.broken = false; } catch (e) {
+        if (!S.historyMode && askMissing(was)) { this.render(); return; }      // 還沒有過能用的題目：留最基本的一列
+        this.input = was;
+        this.render();
+        throw e;
+      }
+    }
+    // 回傳畫不畫得出來：畫不出來就不能停在沒有按鈕的卡，改由一般的核准卡問
     activate(reqId, input) {
-      this.reqId = reqId;
       if (input) this.input = input;
       this.pending = true;
-      S.perms.set(reqId, this);
       this.render();
+      if (this.broken) { this.pending = false; return false; }
+      this.reqId = reqId;
+      S.perms.set(reqId, this);
+      announce([...this.el.querySelectorAll('.ask-t, .q-q')].map((e) => e.getAttribute('aria-label') || e.textContent).join(' '));      // 有數學式的念原文
       updateJump();
+      refreshAgentGroups();
+      return true;
     }
     render() {
-      const qs = this.input.questions || [];
+      this.broken = false;
+      try { this.draw(); } catch (e) {
+        if (S.historyMode) throw e;
+        console.error('選擇題畫不出來', e);
+        this.broken = true;
+        this.el.innerHTML = '';
+        this.el.classList.remove('pending');
+        this.el.append(el('div', 'ask-t', L`${S.agent} 的問題`), el('div', 'note', this.resolvedNote || L('內容無法顯示')));
+      }
+    }
+    draw() {
+      const qs = askMissing(this.input) ? [] : this.input.questions;      // 格式不對的不畫，不能讓整頁停在錯誤
       this.el.innerHTML = '';
       this.el.classList.toggle('pending', this.pending);
       this.el.classList.toggle('answered', !!this.answers);
@@ -1603,7 +2576,7 @@
         const box = this.el.appendChild(el('div', 'q'));
         const qh = box.appendChild(el('div', 'q-h'));
         if (q.header) qh.appendChild(el('span', 'chip', q.header));
-        qh.appendChild(el('span', 'q-q', q.question || ''));
+        setMathText(qh.appendChild(el('span', 'q-q')), q.question || '');
         if (q.multiSelect) qh.appendChild(el('span', 'q-hint', L('可複選')));
         const opts = box.appendChild(el('div', 'opts'));
         opts.setAttribute('role', q.multiSelect ? 'group' : 'radiogroup');
@@ -1616,8 +2589,8 @@
           btn.setAttribute('role', q.multiSelect ? 'checkbox' : 'radio');
           btn.appendChild(el('span', 'mark' + (q.multiSelect ? ' sq' : '')));
           const tx = btn.appendChild(el('span', 'opt-tx'));
-          tx.appendChild(el('span', 'opt-l', o.label));
-          if (o.description) tx.appendChild(el('span', 'opt-d', o.description));
+          setMathText(tx.appendChild(el('span', 'opt-l')), o.label);
+          if (o.description) setMathText(tx.appendChild(el('span', 'opt-d')), o.description);
           if (chosenSet) {
             const on = o.other ? false : chosenSet.has(o.label);
             btn.classList.toggle('on', on);
@@ -1693,6 +2666,7 @@
       this.answers = answers;
       this.render();
       updateJump();
+      refreshAgentGroups();
     }
     skip() {
       if (!this.pending) return;
@@ -1701,6 +2675,7 @@
       this.resolvedNote = L('已略過');
       this.render();
       updateJump();
+      refreshAgentGroups();
     }
     resolved(note) {
       if (!this.pending) return;
@@ -1708,6 +2683,7 @@
       this.resolvedNote = note || L('已處理');
       this.render();
       updateJump();
+      refreshAgentGroups();
     }
     setResult(content, tur, isError) {
       if (tur && tur.answers) this.answers = tur.answers;
@@ -1722,6 +2698,7 @@
       if (this.reqId) S.perms.delete(this.reqId);
       this.render();
       updateJump();
+      refreshAgentGroups();
     }
   }
 
@@ -1729,6 +2706,7 @@
   const PERM_TITLE = {
     Bash: L('執行指令'), Write: L('寫入檔案'), Edit: L('編輯檔案'), MultiEdit: L('編輯檔案'), NotebookEdit: L('編輯筆記本'), Read: L('讀取檔案'),
     WebFetch: L('讀取網頁'), WebSearch: L('搜尋網路'), Glob: L('找檔案'), Grep: L('搜尋檔案內容'), Task: L('開子代理'), Agent: L('開子代理'), ExitPlanMode: L('照這個計畫開始做'),
+    ApplyPatch: L('修改檔案'), Delete: L('刪除檔案'),
   };
   function suggestionText(sugs) {
     const parts = [];
@@ -1743,12 +2721,34 @@
     }
     return { text: parts.join('、'), persistent };
   }
+  // 少了非看不可的東西就不能允許（只能拒絕）。原生端 ApprovalContent.check 用同一套條件，改一邊要改另一邊
+  const askMissing = (input) => permMissing({ tool_name: 'AskUserQuestion', input });
+  function permMissing(r) {
+    if (!filled(r.tool_name) || !isObj(r.input) || r.codenv_no_allow === true) return true;
+    const inp = r.input;
+    const pair = (e) => isObj(e) && typeof e.old_string === 'string' && typeof e.new_string === 'string' && e.old_string !== e.new_string;
+    switch (r.tool_name) {
+      case 'Bash': return !filled(inp.command);
+      case 'Read': case 'Delete': return !filled(inp.file_path);
+      case 'WebFetch': return !filled(inp.url);
+      case 'Write': return !filled(inp.file_path) || typeof inp.content !== 'string';
+      case 'Edit': return !filled(inp.file_path) || !pair(inp);
+      case 'MultiEdit': return !filled(inp.file_path) || !Array.isArray(inp.edits) || !inp.edits.length || !inp.edits.every(pair);
+      case 'NotebookEdit': return !filled(inp.notebook_path) || (inp.edit_mode !== 'delete' && typeof inp.new_source !== 'string');
+      case 'ApplyPatch': return !Array.isArray(inp.changes) || !inp.changes.length || inp.changes.some(changeMissing);
+      case 'AskUserQuestion': return !Array.isArray(inp.questions) || !inp.questions.length ||
+        !inp.questions.every((q) => isObj(q) && (q.options == null || (Array.isArray(q.options) && q.options.every(isObj))));
+      default: return false;
+    }
+  }
   class PermCard {
     constructor(reqId, req) {
       this.reqId = reqId;
       this.req = req;
       this.pending = true;
       this.tool = S.tools.get(req.tool_use_id);
+      this.ctx = this.tool && this.tool.ctx;      // 這是哪個子代理要的（tool 可能下一行就拿掉）
+      if (this.tool instanceof AskCard) this.tool = null;      // 題目壞掉的選擇題也用這張卡
       const turn = S.ctxMain.getTurn();
       this.el = el('div', 'perm pending');
       // 權限卡片不收進步驟組：工具在組裡的話放在組的後面（組不會因此被切斷）
@@ -1759,45 +2759,85 @@
       this.render();
     }
     render() {
-      const r = this.req, inp = r.input || {};
+      const r = this.req, inp = isObj(r.input) ? r.input : {};
       this.el.innerHTML = '';
       const t = this.el.appendChild(el('div', 'perm-t'));
       t.appendChild(el('span', 'perm-ic', '!'));
-      t.appendChild(el('span', '', L`要允許 ${S.agent} ${PERM_TITLE[r.tool_name] || L('使用 ') + (r.display_name || r.tool_name)}嗎？`));
+      const ask = r.tool_name === 'AskUserQuestion';      // 畫得出來的選擇題不會走到這裡
+      t.appendChild(el('span', '', ask ? L`${S.agent} 想問你` : L`要允許 ${S.agent} ${PERM_TITLE[r.tool_name] || L('使用 ') + (r.display_name || r.tool_name || L('不明工具'))}嗎？`));
+      announce(t.lastChild.textContent + ' ' + [ask ? L('題目無法顯示，只能拒絕') : '', inp.command, inp.file_path, inp.notebook_path, inp.url].filter(filled).join(' '));
       const d = this.el.appendChild(el('div', 'perm-d'));
       const lang = langFromPath(inp.file_path);
+      // 沒把內容全部畫出來就不能按允許：hidden＝還有幾處沒展開完、drawing＝還有幾批沒畫完、blind＝對方根本沒給內容
+      const blind = permMissing(r);
+      let hidden = 0, drawing = 0, broken = false, gate = () => {};
+      const full = (onFull) => () => { hidden--; if (onFull) onFull(); gate(); };
+      const draw = (h, lg, onFull) => {
+        if (h.reduce((n, x) => n + x.lines.length, 0) > DIFF_MAX) hidden++;
+        return diffEl(h, lg, false, DIFF_MAX, full(onFull));
+      };
+      const code = (text, lg, onFull) => {
+        if (text.split('\n').length > DIFF_MAX) hidden++;
+        return codeEl(text, lg, DIFF_MAX, full(onFull));
+      };
+      const json = () => {
+        const text = JSON.stringify(r.input === undefined ? null : r.input, null, 2);
+        if (text.split('\n').length > DIFF_MAX) hidden++;
+        return preEl(text, 'json', DIFF_MAX, full());
+      };
+      const changes = (list) => { drawing++; changesEl(d, list, draw, code, () => { drawing--; gate(); }, () => { broken = true; gate(); }); };
+      const missing = () => d.appendChild(el('div', 'note', L('對方沒有提供修改內容')));
+      const file = (text, lg) => { if (typeof text === 'string') d.appendChild(code(text || L('（空的檔案）'), lg)); else missing(); };
       switch (r.tool_name) {
         case 'Bash': {
           const c = d.appendChild(el('div', 'cmd'));
-          c.append(el('span', 'prompt', '$'), el('span', 'cmd-t', inp.command || ''));
+          c.append(el('span', 'prompt', '$'), el('span', 'cmd-t', filled(inp.command) ? inp.command : L('（沒有給內容）')));
           if (inp.description) d.appendChild(el('div', 'note', inp.description));
+          if (inp.dangerouslyDisableSandbox) d.appendChild(el('div', 'note perm-warn', L('這個指令要求不經過沙盒執行')));
           break;
         }
+        case 'ApplyPatch': {
+          if (!Array.isArray(inp.changes)) { d.appendChild(json()); break; }
+          const n = (k) => inp.changes.filter((c) => isObj(c) && c.kind === k).length;
+          d.appendChild(el('div', '', L`共 ${inp.changes.length} 個檔案：新增 ${n('add')}、修改 ${n('update')}、刪除 ${n('delete')}`));
+          changes(inp.changes);
+          break;
+        }
+        case 'Delete':
+          changes([{ path: inp.file_path, kind: 'delete' }]);
+          break;
         case 'Edit': case 'MultiEdit': {
           d.appendChild(el('div', 'perm-path')).appendChild(pathEl(inp.file_path));
-          const h = r.tool_name === 'MultiEdit' ? (inp.edits || []).flatMap((e) => hunksFromStrings(e.old_string, e.new_string)) : hunksFromStrings(inp.old_string, inp.new_string);
-          d.appendChild(diffEl(h, lang, false));
+          if (blind) { missing(); break; }      // 少一邊、或前後一樣（畫出來是空的）
+          const edits = r.tool_name === 'MultiEdit' ? inp.edits : [inp];
+          d.appendChild(draw(edits.flatMap((e) => hunksFromStrings(e.old_string, e.new_string)), lang));
           break;
         }
         case 'Write': {
           d.appendChild(el('div', 'perm-path')).appendChild(pathEl(inp.file_path));
-          d.appendChild(codeEl(inp.content || '', lang, 40));
+          file(inp.content, lang);
           break;
         }
-        case 'Read': case 'NotebookEdit':
-          d.appendChild(el('div', 'perm-path')).appendChild(pathEl(inp.file_path || inp.notebook_path));
+        case 'Read':
+          d.appendChild(el('div', 'perm-path')).appendChild(pathEl(inp.file_path));
+          break;
+        case 'NotebookEdit':
+          d.appendChild(el('div', 'perm-path')).appendChild(pathEl(inp.notebook_path));
+          if (inp.edit_mode === 'delete') d.appendChild(el('div', 'note', L('刪除這一格')));
+          else file(inp.new_source, inp.cell_type === 'markdown' ? 'markdown' : 'python');
           break;
         case 'WebFetch':
-          d.appendChild(el('div', 'perm-path', inp.url || ''));
+          d.appendChild(el('div', 'perm-path', filled(inp.url) ? inp.url : L('（沒有給內容）')));
           break;
         case 'ExitPlanMode':
           setMarkdown(d.appendChild(el('div', 'md plan')), inp.plan || '');
           break;
         default:
-          d.appendChild(preEl(JSON.stringify(inp, null, 2), 'json', 60));
+          d.appendChild(json());
       }
       if (r.description && r.tool_name !== 'Bash' && r.description !== shortPath(inp.file_path) && !String(inp.file_path || '').endsWith(r.description))
         d.appendChild(el('div', 'note', r.description));
+      if (r.codenv_note) d.appendChild(el('div', 'note perm-warn', r.codenv_note));
       if (r.blocked_path) d.appendChild(el('div', 'note', L('碰到的路徑：') + shortPath(r.blocked_path)));
       if (!this.pending) {
         this.el.classList.remove('pending');
@@ -1812,10 +2852,20 @@
       const allow = btns.appendChild(el('button', 'primary', L('允許')));
       allow.type = 'button';
       allow.addEventListener('click', () => this.decide('allow'));
+      let all = null, why = null, told = false;
+      gate = () => {
+        const off = blind || broken || hidden > 0 || drawing > 0;
+        this.shown = !off;
+        allow.disabled = off;
+        if (all) all.disabled = off;
+        if (why) why.remove();
+        why = off ? this.el.insertBefore(el('div', 'note perm-warn perm-gate', ask ? L('題目無法顯示，只能拒絕') : blind ? L('對方沒有提供完整內容，不能允許，只能拒絕') : broken ? L('有內容顯示不出來，不能允許，只能拒絕') : drawing > 0 ? L('內容還在顯示中，全部顯示完才能允許') : L('內容還沒全部顯示，按「顯示全部」看完才能允許')), btns) : null;
+        if (broken && !told) { told = true; announce(why.textContent); }
+      };
       const sugs = r.permission_suggestions || [];
       if (sugs.length) {
         const st = suggestionText(sugs);
-        const all = btns.appendChild(el('button', '', st.persistent ? L('以後都允許') : L('這段對話都允許')));
+        all = btns.appendChild(el('button', '', st.persistent ? L('以後都允許') : L('這段對話都允許')));
         all.type = 'button';
         all.title = st.text;
         all.addEventListener('click', () => this.decide('always'));
@@ -1824,6 +2874,7 @@
       const deny = btns.appendChild(el('button', 'danger', L('拒絕')));
       deny.type = 'button';
       deny.addEventListener('click', () => this.decide('deny'));
+      gate();
     }
     decide(kind) {
       if (!this.pending) return;
@@ -1833,7 +2884,7 @@
         this.finish('deny', L('已拒絕'));
         if (this.tool) { this.tool.denied = true; this.tool.setState('denied'); this.tool.refreshHead(); }
       } else {
-        const m = { type: 'permission', request_id: this.reqId, behavior: 'allow', updatedInput: r.input || {} };
+        const m = { type: 'permission', request_id: this.reqId, behavior: 'allow', updatedInput: r.input || {}, shown: this.shown === true };
         if (kind === 'always') m.updatedPermissions = r.permission_suggestions || [];
         post(m);
         this.finish('allow', kind === 'always' ? (suggestionText(r.permission_suggestions).persistent ? L('已允許，以後都允許') : L('已允許，這段對話都允許')) : L('已允許'));
@@ -1848,6 +2899,7 @@
       this.el.remove();
       S.perms.delete(this.reqId);
       updateJump();
+      refreshAgentGroups();
     }
     resolved(note) {
       if (!this.pending) return;
@@ -1869,6 +2921,7 @@
   function notice(text, cls) {
     const n = el('div', 'notice' + (cls ? ' ' + cls : ''), text);
     log.appendChild(n);
+    announce(text);
     S.ctxMain.endTurn();
     return n;
   }
@@ -1888,6 +2941,7 @@
         last.dataset.retryRaw = text;
         last.dataset.retryCount = '1';
         last.textContent = text;
+        announce(text);
       }
       S.ctxMain.endTurn();
       return last;
@@ -1914,6 +2968,7 @@
     return n;
   }
   function smallNote(ctx, text, cls) {
+    if (ctx.main) announce(text);
     return ctx.breakParent().appendChild(el('div', 'line-note' + (cls ? ' ' + cls : ''), text));
   }
   function userBubble(text, images, opts = {}) {
@@ -2109,6 +3164,7 @@
       const msg = o.result || (Array.isArray(o.errors) && o.errors.join('；')) || ({ error_max_turns: L('達到回合上限'), error_during_execution: L('執行中發生錯誤'), error_max_budget_usd: L('達到花費上限') }[o.subtype]) || L('發生錯誤');
       const n = (turn || log).appendChild(el('div', 'turn-foot err'));
       n.appendChild(el('span', 'turn-foot-meta', msg + (parts.length ? ' · ' + parts.join(' · ') : '')));
+      announce(msg);
     } else if (turn) {
       const foot = turn.appendChild(el('div', 'turn-foot'));
       if (parts.length) foot.appendChild(el('span', 'turn-foot-meta', parts.join(' · ')));
@@ -2176,9 +3232,11 @@
   function continueQuoteJump() {
     const request = pendingQuoteJump;
     if (!request) return;
-    const target = [...document.querySelectorAll('.turn[data-qid]')].find((t) => t.dataset.qid === request.qid);
+    const turns = [...document.querySelectorAll('.turn[data-qid]')];
+    const target = turns.find((t) => t.dataset.qid === request.qid) || turns.find((t) => t._ids && t._ids.includes(request.qid));
     if (target) {
       pendingQuoteJump = null;
+      showAround(target);
       target.scrollIntoView({ block: 'center' });
       target.classList.add('quote-flash');
       setTimeout(() => target.classList.remove('quote-flash'), 1800);
@@ -2211,9 +3269,9 @@
   }
   const fmtDur = (ms) => {
     const s = ms / 1000;
-    if (s < 60) return L`${s.toFixed(s < 10 ? 1 : 0)} 秒`;
-    const m = Math.floor(s / 60);
-    return L`${m} 分 ${Math.round(s % 60)} 秒`;
+    const r = Math.round(s);      // 先進位再拆分秒：119.6 秒是 2 分 0 秒，不是 1 分 60 秒
+    if (r < 60) return L`${s.toFixed(s < 10 ? 1 : 0)} 秒`;
+    return L`${Math.floor(r / 60)} 分 ${r % 60} 秒`;
   };
 
   // ───────────────────────── 事件處理 ─────────────────────────
@@ -2244,8 +3302,10 @@
     if (id && S.tools.has(id)) return S.tools.get(id);
     let card;
     if (name === 'AskUserQuestion') { card = new AskCard(ctx, id, input); card.type = 'tool_use'; card.id = id; }
-    else { card = new ToolCard(ctx, id, name, input); card.type = 'tool_use'; if (input) card.setInput(input); }
-    if (id) S.tools.set(id, card);
+    else { card = new ToolCard(ctx, id, name, input); card.type = 'tool_use'; if (input) try { card.setInput(input); } catch (e) { card.discard(); throw e; } }
+    if (id) S.tools.set(id, card);      // 先登記再通知上層：上層那行就算畫錯，後面的結果和核准還是接得上
+    if (card instanceof ToolCard && ctx.onStep) ctx.onStep(card);
+    if (!S.historyMode && S.orphans.has(id)) adoptOrphans();
     return card;
   }
 
@@ -2267,28 +3327,27 @@
     }
     const m = ctx.msg(msg.id);
     if (!live && msg.stop_reason) m.completedFromHistory = true;
-    const content = msg.content || [];
-    for (let ci = 0; ci < content.length; ci++) {
-      const blk = content[ci];
-      if (!blk) continue;
+    const content = msg.content || [], drawn = m.blocks.length;
+    eachRecord('assistant', Array.from(content, (blk, ci) => [blk, ci]), ([blk, ci]) => {      // 壞的那塊跳過，後面的照常
+      if (!blk) return;
       if (blk.type === 'tool_use' || blk.type === 'server_tool_use' || blk.type === 'mcp_tool_use') {
         const existing = S.tools.get(blk.id);
-        if (existing) { existing.setInput(blk.input); if (!m.blocks.includes(existing)) m.blocks.push(existing); continue; }
+        if (existing) { existing.setInput(blk.input); if (!m.blocks.includes(existing)) m.blocks.push(existing); return; }
         const card = makeTool(ctx, blk.id, blk.name, blk.input);
         m.blocks.push(card);
-        continue;
+        return;
       }
       if (blk.type === 'text') {
         let b = m.blocks.find((x) => x.type === 'text' && !x.final);
         if (!b) {
-          if (m.blocks.some((x) => x.type === 'text' && x.raw === blk.text)) continue; // 重複送來
-          if (!blk.text || !blk.text.trim()) continue;
+          if (m.blocks.some((x) => x.type === 'text' && x.raw === blk.text)) return; // 重複送來
+          if (!blk.text || !blk.text.trim()) return;
           b = new TextBlock(ctx.breakParent(), false);
           b.lazy = !live;
           m.blocks.push(b);
         }
         b.setFull(blk.text, true);
-        continue;
+        return;
       }
       if (blk.type === 'thinking' || blk.type === 'redacted_thinking') {
         const isRedacted = blk.type === 'redacted_thinking';
@@ -2306,9 +3365,9 @@
             );
           }
         }
-        if (!b && hasText && m.blocks.some((x) => x.type === 'thinking' && x.text === txt)) continue;
+        if (!b && hasText && m.blocks.some((x) => x.type === 'thinking' && x.text === txt)) return;
         if (!b) {
-          if (!live && !hasText) continue; // 舊對話裡空白的思考（含 redacted_thinking）就不畫
+          if (!live && !hasText) return; // 舊對話裡空白的思考（含 redacted_thinking）就不畫
           const parent = hasText ? ctx.breakParent() : ctx.stepParent();
           b = new ThinkBlock(ctx, parent, { live: false, inline: hasText, redacted: isRedacted });
           if (!hasText) ctx.addStep(b);
@@ -2317,13 +3376,15 @@
           b._ackedByAssistant = true;
         }
         b.setFull(txt, o.thinking_duration_ms);
-        continue;
+        return;
       }
       if (/_tool_result$/.test(blk.type) && blk.tool_use_id) {
         const card = S.tools.get(blk.tool_use_id);
-        if (card) card.setResult(blk.content && blk.content.type ? JSON.stringify(blk.content) : blk.content, null, !!(blk.content && blk.content.error_code));
+        const args = [blk.content && blk.content.type ? JSON.stringify(blk.content) : blk.content, null, !!(blk.content && blk.content.error_code)];
+        if (card) card.setResult(...args); else S.stray.set(blk.tool_use_id, args);
       }
-    }
+    });
+    if (ctx.main && m.blocks.length > drawn) turnStarted();
   }
 
   function onStream(o) {
@@ -2383,7 +3444,7 @@
     const c = o.message && o.message.content;
     const tur = o.tool_use_result !== undefined ? o.tool_use_result : o.toolUseResult;
     const time = live ? null : resolveReplyTime(o);
-    if (typeof c === 'string') { if (!live) userText(c, [], o.uuid || Q.fallbackID('user', JSON.stringify(c)), time); else if (INTERRUPT_RE.test(c)) stoppedNote(); return; }
+    if (typeof c === 'string') { if (!live) { if (userText(c, [], o.uuid || Q.fallbackID('user', JSON.stringify(c)), time)) turnStarted(); } else if (INTERRUPT_RE.test(c)) stoppedNote(); return; }
     if (!Array.isArray(c)) return;
     const texts = [], images = [];
     const results = c.filter((b) => b && b.type === 'tool_result');
@@ -2392,26 +3453,30 @@
       if (b.type === 'text') texts.push(b.text || '');
       else if (b.type === 'image' && b.source) images.push(b.source.type === 'base64' ? `data:${b.source.media_type};base64,${b.source.data}` : b.source.url);
     }
-    for (const r of results) {
+    eachRecord('user', results, (r) => {
       const card = S.tools.get(r.tool_use_id);
       const myTur = results.length === 1 ? tur : null;
       if (card) {
         card.setResult(r.content, myTur, r.is_error);
         for (const p of S.perms.values()) if (p.pending && p.req && p.req.tool_use_id === r.tool_use_id) p.resolved(r.is_error ? L('已處理') : L('已允許'));
-      }
-    }
+      } else S.stray.set(r.tool_use_id, [r.content, myTur, r.is_error]);
+    });
     if (o.parent_tool_use_id) return; // 子代理收到的交代內容，Task 卡片已經有了
     if (live) {
       if (texts.some((t) => INTERRUPT_RE.test(t))) stoppedNote();
       return;
     }
-    if (!results.length && (texts.length || images.length)) userText(texts.join('\n'), images, o.uuid || Q.fallbackID('user', JSON.stringify(c)), time);
+    if (!results.length && (texts.length || images.length)) { if (userText(texts.join('\n'), images, o.uuid || Q.fallbackID('user', JSON.stringify(c)), time)) turnStarted(); }
     else if (texts.some((t) => INTERRUPT_RE.test(t))) stoppedNote();
   }
+  // 紀錄裡，主對話真的畫出了新內容（被略過的系統紀錄不算）：中斷之後又有新的一輪，那次中斷不算到接下來這輪。往上補載的是以前的事，不管
+  function turnStarted() { if (S.historyMode && !S.hadBefore) S.interrupted = false; }
   function stoppedNote() {
-    S.interrupted = true;
-    for (const card of S.tools.values()) if (card.setState && (card.state === 'running' || card.state === 'waiting')) { card.setState('stopped'); card.refreshHead(); }
-    for (const p of S.perms.values()) if (p.pending) p.resolved(L('已停止'));
+    const had = S.hadBefore;      // 往上補載的舊紀錄：只管這頁自己的，現在正在跑的、等你處理的都不動
+    if (!S.historyMode || S.bulk) S.interrupted = true;      // 補載、同步進來的中斷不是現在這一輪：記了會讓這輪真的出錯也不顯示。整頁載入的，後面又有新的一輪就會清掉（turnStarted）
+    for (const card of S.tools.values()) if (!(had && had.has(card)) && card.setState && (card.state === 'running' || card.state === 'waiting')) { card.setState('stopped'); card.refreshHead(); }
+    if (!had && !S.bulk) endAllSubs('stopped');      // 整頁載入的最後會一起收尾
+    if (!had) for (const p of S.perms.values()) if (p.pending) p.resolved(L('已停止'));
     smallNote(S.ctxMain, L('已停止'), 'stopped');
   }
   function taskNote(raw, inner) {
@@ -2422,51 +3487,56 @@
     const n = notice(clip(text, 200), 'task');
     n.title = raw.length > 2000 ? raw.slice(0, 2000) + '…' : raw;
   }
-  // 舊對話裡的使用者文字：過濾系統插入的東西
+  // 舊對話裡的使用者文字：過濾系統插入的東西。有畫出東西才回傳 true（中斷、略過的不算）
   function userText(text, images, qid, time) {
     let t = String(text || '');
-    if (INTERRUPT_RE.test(t.trim())) { stoppedNote(); return; }
-    if (/^<(local-command-caveat|system-reminder)>/.test(t.trim())) return;
+    if (INTERRUPT_RE.test(t.trim())) { stoppedNote(); return false; }
+    if (/^<(local-command-caveat|system-reminder)>/.test(t.trim())) return false;
+    let drew = false;
     // Claude Code 自動送來的背景工作通知（不是使用者打的）：畫成一行灰色小字，原文放在滑鼠停留提示；後面接著使用者自己打的字就照常顯示
     for (let m; (m = t.match(/^\s*<task-notification>([\s\S]*?)<\/task-notification>\s*/));) {
       taskNote(m[0].trim(), m[1]);
+      drew = true;
       t = t.slice(m[0].length);
     }
     // 引擎紀錄保存的是實際輸入全文；把 codenv 佇列通知從使用者泡泡拆回獨立淡色提示。
     t = t.replace(/⟦codenv-notice:([0-9a-f-]{36}):begin⟧\n([\s\S]*?)\n⟦codenv-notice:\1:end⟧\n\n?/g, (_all, _id, body) => {
       queuedNotice(body);
+      drew = true;
       return '';
     });
     t = t.replace(/⟦codenv-auto-notice:([0-9a-f-]{36}):([A-Za-z0-9+/=]*):begin⟧\n([\s\S]*?)\n⟦codenv-auto-notice:\1:end⟧/g, (_all, _id, encoded, body) => {
       let source = '自動送出';
       try { source = decodeURIComponent(escape(atob(encoded))); } catch (_) {}
       automatedNotice(body, source);
+      drew = true;
       return '';
     });
-    if (!t.trim() && !(images && images.length)) return;
+    if (!t.trim() && !(images && images.length)) return drew;
     const cmd = t.match(/<command-name>([^<]*)<\/command-name>/);
     // codenv 改聊天室名字時幫 Claude 送的 /rename（ChatSession.syncName）：不當成使用者打的字顯示，它的回應也不顯示
-    if (cmd && /^\/?rename$/.test(cmd[1].trim())) return;
+    if (cmd && /^\/?rename$/.test(cmd[1].trim())) return drew;
     if (cmd) {
       const args = (t.match(/<command-args>([\s\S]*?)<\/command-args>/) || [])[1] || '';
       userBubble(`${cmd[1].startsWith('/') ? '' : '/'}${cmd[1]} ${args}`.trim(), images, { cmd: true, qid, time });
-      return;
+      return true;
     }
     const out = t.match(/<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/);
-    if (out && /^Session renamed to:/.test(out[1].trim())) return;
-    if (out) { const s = stripAnsi(out[1]).trim(); if (s) notice(clip(s, 300)); return; }
+    if (out && /^Session renamed to:/.test(out[1].trim())) return drew;
+    if (out) { const s = stripAnsi(out[1]).trim(); if (s) notice(clip(s, 300)); return drew || !!s; }
     // 使用者一般訊息前面附的指令結果（codenv 的 ! 指令，Bang.swift）：卡片已經顯示過，不重複，旁邊標「附 N 個指令結果」
     const lead = t.match(BANG_LEAD_RE);
     if (lead) {
       const rest = t.slice(lead[0].length).trim();
-      if (rest) { userBubble(rest, images, { qid, time, bang: (lead[0].match(/<bash-input>/g) || []).length }); return; }
+      if (rest) { userBubble(rest, images, { qid, time, bang: (lead[0].match(/<bash-input>/g) || []).length }); return true; }
     }
     const bash = t.match(/<bash-input>([\s\S]*?)<\/bash-input>/);
-    if (bash) { userBubble('! ' + bash[1], images, { cmd: true, qid, time }); return; }
-    if (/<bash-(stdout|stderr)>/.test(t)) return;
+    if (bash) { userBubble('! ' + bash[1], images, { cmd: true, qid, time }); return true; }
+    if (/<bash-(stdout|stderr)>/.test(t)) return drew;
     t = t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
-    if (!t && !(images && images.length)) return;
+    if (!t && !(images && images.length)) return drew;
     userBubble(t, images, { qid, time });
+    return true;
   }
 
   function renderBgLine() {
@@ -2474,7 +3544,28 @@
     const n = S.bgCount || 0;
     bgLine.hidden = !(n > 0 && !S.busy);
     if (n > 0) bgLine.textContent = L`背景工作 ${n} 件進行中`;
+    alignBgLine();
   }
+  // 背景工作那行接在子代理卡（組）後面時，靠近並對齊它（chat.css .bg-line.after-agents／.near）。只看對話最後幾個元素，而且那行看得到時才看
+  const pendingCard = '.perm.pending, .ask.pending';
+  function alignBgLine() {
+    if (!bgLine || bgLine.hidden) return;
+    const all = bgLine.parentElement.querySelector(':scope > .log');      // 往上補載時 log 會暫時換成別的容器
+    let n = all.lastElementChild, near = true;
+    bgTail.disconnect();
+    bgTail.observe(all, { childList: true });
+    if (n && n.matches('.turn.assistant')) {
+      bgTail.observe(n, { childList: true });
+      let c = n.lastElementChild;
+      while (c && c.matches(pendingCard)) { c = c.previousElementSibling; near = false; }
+      n = c || n.previousElementSibling;      // 空的、或只有等你處理的卡片：看前一個
+    }
+    const g = n && n._agents;
+    bgLine.classList.toggle('after-agents', !!g);
+    bgLine.classList.toggle('near', !!g && near);
+    bgLine.classList.toggle('many', !!g && g.cards.length > 1);
+  }
+  const bgTail = new MutationObserver(alignBgLine);
 
   function onSystem(o) {
     switch (o.subtype) {
@@ -2507,11 +3598,19 @@
         else if (o.status === 'tool_calls_truncated') notice(o.message || L('模型輸出被長度上限截斷，工具沒有執行。'), 'warn');
         break;
       case 'background_tasks_changed':
+        for (const t of Array.isArray(o.tasks) ? o.tasks : []) if (t) learnAgent(t.task_id, t.description, t.tool_use_id);
+        {
+          const alive = new Set((Array.isArray(o.tasks) ? o.tasks : []).filter(Boolean).flatMap((t) => [t.tool_use_id, S.agentTool.get(t.task_id)]));
+          for (const c of bgCards()) if (c.state === 'running' && !alive.has(c.id) && [...S.agentTool.values()].includes(c.id)) endSub(c, 'done');   // 認得編號、又不在清單裡＝已經結束
+        }
         wb.setBackgroundCount((Array.isArray(o.tasks) ? o.tasks : []).filter((t) => t && t.ambient !== true).length);
         break;
       case 'api_retry': retryNotice(o.message || L`伺服器忙，稍後重試（${o.attempt || '?'} 次）…`); break;
+      case 'task_started': case 'task_progress': learnAgent(o.task_id, o.description, o.tool_use_id); break;
       case 'task_notification': {
-        const card = S.tools.get(o.tool_use_id);
+        const pid = o.tool_use_id || S.agentTool.get(o.task_id);
+        const card = S.orphans.get(pid) || S.tools.get(pid);
+        if (card && card.bg) { endSub(card, o.status === 'completed' ? 'done' : o.status === 'failed' ? 'error' : 'stopped', o.summary, true); break; }
         if (card && card.kind === 'task' && !card.result && o.summary) {
           card.finalEl.classList.add('has');
           setMarkdown(card.finalEl, o.summary);
@@ -2543,15 +3642,21 @@
     if (req.tool_name === 'AskUserQuestion') {
       let card = S.tools.get(req.tool_use_id);
       if (!(card instanceof AskCard)) { card = new AskCard(S.ctxMain, req.tool_use_id, req.input); if (req.tool_use_id) S.tools.set(req.tool_use_id, card); }
-      card.activate(o.request_id, req.input);
-    } else {
-      S.perms.set(o.request_id, new PermCard(o.request_id, req));
-      updateJump();
+      if (!permMissing(req)) {      // 沒有題目的畫不成選擇題：用一般的卡，至少能拒絕
+        if (!card.el.parentNode || card.el.closest('.tool-b')) S.ctxMain.getTurn().appendChild(card.el);   // 子代理問的：卡片可能收著，要你回答的一定放在主聊天看得到的地方
+        if (card.activate(o.request_id, req.input)) return;
+      }
+      req.codenv_no_allow = true;      // 題目沒畫出來，不能按允許
+      card.el.remove();      // 只留核准卡這一張；選擇題還登記著，後來的內容和結果只更新它，不會再冒出第二張
     }
+    S.perms.set(o.request_id, new PermCard(o.request_id, req));
+    updateJump();
+    refreshAgentGroups();
   }
   function onResult(o) {
     for (const ctx of [S.ctxMain]) for (const m of ctx.msgs.values()) for (const b of m.blocks) { if (b.type === 'text' && !b.final) b.finish(); else if (b.type === 'thinking' && !b.final) b.finish(null, S.interrupted); }
     S.ctxMain.closeGroup(true);   // 這一輪結束：最後一組也收起
+    settleGroups();
     turnFooter(o);
     S.ctxMain.endTurn();
     const last = log.lastElementChild;
@@ -2564,6 +3669,12 @@
     for (const [u, t] of queued) { takeQueued(t); unconfirmed.set(u, t); }
     queued.clear();
     flushTimeline('update');
+  }
+  // 一筆一筆來（紀錄、同一筆裡的區塊、收尾時的卡片）：壞的那筆跳過、記一行，其餘照常。整批中斷的話，已經建好的卡片會留在表裡卻不在畫面上
+  function eachRecord(where, records, draw) {
+    for (const r of records || []) {
+      try { draw(r); } catch (e) { console.error(where + '：跳過畫不出來的一筆', r && r.type, e); }
+    }
   }
   // 排隊的訊息還沒被讀，程序就結束了 → 原本當成已送出、刪不掉；改成標「沒送到」＋刪除
   function markLost(t) {
@@ -2693,22 +3804,26 @@
       const prevHl = S.historyMode;
       S.historyMode = true;
       S.bulk = true;   // 整批載入：組直接收起，不做動畫、不量位置
-      for (const r of records || []) {
-        if (r && r.type === 'wbDivider') { S.ctxMain.endTurn(); notice(r.text, 'divider'); continue; }   // 換過模型：各家紀錄接起來的分隔線
-        if (r && r.type === 'wbBang') { bangHistoryTurn(r); continue; }                                   // 用 ! 跑過的指令（Swift 依時間插進來）
-        if (!r || (r.type !== 'user' && r.type !== 'assistant')) continue;
-        if (r.isMeta || r.isSidechain || r.isVisibleInTranscriptOnly) continue;
-        if (r.cwd && !S.cwd) { S.cwd = r.cwd; guessHome(r.cwd); }
-        if (r.isCompactSummary) { notice(L('（較早的對話已壓縮成摘要）')); continue; }
-        try { handle(r, false); } catch (e) { console.error('history', e); }
+      try {
+        eachRecord('history', records, (r) => {
+          if (r && r.type === 'wbDivider') { S.ctxMain.endTurn(); notice(r.text, 'divider'); return; }   // 換過模型：各家紀錄接起來的分隔線
+          if (r && r.type === 'wbBang') { bangHistoryTurn(r); return; }                                   // 用 ! 跑過的指令（Swift 依時間插進來）
+          if (!r || (r.type !== 'user' && r.type !== 'assistant')) return;
+          if (r.isMeta || r.isSidechain || r.isVisibleInTranscriptOnly) return;
+          if (r.cwd && !S.cwd) { S.cwd = r.cwd; guessHome(r.cwd); }
+          if (r.isCompactSummary) { notice(L('（較早的對話已壓縮成摘要）')); return; }
+          handle(r, false);
+        });
+        // 舊對話沒結果的工具：不要一直轉圈
+        eachRecord('history 收尾', S.tools.values(), (c) => { if (c.state === 'running' && c.setState) { c.setState('stopped'); c.refreshHead(); } });
+        endAllSubs('stopped');
+        S.ctxMain.endTurn();
+      } finally {
+        S.historyMode = prevHl;
+        S.bulk = false;
       }
-      // 舊對話沒結果的工具：不要一直轉圈
-      for (const c of S.tools.values()) if (c.state === 'running' && c.setState) { c.setState('stopped'); c.refreshHead(); }
-      S.ctxMain.endTurn();
-      S.historyMode = prevHl;
-      S.bulk = false;
       S.following = true;
-      stick();
+      pack();
       raf(stick);
       flushTimeline('replace');
     },
@@ -2717,21 +3832,26 @@
       const prevHl = S.historyMode;
       S.historyMode = true;
       S.batch++;   // 這一批新長出來的組直接收起；之前就在畫面上的組照常（可動畫、補捲動位置）
-      for (const r of records || []) {
-        if (!r || (r.type !== 'user' && r.type !== 'assistant')) continue;
-        if (r.isMeta || r.isSidechain || r.isVisibleInTranscriptOnly) continue;
-        if (r.cwd && !S.cwd) { S.cwd = r.cwd; guessHome(r.cwd); }
-        if (r.isCompactSummary) { notice(L('（較早的對話已壓縮成摘要）')); continue; }
-        try { handle(r, false); } catch (e) { console.error('historyAppend', e); }
+      try {
+        eachRecord('historyAppend', records, (r) => {
+          if (!r || (r.type !== 'user' && r.type !== 'assistant')) return;
+          if (r.isMeta || r.isSidechain || r.isVisibleInTranscriptOnly) return;
+          if (r.cwd && !S.cwd) { S.cwd = r.cwd; guessHome(r.cwd); }
+          if (r.isCompactSummary) { notice(L('（較早的對話已壓縮成摘要）')); return; }
+          handle(r, false);
+        });
+      } finally {
+        S.batch++;
+        S.historyMode = prevHl;
       }
-      S.batch++;
-      S.historyMode = prevHl;
       stick();
+      packNew();
       flushTimeline('append');
     },
     event(o) {
       if (typeof o === 'string') { try { o = JSON.parse(o); } catch (_) { return; } }
       try { handle(o, true); } catch (e) { console.error('wb.event', e, o); }
+      packNew();
     },
     clearQuotes() { selectedQuotes.clear(); renderQuotes(); },
     restoreQuotes(items) {
@@ -2781,6 +3901,7 @@
         n.dataset.qid = m.uuid;
         if (m.queued) { queued.set(m.uuid, n); queueNote(n, m.uuid, !!m.now); }
       }
+      if (!m.queued) S.interrupted = false;      // 跟使用者送出的一樣：新的一輪開始
       S.lastLocal = { uuid: m.uuid, el: n };
       S.magnet = true;
       stick();
@@ -2841,6 +3962,7 @@
     },
     // 程序結束：還沒被讀進去的（排隊中的、剛移進對話還沒確認的）都沒送到
     flushQueued() {
+      endAllSubs('stopped');
       if (!queued.size && !unconfirmed.size) return;
       for (const t of queued.values()) { takeQueued(t); markLost(t); }
       for (const t of unconfirmed.values()) markLost(t);
@@ -2859,6 +3981,7 @@
     // 背景工作 N 件進行中（0＝不顯示）；處理中（正在處理）時不顯示，兩行不混用
     setBackgroundCount(n) {
       S.bgCount = Math.max(0, n | 0);
+      if (!S.bgCount) endAllSubs('done');   // 已經沒有背景工作（含程序結束後清空）
       renderBgLine();
     },
     setBusy(b) {
@@ -2888,6 +4011,7 @@
         // 停下來時還在轉圈的思考收起來
         for (const m of S.ctxMain.msgs.values()) for (const b of m.blocks) if (b.type === 'thinking' && !b.final) b.finish(null, true);
         S.ctxMain.closeGroup(true);
+        settleGroups();
       }
       stick();
     },
@@ -2975,38 +4099,71 @@
     // 往上捲載入更早的：先排在看不見的暫存區，排好整塊插到最上面，捲動位置補回同樣的高度（畫面不跳）
     // more＝再更早還有沒有；沒有了就把頂端的提示拿掉
     historyPrepend(records, more) {
-      const box = el('div');
+      const box = el('div'), place = holdPlace(), use = holdUse();
       const saveLog = log, saveCtx = S.ctxMain, prevHl = S.historyMode, prevFollow = S.following;
+      const had = S.hadBefore = new Set([...S.tools.values(), ...S.orphans.values()]);   // 補載前就有的（可能正在跑）不動
       log = box; S.ctxMain = new Ctx(box, true); S.historyMode = true; S.following = false;
+      let tail = null, open = null;
       try {
-        for (const r of records || []) {
-          if (r && r.type === 'wbDivider') { S.ctxMain.endTurn(); notice(r.text, 'divider'); continue; }
-          if (r && r.type === 'wbBang') { bangHistoryTurn(r); continue; }
-          if (!r || (r.type !== 'user' && r.type !== 'assistant')) continue;
-          if (r.isMeta || r.isSidechain || r.isVisibleInTranscriptOnly) continue;
-          if (r.isCompactSummary) { notice(L('（較早的對話已壓縮成摘要）')); continue; }
-          try { handle(r, false); } catch (e) { console.error('historyPrepend', e); }
-        }
+        eachRecord('historyPrepend', records, (r) => {
+          if (r && r.type === 'wbDivider') { S.ctxMain.endTurn(); notice(r.text, 'divider'); return; }
+          if (r && r.type === 'wbBang') { bangHistoryTurn(r); return; }
+          if (!r || (r.type !== 'user' && r.type !== 'assistant')) return;
+          if (r.isMeta || r.isSidechain || r.isVisibleInTranscriptOnly) return;
+          if (r.isCompactSummary) { notice(L('（較早的對話已壓縮成摘要）')); return; }
+          handle(r, false);
+        });
+        tail = S.ctxMain.here();
+        open = S.ctxMain.group;
         S.ctxMain.endTurn();
-        // 結果在比較新的那頁（已經載過、當時還沒有這張卡）：不要一直轉圈
-        for (const c of S.tools.values()) if (c.state === 'running' && c.setState && c.el && box.contains(c.el)) { c.setState('stopped'); c.refreshHead(); }
+        // 結果在比較新的那頁（已經載過、當時還沒有這張卡）
+        eachRecord('historyPrepend 結果', [...S.stray], ([id, args]) => { const c = S.tools.get(id); if (c && !had.has(c)) { S.stray.delete(id); c.setResult(...args); } });
+        // 還是沒有結果的：不要一直轉圈
+        eachRecord('historyPrepend 收尾', S.tools.values(), (c) => { if (c.state === 'running' && c.setState && !had.has(c)) { c.setState('stopped'); c.refreshHead(); } });
+        eachRecord('historyPrepend 收尾', S.orphans.values(), (c) => { if (c.state === 'running' && !had.has(c)) endSub(c, 'stopped'); });   // 這頁補的子代理卡也一樣；真的還在跑的，下一個即時輸出會讓它再轉
       } finally {
-        log = saveLog; S.ctxMain = saveCtx; S.historyMode = prevHl; S.following = prevFollow;
+        log = saveLog; S.ctxMain = saveCtx; S.historyMode = prevHl; S.following = prevFollow; S.hadBefore = null;
+        finishOlder();
+        S.loadingOlder = false;      // 這頁出錯也要能再載入
+        const n = log.querySelector('.notice.more-top');
+        if (n) n.textContent = L('往上捲可以載入更早的訊息');
       }
-      const s = sc(), before = s.scrollHeight, top = s.scrollTop;
+      adoptOrphans();
+      const items = logItems().filter((n) => !n.matches('.more-top'));
+      let [top1, top2] = items;
+      if (top1) showAround(top1);      // 可能要接上內容：先還原，前後高度才量得準
       const old = log.querySelector('.notice.more-top');
       if (old) old.remove();
+      // 舊頁結尾的回覆還沒完：頁尾先拿掉，後面的才接得上。新頁開頭是補的子代理卡的話，它其實也在這一則裡
+      if (tail !== box.lastElementChild) tail = null;
+      const foot = tail && tail.querySelector(':scope > .turn-foot');
+      if (foot) foot.remove();
+      const olderGroup = agentGroupAt(box, 'last'), newerGroup = agentGroupAt(log, 'first');
+      if (olderGroup && newerGroup) newerGroup.takeBefore(olderGroup);
+      if (tail && top1 && top1._agents && top1._past) {
+        if (top2 && top2._past) { top2.prepend(top1); top1 = top2; }
+        // 後面接的不是回覆：這一則到補的卡為止。後面沒東西（對話最尾端）就不搬：接著來的子代理還要進同一組
+        else if (items.slice(1).some((n) => !blank(n))) { tail.append(top1); top1 = null; }
+      }
+      if (tail && top1 && top1._past && !top1._agents) {
+        const bulk = S.bulk;
+        S.bulk = true;      // 位置下面一起補，步驟組不要自己再補一次、也不做動畫
+        try { joinTurn(tail, open, top1); } finally { S.bulk = bulk; }
+      } else if (foot) tail.appendChild(foot);
+      const made = wrap([...box.children]);
       const first = log.firstChild;
       while (box.firstChild) log.insertBefore(box.firstChild, first);
+      dropEmptySegs();
       S.hasOlder = !!more;
       if (more) wb.moreAbove(true);
-      const deltaH = s.scrollHeight - before;
-      s.scrollTop = top + deltaH;
-      if (S.holdUnfollow) S.holdUnfollow.scrollTop += deltaH;
-      if (S.pinnedActive) S.pinnedActive.scrollTop += deltaH;
-      S.loadingOlder = false;
+      const moved = place();
+      use();
+      if (S.holdUnfollow) S.holdUnfollow.scrollTop += moved;
+      if (S.pinnedActive) S.pinnedActive.scrollTop += moved;
+      settle(made);
       renderQuotes();
       continueQuoteJump();
+      if (!moved && !S.following && sc().scrollTop <= 2) maybeLoadOlder();      // 整頁都併進收著的那組：還停在頂端，再往上捲也不會有捲動事件
       flushTimeline('prepend');
     },
     // 最上面放「往上捲載入更早的訊息」，捲到頂端附近就跟 App 要
@@ -3028,6 +4185,7 @@
       updateJump();
       reportTimelineActive();
     },
+    setKeepAll(on) { keepAll = !!on; segUpdate([...segs]); },
     setTimelineReporting(on) {
       const next = !!on;
       if (next === timelineReporting) {
@@ -3072,6 +4230,7 @@
       S.suppressAutoOlderUntil = jumpAt + 500;
       const apply = () => {
         if (!target.isConnected) return;
+        showAround(target);
         const s = sc();
         const r = turnRect(target, idx, s);
         const maxTop = Math.max(0, s.scrollHeight - s.clientHeight);
@@ -3113,7 +4272,7 @@
       const turns = logTurns();
       const bottom = (S.following && Math.abs(s.scrollTop - S.lastScrollTop) <= 2) || (!S.holdUnfollow && distFromBottom() < 6);
       if (!turns.length) return { bottom: true, qid: '', index: -1, fromEnd: 0, offset: 0 };
-      let idx = turns.findIndex((t, i) => turnRect(t, i, s).bottom > 0);
+      let idx = firstBelow(turns, 0, s);
       if (idx < 0) idx = turns.length - 1;
       const t = turns[idx];
       const qid = turnId(t);
@@ -3178,6 +4337,7 @@
       S.jumping = false;
       const apply = () => {
         if (!target.isConnected) return;
+        showAround(target);
         const s = sc();
         const r = turnRect(target, idx, s);
         const maxTop = Math.max(0, s.scrollHeight - s.clientHeight);
@@ -3196,8 +4356,20 @@
     // 網頁端補充：清空畫面（換對話時用）
     clear() { resetState(); flushTimeline('replace'); },
   };
-  const logTurns = () => [...log.children].filter((c) => c.classList && c.classList.contains('turn'));
+  const logTurns = () => logItems().filter((c) => c.classList && c.classList.contains('turn'));
   const turnId = (t) => t.dataset.qid || (t.dataset.bid ? 'bang:' + t.dataset.bid : '');
+  // 第一則底邊在 y 以下的。整段都在上面的看段就好，不必一則一則量
+  function firstBelow(turns, y, s) {
+    let above = null;
+    return turns.findIndex((t, i) => {
+      const g = segOf(t);
+      if (g) {
+        if (g === above) return false;
+        if (g.getBoundingClientRect().bottom <= y) { above = g; return false; }
+      }
+      return turnRect(t, i, s).bottom > y;
+    });
+  }
   function turnRect(t, idx, s) {
     if (typeof t.getBoundingClientRect === 'function') return t.getBoundingClientRect();
     const top = (typeof t.offsetTop === 'number' ? t.offsetTop : idx * 100) - s.scrollTop;
@@ -3293,16 +4465,15 @@
 
   function timelineTurns() {
     const out = [];
-    const collect = (parent) => {
-      if (!parent || !parent.children) return;
-      for (const c of parent.children) {
+    const collect = (items) => {
+      for (const c of items) {
         if (c.classList && c.classList.contains('turn') && (c.classList.contains('user') || c.classList.contains('assistant'))) {
           out.push(c);
         }
       }
     };
-    collect(log);
-    collect(queueBox);
+    collect(logItems());
+    collect(queueBox.children);
     return out;
   }
 
@@ -3352,11 +4523,8 @@
     if ((S.jumping && S.following) || distFromBottom() < 6) {
       return turns[turns.length - 1].dataset.tlid || '';
     }
-    const threshold = 40;
-    for (let i = 0; i < turns.length; i++) {
-      if (turnRect(turns[i], i, s).bottom > threshold) return turns[i].dataset.tlid || '';
-    }
-    return turns[turns.length - 1].dataset.tlid || '';
+    const i = firstBelow(turns, 40, s);
+    return turns[i < 0 ? turns.length - 1 : i].dataset.tlid || '';
   }
 
   function reportTimelineActive() {
@@ -3430,11 +4598,20 @@
     pendingQuoteJump = null;
     renderQuotes(false);
     log.innerHTML = '';
+    segs.clear();
+    segWatch.disconnect();
+    unsettled = [];
+    leftOver = false;
+    live.replaceChildren();
     S.tools.clear();
+    S.stray.clear();
     bangCards.clear();
     S.perms.clear();
     S.animating.clear();
     S.deferred.clear();
+    S.openGroups.clear();
+    S.orphans.clear();
+    S.agentGroups.clear();
     S.ctxMain = new Ctx(log, true);
     S.interrupted = false;
     S.hasOlder = false;
@@ -3496,7 +4673,16 @@
     }
     const p = e.target.closest('.path[data-path]');
     if (p) { e.preventDefault(); e.stopPropagation(); post({ type: 'open', path: absPath(p.dataset.path) }); return; }
-    const img = e.target.closest('.imgs img, .md img');
+    const pdfImg = e.target.closest('.md-pdf-img');
+    if (pdfImg) {
+      e.preventDefault();
+      e.stopPropagation();
+      const card = pdfImg.closest('.md-pdf');
+      const path = card && card.dataset.path;
+      if (path) post({ type: 'open', path: absPath(path) });
+      return;
+    }
+    const img = e.target.closest('.imgs img, .md img:not(.md-pdf-img)');
     if (img) {
       lightbox.innerHTML = '';
       lightbox.appendChild(el('img')).src = img.src;

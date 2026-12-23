@@ -555,6 +555,11 @@ enum UsageLog {
 
     static func record(_ observations: [Observation], at date: Date = Date()) {
         guard !observations.isEmpty else { return }
+        // 每次讀到新數字就更新今日基準。只在聊天室檢查上限時才算的話，歸零那一刻可能沒人在看，之後就少算。
+        if Thread.isMainThread, let week = observations.first(where: { $0.pool == claudeWeekPool }) {
+            _ = weeklyIncrease(ClaudeUsageWindow(name: "week (all models)", usedPercent: 100 - week.remaining,
+                                                 resetAt: week.resetAt, sourceTimeZone: nil), now: date)
+        }
         queue.async {
             do {
                 let url = try fileURL()
@@ -622,32 +627,77 @@ enum UsageLog {
         url.deletingLastPathComponent().appendingPathComponent("usage-log.1.jsonl")
     }
 
-    /// 同一週窗在午夜前兩小時內的最後讀數，缺少時使用當天第一筆。所有格共用同一基準。
-    private static var dailyBase: (day: Date, reset: Date, used: Int)?
+    private static var claudeWeekPool: String { "Claude Code · " + L("每週") }
+    /// 同一個窗的重置時間前後讀到會差幾秒。
+    private static func sameWindow(_ a: Date?, _ b: Date?) -> Bool {
+        guard let a, let b else { return false }
+        return abs(a.timeIntervalSince(b)) <= SyrtisQuotaConfig.resetAtToleranceSeconds
+    }
+    /// 同一週窗在午夜前兩小時內的最後讀數，缺少時使用當天第一筆；中途用量歸零（官方額外重置）就從 0 起算：
+    /// 歸零後第一次讀到時可能已經用了一些，那些也是歸零後的增加。所有格共用同一基準。
+    private static var dailyBase: (day: Date, reset: Date, used: Int, last: Int)?
     static func weeklyIncrease(_ window: ClaudeUsageWindow, now: Date) -> Int {
-        guard let reset = window.resetAt else { return 0 }
+        guard let reset = window.resetAt else {
+            // 剛歸零時官方可能只回 0%、不給重置時間；從這裡起算
+            if window.usedPercent == 0 { dailyBase?.used = 0; dailyBase?.last = 0 }
+            return 0
+        }
         let day = Calendar.current.startOfDay(for: now)
-        if dailyBase?.day != day || dailyBase?.reset != reset {
-            var used = window.usedPercent
+        if dailyBase?.day != day || !sameWindow(dailyBase?.reset, reset) {
+            var used = window.usedPercent, newer = window.usedPercent
             if let url = try? fileURL() {
                 var done = false
                 for file in [url, archiveURL(for: url)] where !done {
                     forEachTailLineReverse(file, maximumBytes: limit) { line in
                         guard line.contains("Claude Code"), let data = line.data(using: .utf8),
                               let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                              row["pool"] as? String == "Claude Code · " + L("每週"),
+                              row["pool"] as? String == claudeWeekPool,
                               let stamp = date(row["timestamp"]), stamp <= now,
                               let remaining = row["remaining"] as? Int else { return true }
-                        if stamp < day.addingTimeInterval(-7200) || date(row["resetAt"]) != reset { done = true; return false }
-                        used = 100 - remaining
+                        guard let rowReset = date(row["resetAt"]) else {
+                            // 沒有重置時間就認不出是哪一期，太舊的不能算成今天的歸零
+                            if stamp < day.addingTimeInterval(-7200) { done = true; return false }
+                            // 0% 而沒有重置時間＝那時剛歸零，之後用的都算；有用量卻沒有重置時間，分不出是哪一期，跳過
+                            if remaining == 100 { used = 0; done = true }
+                            else if stamp <= day {
+                                // 已經回溯到昨晚：那時的用量就是今天的起點，不能越過它把昨晚用的也算進來
+                                if 100 - remaining <= newer { used = min(used, 100 - remaining) }
+                                done = true
+                            }
+                            return !done
+                        }
+                        guard sameWindow(rowReset, reset) else {
+                            // 新窗（一週）是今天才開始的，舊窗在那之前就到期：用量全是今天的，跟少多少無關。
+                            // 要比新窗的開始時間、不能比現在：舊窗今天稍晚才到期時，過了那一刻重開 App 會突然多算整週。
+                            // 新窗昨天就開始的（昨晚離線時提早重置）分不出哪些是今天用的，不算。
+                            let started = reset.addingTimeInterval(-7 * 86400), slack = SyrtisQuotaConfig.resetAtToleranceSeconds
+                            let startedToday = started >= day.addingTimeInterval(-slack) && started <= now.addingTimeInterval(slack)
+                            // 舊窗還沒到期就換了新窗、重置時間往後換，用量又少一大截：今天提早重置（例如按了免費重置），也全是今天的。
+                            // 只少一點分不出是歸零還是讀數波動，寧可少算幾 %，不把整週用量算成今天。
+                            let zeroed = 100 - remaining - newer >= MaxTrip.zeroedDrop
+                            if startedToday && rowReset <= started.addingTimeInterval(slack)
+                                || (startedToday || stamp > day) && rowReset < reset && zeroed { used = 0 }
+                            done = true
+                            return false
+                        }
+                        // 由新往舊看：較舊的一筆高出一大截，代表中間歸零過，從 0 起算，更早的不算。
+                        if 100 - remaining - newer >= MaxTrip.zeroedDrop { used = 0; done = true; return false }
+                        if stamp < day.addingTimeInterval(-7200) { done = true; return false }
+                        newer = 100 - remaining
+                        used = min(used, newer)
                         done = stamp <= day
                         return !done
                     }
                 }
             }
-            dailyBase = (day, reset, used)
+            dailyBase = (day, reset, used, window.usedPercent)
         }
-        return max(0, window.usedPercent - (dailyBase?.used ?? window.usedPercent))
+        guard var base = dailyBase else { return 0 }
+        if base.last - window.usedPercent >= MaxTrip.zeroedDrop { base.used = 0 }
+        base.used = min(base.used, window.usedPercent)
+        base.last = window.usedPercent
+        dailyBase = base
+        return window.usedPercent - base.used
     }
 
     private static func latestValues(active: URL, archive: URL) throws -> [String: LatestValue] {
@@ -1370,12 +1420,16 @@ final class UsageMonitor: ObservableObject {
     }
 
     /// 確保只要有任何 Claude 額度，結果中一定包含「5 小時」這條（缺時補一條 `used=0`、`resets=尚未開始`、`isNotStarted=true`）。
+    /// CLI 印「0% used」又沒有重置時間也一樣：窗口還沒開始，或方案（例如 Ultra）沒有這個限制，畫面不能寫成剩 100%。
     static func ensuringFiveHourBucket(_ buckets: [UsageBucket]) -> [UsageBucket] {
         // 有解析到 Claude 的額度（例如每週）才補；完全沒資料或都是壞標籤時不憑空生一條
         guard buckets.contains(where: { $0.label == L("每週") || $0.label.hasSuffix(L("每週")) }) else { return buckets }
         let fiveLabel = L("5 小時")
-        if buckets.contains(where: { $0.label == fiveLabel }) {
-            return buckets
+        if let i = buckets.firstIndex(where: { $0.label == fiveLabel }) {
+            guard buckets[i].used == 0, buckets[i].resetAt == nil, buckets[i].resets.isEmpty else { return buckets }
+            var out = buckets
+            out[i] = UsageBucket(label: fiveLabel, used: 0, resets: L("尚未開始"), resetAt: nil, isNotStarted: true)
+            return out
         }
         var out = buckets
         out.insert(
@@ -1394,8 +1448,33 @@ final class UsageMonitor: ObservableObject {
         return UsageFreshness.evaluate(lastUpdatedAt: readAt, now: now, cycleMinutes: cycleMinutes)
     }
 
-    /// agy 帳號層級的新鮮度狀態（7a）：取樣超過 2 週期，或任一視窗 `resetAt` 已過皆視為非新鮮。
+    /// Codex、Copilot 查詢失敗後仍留著舊百分比，跟 Claude 一樣超過兩個週期就標舊。其他池另有自己的標示。
+    func poolFreshness(
+        _ pool: UsagePool,
+        now: Date = UsageMonitor.effectiveNow(),
+        cycleMinutes: Int = Prefs.shared.usageMinutes
+    ) -> UsageFreshness {
+        switch pool {
+        case .cc: return claudeFreshness(now: now, cycleMinutes: cycleMinutes)
+        case .codex: return UsageFreshness.evaluate(lastUpdatedAt: codexReadAt, now: now, cycleMinutes: cycleMinutes)
+        case .copilot: return UsageFreshness.evaluate(lastUpdatedAt: copilotReadAt, now: now, cycleMinutes: cycleMinutes)
+        default: return .fresh
+        }
+    }
+
+    /// 帳號列的標示：新鮮度與多久前的讀數；有窗不知道何時讀的，再加「時間不明」（跟合計用同一個判斷）。
     static func agyAccountFreshness(
+        _ account: AgySwapAccountDisplay,
+        now: Date = UsageMonitor.effectiveNow(),
+        cycleMinutes: Int = Prefs.shared.usageMinutes
+    ) -> (freshness: UsageFreshness, ageText: String?) {
+        let known = agyAccountReadingAge(account, now: now, cycleMinutes: cycleMinutes)
+        let parts = [known.ageText, AgyTotalSummary.lacksReadTime(account) ? L("時間不明") : nil].compactMap { $0 }
+        return (known.freshness, parts.isEmpty ? nil : parts.joined(separator: "｜"))
+    }
+    /// agy 帳號層級的新鮮度狀態（7a）：取樣超過 2 週期，或任一視窗 `resetAt` 已過皆視為非新鮮。
+    /// 只看知道時間的讀數；「資料已過期（…）」用這個，不把「時間不明」說成過期。
+    static func agyAccountReadingAge(
         _ account: AgySwapAccountDisplay,
         now: Date = UsageMonitor.effectiveNow(),
         cycleMinutes: Int = Prefs.shared.usageMinutes
@@ -2736,7 +2815,7 @@ final class UsageMonitor: ObservableObject {
                         showSwapHeader: true,
                         accountName: primary.name,
                         activeBadgeText: badge,
-                        ageText: primary.state == .cached ? primary.ageText : nil,
+                        ageText: primary.state == .cached ? primary.ageText : Self.agyAccountFreshness(primary).ageText,
                         statusText: nil,
                         isStatusError: false,
                         othersText: othersText,
@@ -2833,7 +2912,7 @@ final class UsageMonitor: ObservableObject {
                     }
                     return bucket
                 }
-                staleText = primary.flatMap { Self.agyAccountFreshness($0, now: now, cycleMinutes: cycleMinutes).ageText }
+                staleText = primary.flatMap { Self.agyAccountReadingAge($0, now: now, cycleMinutes: cycleMinutes).ageText }
             }
             let othersText = others > 0 ? L("另有 \(others) 個帳號") : nil
             let footerParts = [
@@ -2842,7 +2921,9 @@ final class UsageMonitor: ObservableObject {
                 othersText,
             ].compactMap { $0 }
             let baseFooter = footerParts.joined(separator: "｜")
-            let totalHint = totalSummary.map { L("（底列為 \($0.accountCount) 帳號合計）") }
+            let totalHint = totalSummary.map {
+                [L("（底列為 \($0.accountCount) 帳號合計）"), AgyTotalSummary.outdatedText(agySwapAccounts, now: now)].compactMap { $0 }.joined(separator: " ")
+            }
             let footer: String?
             if let totalHint {
                 footer = baseFooter.isEmpty ? totalHint.trimmingCharacters(in: .whitespaces) : baseFooter + totalHint
@@ -2852,7 +2933,7 @@ final class UsageMonitor: ObservableObject {
             return UsageGlanceGroup(
                 key: "agy",
                 name: primary.map { "agy (\($0.name))" } ?? "agy",
-                symbol: "sparkle",
+                symbol: AppIcons.agySymbol,
                 items: Self.agyGlanceItems(glanceBuckets, tips: [:], week: week, five: five),
                 footer: footer,
                 accountLabel: primary?.name,
@@ -2872,7 +2953,7 @@ final class UsageMonitor: ObservableObject {
         return UsageGlanceGroup(
             key: "agy",
             name: "agy",
-            symbol: "sparkle",
+            symbol: AppIcons.agySymbol,
             items: Self.agyGlanceItems(agyBuckets, tips: magpieQuotaTips, week: week, five: five),
             staleText: legacyStaleText
         ).markingExpired(now: now)
@@ -3013,7 +3094,7 @@ final class UsageMonitor: ObservableObject {
         if effectiveFreshness == .expiredReset {
             return ["\(row.label) —", L("已重置，待更新")]
         }
-        var lines = ["\(row.label) \(row.bucket.remaining)%"]
+        var lines = [row.bucket.isNotStarted ? "\(row.label) —" : "\(row.label) \(row.bucket.remaining)%"]
         let resets = displayResetText(for: row.bucket)
         if row.bucket.isNotStarted {
             lines.append(resets.isEmpty ? L("尚未開始") : resets)
@@ -3054,7 +3135,7 @@ final class UsageMonitor: ObservableObject {
                 syrtisUnreadable: syrtisReadResult.unreadable,
                 planMultipliers: planMultipliers
             ) {
-                lines.append(summary.title)
+                lines.append([summary.title, AgyTotalSummary.outdatedText(agySwapAccounts, now: now)].compactMap { $0 }.joined(separator: " "))
                 for row in summary.rows {
                     lines.append("\(row.displayLabel) \(row.percent)%")
                 }
@@ -3152,6 +3233,7 @@ final class UsageMonitor: ObservableObject {
         }
         if pool == .codex, !codexAccounts.isEmpty {
             var lines: [String] = []
+            if case .stale(let mins) = poolFreshness(.codex, now: now) { lines.append(UsageFreshness.ageLabel(minutes: mins)) }
             let paidAccounts = codexAccounts.filter { !$0.plan.lowercased().contains("free") }
             let freeAccounts = UsageMonitor.codexFreeAccounts(codexAccounts)
             for account in paidAccounts {
@@ -3191,7 +3273,7 @@ final class UsageMonitor: ObservableObject {
             return lines
         }
         var lines: [String] = []
-        if pool == .cc, case .stale(let mins) = claudeFreshness(now: now) {
+        if case .stale(let mins) = poolFreshness(pool, now: now) {
             lines.append(UsageFreshness.ageLabel(minutes: mins))
         }
         if pool == .cc, let expiry = claudeLoginExpiry, let info = Self.loginExpiryText(expiresAt: expiry.expiresAt, now: now) {
@@ -4618,13 +4700,9 @@ enum UsagePool: String, CaseIterable {
         case .local: L("本機模型")
         }
     }
-    /// 名字左邊的圖示（跟模型清單分頁同一套）
-    var icon: ModelTab { switch self { case .cc, .claudeAgy: .claude; case .gemini: .gemini; case .codex: .chatgpt; case .copilot: .copilot; case .local: .local } }
-    /// 實際畫的圖示：Gemini（agy）那組用 Antigravity 去背的「A」（App 沒裝才退回 Gemini 星芒），其他照 icon
-    var glyph: AppIcons.Glyph? {
-        if self == .gemini, let g = AppIcons.glyph(for: "agy") { return g }
-        return icon.image.map { AppIcons.Glyph(image: $0, template: icon.monochrome) }
-    }
+    /// 名字左邊的圖示（跟模型清單分頁同一套）。經 agy 的兩組都是 agy 的「A」：圖示代表工具，文字才寫模型
+    var icon: ModelTab { switch self { case .cc: .claude; case .gemini, .claudeAgy: .agy; case .codex: .chatgpt; case .copilot: .copilot; case .local: .local } }
+    var glyph: AppIcons.Glyph? { icon.image.map { AppIcons.Glyph(image: $0, template: icon.monochrome) } }
 
     /// 對話存的模型代號 → 顯示名稱（agy:gemini-4-hydrogen-medium → Gemini 4 Hydrogen）；nil＝Claude Code 的預設
     static func modelName(_ model: String?) -> String {
@@ -4943,7 +5021,8 @@ struct UsageRowView: View {
         let effectiveFreshness: UsageFreshness = b.isResetExpired(now: now) ? .expiredReset : freshness
         let isExpiredReset = (effectiveFreshness == .expiredReset)
         let isDimmed = effectiveFreshness.isDimmed
-        let valueColor: Color = isDimmed ? .secondary : UsageRowView.color(b.remaining)
+        let hidesPercent = isExpiredReset || b.isNotStarted
+        let valueColor: Color = isDimmed || b.isNotStarted ? .secondary : UsageRowView.color(b.remaining)
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .center, spacing: 6) {
                 if let gl = row.pool.glyph {
@@ -4954,7 +5033,7 @@ struct UsageRowView: View {
                     .foregroundStyle(isDimmed ? .secondary : .primary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
-                Text(isExpiredReset ? "—" : "\(b.remaining)%")
+                Text(hidesPercent ? "—" : "\(b.remaining)%")
                     .font(InterfaceFont.swiftUIFont(size: 15 * s, weight: .semibold)).monospacedDigit()
                     .foregroundStyle(valueColor)
                     .fixedSize()
@@ -4962,7 +5041,7 @@ struct UsageRowView: View {
             GeometryReader { g in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(0.1))
-                    if !isExpiredReset {
+                    if !hidesPercent {
                         Capsule().fill(valueColor).frame(width: g.size.width * CGFloat(b.remaining) / 100)
                     }
                 }
@@ -5062,7 +5141,7 @@ struct UsagePanel: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(L("看全部的用量（Claude、Gemini、ChatGPT、Copilot）"))
+                .help(L("看全部的用量（Claude、agy、ChatGPT、Copilot）"))
                 Spacer()
                 if m.loading { ProgressView().controlSize(.mini) }
                 else {
@@ -5136,7 +5215,13 @@ struct UsagePanel: View {
                 } else if p == .cc {
                     UsagePanelClaudeSection(m: m, store: store, accountManager: store.claudeAccountManager)
                 } else {
-                    ForEach(m.rows(p)) { r in UsageRowView(row: r, freshness: .fresh) }
+                    let freshness = m.poolFreshness(p)
+                    if case .stale(let mins) = freshness {
+                        Text(UsageFreshness.ageLabel(minutes: mins))
+                            .font(InterfaceFont.swiftUIFont(size: 10 * s))
+                            .foregroundStyle(.tertiary)
+                    }
+                    ForEach(m.rows(p)) { r in UsageRowView(row: r, freshness: freshness) }
                     // 這個池是哪些格、哪個模型在用
                     ActiveUsageModelsView(models: store.modelsInCurrentWindow(p))
                     PoolNote(m: m, pool: p)
@@ -5850,7 +5935,7 @@ struct UsageFullPage: View {
     private func standardCard(_ p: UsagePool) -> some View {
         let now = UsageMonitor.effectiveNow()
         let cycleMinutes = max(1, Prefs.shared.usageMinutes)
-        let cardFreshness: UsageFreshness = (p == .cc) ? m.claudeFreshness(now: now, cycleMinutes: cycleMinutes) : .fresh
+        let cardFreshness = m.poolFreshness(p, now: now, cycleMinutes: cycleMinutes)
         let staleAgeText: String? = {
             if case .stale(let mins) = cardFreshness { return UsageFreshness.ageLabel(minutes: mins) }
             return nil
@@ -5976,10 +6061,7 @@ struct UsageFullPage: View {
     /// 合計區塊：使用獨立的簡單列畫面，不複用 `UsageRowView`、不顯示重置時間。
     private func agyTotalSection(_ summary: AgyTotalSummary) -> some View {
         return VStack(alignment: .leading, spacing: 7 * s) {
-            Text(summary.title)
-                .font(InterfaceFont.swiftUIFont(size: 12 * s, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            AgyTotalHeader(title: summary.title, outdated: AgyTotalSummary.outdatedText(m.agySwapAccounts, now: UsageMonitor.effectiveNow()))
             ForEach(summary.rows) { row in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .center, spacing: 6) {
@@ -6245,6 +6327,7 @@ struct UsageFullPage: View {
     private func codexAccountsCard() -> some View {
         let paidAccounts = m.codexAccounts.filter { !$0.plan.lowercased().contains("free") }
         let freeAccounts = UsageMonitor.codexFreeAccounts(m.codexAccounts)
+        let freshness = m.poolFreshness(.codex)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 if let gl = UsagePool.codex.glyph {
@@ -6252,9 +6335,14 @@ struct UsageFullPage: View {
                         .aspectRatio(contentMode: .fit).frame(width: 15 * s, height: 15 * s)
                 }
                 Text(UsagePool.codex.title).font(InterfaceFont.swiftUIFont(size: 13 * s, weight: .semibold)).foregroundStyle(.secondary).lineLimit(1)
+                if case .stale(let mins) = freshness {
+                    Spacer(minLength: 4)
+                    Text(UsageFreshness.ageLabel(minutes: mins))
+                        .font(InterfaceFont.swiftUIFont(size: 10.5 * s)).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
+                }
             }
             VStack(alignment: .leading, spacing: 10 * s) {
-                ForEach(paidAccounts) { account in codexPaidAccount(account) }
+                ForEach(paidAccounts) { account in codexPaidAccount(account, freshness: freshness) }
             }
             .background(cardFrame("codex:paid"))
             if !freeAccounts.isEmpty {
@@ -6263,6 +6351,7 @@ struct UsageFullPage: View {
                         .font(InterfaceFont.swiftUIFont(size: 11.5 * s, weight: .semibold)).foregroundStyle(.secondary)
                     ForEach(freeAccounts) { account in codexFreeAccount(account) }
                 }
+                .opacity(freshness.isDimmed ? 0.65 : 1.0)
                 .background(cardFrame("codex:free"))
             }
         }
@@ -6271,7 +6360,7 @@ struct UsageFullPage: View {
         .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.05)))
     }
 
-    private func codexPaidAccount(_ account: CodexUsageAccountQuota) -> some View {
+    private func codexPaidAccount(_ account: CodexUsageAccountQuota, freshness: UsageFreshness) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 Text(account.displayPlan).font(InterfaceFont.swiftUIFont(size: 12 * s, weight: .semibold))
@@ -6284,7 +6373,7 @@ struct UsageFullPage: View {
                 Text(account.maskedUser).font(InterfaceFont.swiftUIFont(size: 10 * s, design: .monospaced)).foregroundStyle(.tertiary).lineLimit(1)
             }
             ForEach(account.buckets) { bucket in
-                UsageRowView(row: UsageRow(pool: .codex, label: bucket.label, bucket: bucket))
+                UsageRowView(row: UsageRow(pool: .codex, label: bucket.label, bucket: bucket), freshness: freshness)
             }
             if account.resetCredits > 0 {
                 HStack(alignment: .top, spacing: 6) {
@@ -7293,7 +7382,7 @@ struct UsageGlanceGroup {
         for (i, it) in items.enumerated() {
             if i > 0 { out.append((compact ? "·" : " · ", false)) }
             if let t = it.tag { out.append((compact ? t : t + " ", false)) }
-            if let b = it.bucket, !b.isExpiredReset { out.append(("\(b.remaining)" + (tight && i < items.count - 1 ? "" : "%"), staleText == nil && UsageRowView.isLow(b.remaining))) }
+            if let b = it.bucket, !b.isExpiredReset, !b.isNotStarted { out.append(("\(b.remaining)" + (tight && i < items.count - 1 ? "" : "%"), staleText == nil && UsageRowView.isLow(b.remaining))) }
             else { out.append(("—", false)) }
         }
         return out
@@ -7365,7 +7454,8 @@ extension UsageMonitor {
             }
             let bucket = UsageBucket(label: label, used: window.usedPercent,
                                      resets: window.resetAt.map(when) ?? "", resetAt: window.resetAt,
-                                     isExpiredReset: window.resetAt.map { $0 <= Date() } ?? false)
+                                     isExpiredReset: window.resetAt.map { $0 <= Date() } ?? false,
+                                     isNotStarted: window.isIdle)
             return glanceItem(bucket, what: "Claude " + label)
         }
         return [UsageGlanceGroup(key: "cc", name: "Claude", symbol: "asterisk", items: items,
@@ -7395,8 +7485,12 @@ extension UsageMonitor {
                                     footer: claudeFooter,
                                     staleText: claudeStaleText)]
         if CodexBridge.installed || !codexBuckets.isEmpty || !codexAccounts.isEmpty {
+            var codexStale: String?
+            if case .stale(let mins) = poolFreshness(.codex, now: now, cycleMinutes: cycleMinutes) { codexStale = UsageFreshness.ageLabel(minutes: mins) }
             out.append(UsageGlanceGroup(key: "codex", name: "Codex", symbol: "hexagon",
-                                        items: Self.codexGlanceItems(accounts: codexAccounts, fallback: codexBuckets)))
+                                        items: Self.codexGlanceItems(accounts: codexAccounts, fallback: codexBuckets),
+                                        footer: codexStale.map { L("資料已過期（\($0)）") },
+                                        staleText: codexStale))
         }
         if AgyBridge.enabled || !agyBuckets.isEmpty || usesSwapAccountDisplay {
             out.append(agyGlanceGroup(now: now, cycleMinutes: cycleMinutes))

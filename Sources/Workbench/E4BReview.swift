@@ -21,10 +21,18 @@ enum E4BReview {
         return (UInt64(stats.free_count) + UInt64(stats.inactive_count) + UInt64(stats.speculative_count) + UInt64(stats.purgeable_count)) * page
     }
 
-    static func review(handoffFile: URL, conversationTitle: String) {
+    /// 測試用：接住要交給模型的內容，不連本機伺服器、不看記憶體、不掃使用者的技能與記憶資料夾
+    static var testSend: ((String) -> Void)?
+
+    /// sandbox＝這份交接是沙盒聊天室的：模型伺服器在沙盒外，內容不能交給它，只留一句說明（跟其他結果同一個地方：事件紀錄「E4B 檢討」）
+    static func review(handoffFile: URL, conversationTitle: String, sandbox: Bool) {
         guard Prefs.shared.e4bDailyReviewEnabled else { return }
-        let ram = availableRAM
-        guard ram >= minimumAvailableRAM else {
+        guard !sandbox else {
+            EventLog.log("E4B 檢討", "「\(conversationTitle)」：沙盒聊天室不做檢討")
+            submitColdReport()      // 只看技能與記憶檔的日期，不讀對話
+            return
+        }
+        guard testSend != nil || availableRAM >= minimumAvailableRAM else {
             EventLog.log("E4B 檢討", "可用記憶體低於 9 GB，略過推論")
             submitColdReport()
             return
@@ -43,6 +51,7 @@ enum E4BReview {
 
         <<<交接資料>>>\n\(String(text.prefix(24_000)))\n<<<資料結束>>>
         """
+        if let testSend { return testSend(prompt) }
         let body: [String: Any] = ["model": Self.model, "temperature": 0.2, "max_tokens": 1400,
                                    "messages": [["role": "user", "content": prompt]]]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -84,6 +93,7 @@ enum E4BReview {
 
     /// 以對話紀錄中的實際文字作為提及證據；檔案時間只提供保守候選，報告明確標示待確認。
     private static func submitColdReport() {
+        guard testSend == nil else { return }
         let cutoff = Date().addingTimeInterval(-30 * 24 * 3600)
         let home = Edition.home
         var candidates: [(String, Date)] = []

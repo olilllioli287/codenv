@@ -122,7 +122,7 @@ enum ClaudeSessions {
     /// 匯入標題遮罩：先過濾 `<private>…</private>` 再遮明確前綴金鑰；遮罩修剪後為空時沿用「（沒有內容）」。
     static func sanitizeTitle(_ raw: String, maxLength: Int? = nil) -> String {
         let redacted = KeyScan.redact(PrivateSegments.redact(raw), strongOnly: true)
-        let firstLine = redacted.split(separator: "\n").first.map(String.init) ?? ""
+        let firstLine = redacted.textLines(omittingEmpty: true).first.map(String.init) ?? ""
         let clipped = maxLength.map { String(firstLine.prefix($0)) } ?? firstLine
         let trimmed = clipped.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? emptyTitleFallback : trimmed

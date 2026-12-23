@@ -228,10 +228,11 @@ struct ClaudeEnvironment: Equatable {
     }
 
     // 唯讀查詢只開啟歷史所在路徑，不補鏈、不探測、不變更帳號狀態。
-    static func historyURL(_ account: ClaudeAccount, cwd: String, session: UUID) throws -> URL {
+    /// allowDisabled 只給「把對話帶離停用帳號」用；目錄身分、擁有者與連結的檢查照舊，對不上仍拒絕。
+    static func historyURL(_ account: ClaudeAccount, cwd: String, session: UUID, allowDisabled: Bool = false) throws -> URL {
         let invalid = ClaudeBlock("歷史目錄或檔案異常")
         let path = parent + "/" + account.id.uuidString
-        guard !parent.isEmpty, !account.disabled, account.configDirectory == path,
+        guard !parent.isEmpty, allowDisabled || !account.disabled, account.configDirectory == path,
               let identity = account.rootIdentity else { throw invalid }
         let base = URL(fileURLWithPath: parent)
         let outer = try ClaudeDirectory.openPath(base.deletingLastPathComponent().path)
@@ -597,6 +598,15 @@ enum ClaudeTestRoots {
         unitRoot?.appendingPathComponent(".claude").path ?? ClaudeEnvironment.flag("--claude-home") ?? state?.appendingPathComponent(".claude").path
     }
 
+    /// 隔離實例自己行程的環境變數：直接繼承行程環境的子程序（例如看板的背景執行器）靠這些找到測試資料。
+    static func isolationVariables(state: String, home: String) -> [String: String] {
+        ["CODENV_STATE_DIR": state,
+         "CODENV_COLLAB_FILE": state + "/collab.json",
+         "CODENV_BROWSER_DIR": state + "/browser",
+         "CODENV_COMPACT_DIR": state + "/compact-state",
+         "CODENV_CLAUDE_HOME": home]
+    }
+
     static func preflight(readOnly: Bool = false) throws {
         let args = CommandLine.arguments
         guard ClaudeEnvironment.testing || args.contains("--claude-accounts-dir") else { return }
@@ -743,9 +753,7 @@ enum ClaudeTestRoots {
         // XCTest 共用行程，避免改動其他測試的環境變數。
         if unitRoot != nil { return }
         for key in ProcessInfo.processInfo.environment.keys where ClaudeEnvironment.shouldScrubInheritedEnvironmentKey(key) { unsetenv(key) }
-        setenv("CODENV_STATE_DIR", state, 1)
-        setenv("CODENV_COMPACT_DIR", state + "/compact-state", 1)
-        setenv("CODENV_CLAUDE_HOME", home, 1)
+        for (key, value) in Self.isolationVariables(state: state, home: home) { setenv(key, value, 1) }
         if let agy = ClaudeEnvironment.flag("--agy-bin") { setenv("CODENV_TEST_AGY_BIN", agy, 1) }
         if let cli = ClaudeEnvironment.flag("--chat-claude") { setenv("CODENV_CLAUDE_PATH", cli, 1) }
     }

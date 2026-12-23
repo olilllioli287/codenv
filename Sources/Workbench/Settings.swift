@@ -66,6 +66,7 @@ struct SettingsView: View {
             LocalModelsPage().tabItem { Label(L("本機模型"), systemImage: "cpu") }.tag("local")
             KeyVaultPage().tabItem { Label(L("金鑰"), systemImage: "key") }.tag("keys-vault")
             SchedulesPage(store: store).tabItem { Label(L("排程"), systemImage: "clock") }.tag("schedules")
+            if RemoteService.available { RemotePage().tabItem { Label(L("手機"), systemImage: "iphone") }.tag("remote") }   // 公版沒有手機版
             DataPage(store: store).tabItem { Label(L("資料"), systemImage: "folder") }.tag("data")
         }
         .frame(width: 860, height: 580)
@@ -170,10 +171,11 @@ struct WindowsPage: View {
             }
         }
         .alert(deleteSessionTitle, isPresented: Binding(get: { askDeleteSession != nil }, set: { if !$0 { askDeleteSession = nil } })) {
-            Button(L("刪除"), role: .destructive) { if let id = askDeleteSession { store.deleteSession(id); if selection == .session(id) { selection = nil } }; askDeleteSession = nil }
+            Button(L("刪除"), role: .destructive) { if let id = askDeleteSession { store.removeSession(id); if selection == .session(id) { selection = nil } }; askDeleteSession = nil }
             Button(L("取消"), role: .cancel) { askDeleteSession = nil }
         } message: {
-            Text(L("只刪版面，裡面的對話都會留在側欄和「沒擺的對話」。"))
+            if let s = askedSession, s.isCommander { Text(store.sessionRemovalPrompt(s).info) }
+            else { Text(L("只刪版面，裡面的對話都會留在側欄和「沒擺的對話」。")) }
         }
         .onChange(of: prefs.webFeaturesEnabled) { _, enabled in
             if !enabled { selection = nil; editing = nil; drag.dragging = nil; drag.hover = nil }
@@ -181,9 +183,10 @@ struct WindowsPage: View {
     }
 
     private var deleteSessionTitle: String {
-        let name = askDeleteSession.flatMap { id in store.sessions.first { $0.id == id }?.name } ?? ""
-        return L("刪除 Session「\(name)」？")
+        if let s = askedSession, s.isCommander { return store.sessionRemovalPrompt(s).title }
+        return L("刪除 Session「\(askedSession?.name ?? "")」？")
     }
+    private var askedSession: SessionLayout? { askDeleteSession.flatMap { id in store.sessions.first { $0.id == id } } }
 
     // MARK: 樹
 

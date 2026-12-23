@@ -170,10 +170,10 @@ final class CommanderStuck: ObservableObject {
         }
 
         if type == "result" {
+            store?.releaseAbandonedWaits(in: id)
             let hadGuard = guards.remove(id) != nil || hasUnacknowledgedInput
             let detail = (event["result"] as? String ?? L("引擎回報執行錯誤"))
                 .components(separatedBy: .newlines).joined(separator: " ")
-            let manualStop = detail.localizedCaseInsensitiveContains("[Request interrupted by user]")
             let stopped = TerminalTurnTracker.isStopped(event)
             // 只有非 --wait 的進行中派工會由 commanderDispatchEvent 統一消耗結果；通知偏好不應讓錯誤走備援通知。
             // waitMode == true（send --wait）與終結冪等紀錄不得抑制失敗／停止監督通知。
@@ -186,7 +186,7 @@ final class CommanderStuck: ObservableObject {
                         if hadGuard, let notice = TerminalTurnTracker.supervisionNotice(conversation: conversation.title, event: event) {
                             queueSupervisionNotice(conv: chief, text: notice)
                         }
-                    } else if event["is_error"] as? Bool == true, !manualStop {
+                    } else if event["is_error"] as? Bool == true {
                         let redacted = Self.redactFailureNotice(detail)
                         let short = redacted.count > 500 ? String(redacted.prefix(500)) + "…" : redacted
                         if let notice = TerminalTurnTracker.supervisionNotice(conversation: conversation.title, event: event, detail: short) {

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // GitHub Copilot 經 Copilot CLI（GitHub 官方的命令列工具 copilot，用 GitHub 帳號登入）：
@@ -12,11 +13,12 @@ final class CopilotBridge {
     static let models: [(id: String, name: String)] = [
         ("auto", "Copilot Auto"),
     ]
-    /// 思考強度 → Auto 的偏好：低＝省（efficiency）、中＝平衡（balance）、高＝聰明（intelligence）
+    /// 思考強度 → Auto 的偏好：高＝聰明（intelligence），低和中＝平衡（balance）。
+    /// 省（efficiency）在 Copilot CLI 1.0.129 拿掉了，還送它 copilot 會直接結束、整個聊天室開不起來
     static let levels = ["low", "medium", "high"]
     static let defaultLevel = "medium"
     static func tier(_ effort: String?) -> String {
-        switch effort { case "low": "efficiency"; case "high": "intelligence"; default: "balance" }
+        effort == "high" ? "intelligence" : "balance"
     }
     static func name(_ model: String) -> String { models.first { $0.id == model }?.name ?? model }
 
@@ -54,6 +56,27 @@ final class CopilotBridge {
         appDefaults.set(all, forKey: "copilotSessions")
     }
 
+    static func backupSessionID(_ s: String, for id: UUID) {
+        var all = appDefaults.dictionary(forKey: "copilotSessionBackups") as? [String: [String]] ?? [:]
+        if all[id.uuidString]?.last != s { all[id.uuidString, default: []].append(s) }
+        appDefaults.set(all, forKey: "copilotSessionBackups")
+    }
+    /// 「那段對話不存在」：錯誤要點名這個編號、而且缺的就是 session 本身。整句比對，不是找字：
+    /// CLI 的 `Cannot resume session 'X': session not found`、`Session not found: X`、`Session not found for sessionId: X`，
+    /// 或 ACP 的 resource not found（-32002）而資源正好是 X。
+    /// 它底下的檔案（sessions/X/files/…）、別的 session、沒點名的、讀取失敗（was found but could not be loaded）都不算；分不清就當成還在，不蓋舊編號。
+    static func isSessionMissing(_ error: [String: Any], sessionID: String) -> Bool {
+        guard !sessionID.isEmpty else { return false }
+        let id = NSRegularExpression.escapedPattern(for: sessionID)
+        let data = error["data"] as? [String: Any]
+        let texts = [error["message"], error["data"], data?["details"], data?["message"]].compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let whole = "^(?:Cannot resume session '\(id)': session not found|session not found(?: for sessionId)?: '?\(id)'?)\\.?$"
+        if texts.contains(where: { $0.range(of: whole, options: [.regularExpression, .caseInsensitive]) != nil }) { return true }
+        guard (error["code"] as? NSNumber)?.intValue == -32002 else { return false }
+        if let uri = data?["uri"] as? String { return uri == sessionID }
+        return texts.contains { $0.range(of: "^Resource not found: '?\(id)'?$", options: [.regularExpression, .caseInsensitive]) != nil }
+    }
+
     /// 自己記的 Claude 格式紀錄（給 loadHistory 讀）；測試 App 寫到暫存資料夾
     static func transcript(for id: UUID) -> URL {
         let base = appDefaults === UserDefaults.standard
@@ -73,6 +96,7 @@ final class CopilotBridge {
     // 測試可注入暫存 session 儲存；正式呼叫維持 appDefaults。
     private let loadSessionID: () -> String?
     private let saveSessionID: (String) -> Void
+    private let backupSessionID: (String) -> Void
     /// 寫一行 JSON-RPC 給 copilot（ChatSession 給的，不經過翻譯）
     var send: (([String: Any]) -> Void)?
     /// 交給畫面的事件（Claude 格式）
@@ -89,6 +113,13 @@ final class CopilotBridge {
         guard let index = queue.firstIndex(where: { $0.uuid == id }) else { return false }
         queue.remove(at: index)
         return true
+    }
+
+    /// 設定重開時把還沒開始的訊息整批交出去（照順序，由 ChatSession 送進新程序）
+    func takeQueuedMessages() -> [[String: Any]] {
+        let taken = queue.map { ["type": "user", "uuid": $0.uuid, "message": $0.msg] as [String: Any] }
+        queue.removeAll()
+        return taken
     }
 
     #if DEBUG
@@ -114,7 +145,10 @@ final class CopilotBridge {
     private var toolOutput: [String: String] = [:]
     private var toolDone: Set<String> = []
     private var started = Date()
+    private var loadRetried = false
+    private var startedFresh = false
     private var startupFailure: String?
+    private var closed = false
     var onStartupFailure: (() -> Void)?
 
     init(
@@ -123,7 +157,8 @@ final class CopilotBridge {
         model: String,
         transcriptURL: URL? = nil,
         loadSessionID: (() -> String?)? = nil,
-        saveSessionID: ((String) -> Void)? = nil
+        saveSessionID: ((String) -> Void)? = nil,
+        backupSessionID: ((String) -> Void)? = nil
     ) {
         self.session = session
         self.directory = directory
@@ -131,6 +166,7 @@ final class CopilotBridge {
         self.transcriptURL = transcriptURL ?? Self.transcript(for: session)
         self.loadSessionID = loadSessionID ?? { Self.sessionID(for: session) }
         self.saveSessionID = saveSessionID ?? { Self.setSessionID($0, for: session) }
+        self.backupSessionID = backupSessionID ?? { Self.backupSessionID($0, for: session) }
     }
 
     // MARK: 送進去
@@ -184,6 +220,13 @@ final class CopilotBridge {
         send?(["jsonrpc": "2.0", "method": "session/cancel", "params": ["sessionId": s]])
     }
 
+    /// 程序被關掉（設定重開、換引擎）：這輪的 result 可能正是關掉的原因，回到 reply 之後不能再取件、記錄或回送
+    func close() {
+        closed = true
+        send = nil
+        emit = nil
+    }
+
     /// ⌃ Enter：ACP 沒有插話，改成這則排到最前面、停下正在做的這一輪，停好馬上送
     func steer(_ uuid: String) {
         guard let i = queue.firstIndex(where: { $0.uuid == uuid.lowercased() }) else { return }
@@ -195,12 +238,12 @@ final class CopilotBridge {
 
     /// 閒著、有排隊的就送下一則
     private func next() {
-        guard let s = sessionID, !busy, !loading, !queue.isEmpty else { return }
+        guard !closed, let s = sessionID, !busy, !loading, !queue.isEmpty else { return }
         let q = queue.removeFirst()
         #if DEBUG
         if let sendForTest { sendForTest(q.uuid); return }
         #endif
-        record(["type": "user", "message": q.msg])
+        record(["type": "user", "uuid": q.uuid, "message": q.msg])
         busy = true
         started = Date()
         emit?(["type": "user", "isReplay": true, "uuid": q.uuid, "message": ["role": "user", "content": []]])
@@ -220,13 +263,18 @@ final class CopilotBridge {
     }
 
     private func answer(_ id: Any, _ options: [[String: Any]], _ kind: String) {
-        // 照種類挑它給的選項；找不到「永遠允許」就退回「允許一次」
-        let pick = options.first { $0["kind"] as? String == kind } ?? options.first { ($0["kind"] as? String)?.hasPrefix(kind.hasPrefix("allow") ? "allow" : "reject") == true }
-        guard let opt = pick?["optionId"] as? String else {
+        // 允許只認一模一樣的選項：沒有「允許一次」時不能換成「永遠允許」。拒絕哪一種都可以
+        guard let opt = Self.optionID(options, kind) ?? (kind.hasPrefix("reject") ? Self.optionID(options, "reject") : nil) else {
             send?(["jsonrpc": "2.0", "id": id, "result": ["outcome": ["outcome": "cancelled"]]])
             return
         }
         send?(["jsonrpc": "2.0", "id": id, "result": ["outcome": ["outcome": "selected", "optionId": opt]]])
+    }
+
+    /// kind 給 "reject" 時，任何一種拒絕都算
+    private static func optionID(_ options: [[String: Any]], _ kind: String) -> String? {
+        options.lazy.filter { let k = $0["kind"] as? String; return k == kind || (kind == "reject" && k?.hasPrefix("reject") == true) }
+            .compactMap { $0["optionId"] as? String }.first
     }
 
     /// Claude 格式的訊息內容 → ACP 的 prompt（文字、圖片）
@@ -272,19 +320,41 @@ final class CopilotBridge {
         case "session/new", "session/load":
             loading = false
             if let err {
-                // 接不回去（例如紀錄被刪了）：開一段新的
-                if method == "session/load" { call("session/new", ["cwd": directory, "mcpServers": []]) }
-                else { failStartup(L("Copilot 開不了對話：") + Self.errorMessage(err)) }
+                guard method == "session/load", let old = loadSessionID() else {
+                    failStartup(L("Copilot 開不了對話：") + Self.errorMessage(err))
+                    return
+                }
+                let message = Self.errorMessage(err)
+                if Self.isSessionMissing(err, sessionID: old) {
+                    // 那段真的不在了（紀錄被刪）：舊編號先備份再開新的，並說清楚模型沒有前文
+                    backupSessionID(old)
+                    EventLog.log("Copilot 接回", "\(session.uuidString)：舊 session=\(old) 不存在，開新的")
+                    startedFresh = true
+                    call("session/new", ["cwd": directory, "mcpServers": []])
+                } else if CodexBridge.isTemporaryResumeError(message), !loadRetried {
+                    loadRetried = true
+                    loading = true
+                    call("session/load", ["sessionId": old, "cwd": directory, "mcpServers": []])
+                } else {
+                    // 網路、登入等問題：不開新的、不動舊編號，下次送出再接一次
+                    failStartup(L("Copilot 接不回舊對話，原本的對話編號沒有動，排除問題後再送一次：") + message)
+                }
                 return
             }
+            // session/load 的回覆本來就不帶編號，用剛才載入的那個；開新的沒帶編號就是失敗，不能退回舊編號當成新的
             let s = (r?["sessionId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? loadSessionID().flatMap { $0.isEmpty ? nil : $0 }
+                ?? (method == "session/load" ? loadSessionID().flatMap { $0.isEmpty ? nil : $0 } : nil)
             guard let s else {
                 failStartup(L("Copilot 開不了對話：") + L("回覆缺少 sessionId"))
                 return
             }
             sessionID = s
             saveSessionID(s)
+            if startedFresh {
+                startedFresh = false
+                emit?(["type": "system", "subtype": "api_retry",
+                       "message": L("Copilot 找不到這段舊對話，已開新的：它不記得前面的內容。舊編號已備份。")])
+            }
             if mode == "plan" { applyMode() }
             emit?(["type": "system", "subtype": "init", "model": "copilot-" + model, "cwd": directory, "session_id": session.uuidString.lowercased()])
             next()
@@ -348,7 +418,7 @@ final class CopilotBridge {
         _ item: (uuid: String, prompt: [[String: Any]], msg: [String: Any]),
         reason: String
     ) {
-        record(["type": "user", "message": item.msg])
+        record(["type": "user", "uuid": item.uuid, "message": item.msg])
         emit?(["type": "user", "isReplay": true, "uuid": item.uuid, "message": ["role": "user", "content": []]])
         let result: [String: Any] = [
             "type": "result", "subtype": "error_during_execution", "is_error": true,
@@ -361,10 +431,10 @@ final class CopilotBridge {
     private func reportCancelledMessage(
         _ item: (uuid: String, prompt: [[String: Any]], msg: [String: Any])
     ) {
-        record(["type": "user", "message": item.msg])
+        record(["type": "user", "uuid": item.uuid, CodexBridge.cancelledKey: true, "message": item.msg])
         emit?(["type": "user", "isReplay": true, "uuid": item.uuid, "message": ["role": "user", "content": []]])
         let result: [String: Any] = [
-            "type": "result", "subtype": "stopped", "stopped": true, "is_error": false,
+            "type": "result", CodexBridge.cancelledKey: true, "subtype": "stopped", "stopped": true, "is_error": false,
             "result": L("已停止"), "duration_ms": 0,
         ]
         record(result)
@@ -382,18 +452,33 @@ final class CopilotBridge {
         let kind = tc["kind"] as? String ?? ""
         let callID = tc["toolCallId"] as? String ?? UUID().uuidString
         // 請求裡的參數比 tool_call 那時候完整（寫檔有差異），畫面與紀錄用新的；自動放行也要先記，不然工具卡只剩殘缺參數
-        let (name, input) = tool(tc, fallback: tools[callID])
+        let (name, input) = tool(tc, fallback: tools[callID], approving: true)
+        let canAllow = Self.optionID(options, "allow_once") != nil      // 對方沒給「允許一次」：不自動放行，卡片只能拒絕
         tools[callID] = (name, input)
         // 不用問的模式：全部允許、自動；接受修改＝讀檔、改檔直接允許，跑指令還是問
-        if mode == "bypassPermissions" || mode == "auto"
-            || (mode == "acceptEdits" && ["read", "edit", "search"].contains(kind) && isWorkspaceRequest(tc, kind: kind)) {
+        if canAllow, mode == "bypassPermissions" || mode == "auto" {
             answer(id, options, "allow_once")
             return
         }
+        // 真正開檔的是 Copilot CLI，ACP 的回覆只能選選項、不能帶「就是這個檔」（1.0.129 查過，也沒有對應的啟動參數）。
+        // 能做的是送出前最後一刻重新解析一次：路徑或那一層資料夾的身分跟剛才不同，就改成跳卡。
+        // 殘餘風險：送出回覆到 CLI 開檔之間還有極短的空隙。
+        if canAllow, mode == "acceptEdits", ["read", "edit", "search"].contains(kind), let first = workspaceTargets(tc, kind: kind) {
+            beforeAutoAllowForTest?()
+            if workspaceTargets(tc, kind: kind) == first {
+                answer(id, options, "allow_once")
+                return
+            }
+            EventLog.log("Copilot", "自動允許前路徑已變更，改成詢問")
+        }
         let rid = "copilot-\(UUID().uuidString.prefix(8))"
         approvals[rid] = (id, options)
-        emit?(["type": "control_request", "request_id": rid,
-               "request": ["subtype": "can_use_tool", "tool_name": name, "input": input, "tool_use_id": callID]])
+        var request: [String: Any] = ["subtype": "can_use_tool", "tool_name": name, "input": input, "tool_use_id": callID]
+        if !canAllow {
+            request["codenv_no_allow"] = true
+            request["codenv_note"] = L("Copilot 沒有提供「允許一次」的選項，這次只能拒絕")
+        }
+        emit?(["type": "control_request", "request_id": rid, "request": request])
     }
 
     private func update(_ u: [String: Any]) {
@@ -470,113 +555,112 @@ final class CopilotBridge {
     }
 
     /// ACP 的工具（kind＋rawInput）→ Claude 的工具名稱和參數（畫面才畫得出指令、檔名、差異）
-    private func tool(_ tc: [String: Any], fallback: (name: String, input: [String: Any])?) -> (String, [String: Any]) {
+    /// approving：要給人核准的。對方沒給實際的指令、檔案、網址時不拿標題代替，少了欄位的卡片不能允許（ApprovalContent）
+    private func tool(_ tc: [String: Any], fallback: (name: String, input: [String: Any])?, approving: Bool = false) -> (String, [String: Any]) {
+        let title = tc["title"] as? String
+        let standIn = approving ? nil : title ?? ""
         let kind = tc["kind"] as? String ?? ""
         let raw = tc["rawInput"]
         let args = raw as? [String: Any] ?? [:]
         let path = args["path"] as? String ?? args["fileName"] as? String ?? ((tc["locations"] as? [[String: Any]])?.first?["path"] as? String)
         switch kind {
         case "execute":
-            var input: [String: Any] = ["command": args["command"] as? String ?? (tc["title"] as? String ?? "")]
-            if let d = args["description"] as? String { input["description"] = d }
+            var input: [String: Any] = [:]
+            input["command"] = args["command"] as? String ?? standIn
+            if let d = args["description"] as? String ?? (input["command"] == nil ? title : nil) { input["description"] = d }
             return ("Bash", input)
         case "read":
-            return ("Read", ["file_path": path ?? (tc["title"] as? String ?? "")])
+            return ("Read", (path ?? standIn).map { ["file_path": $0] } ?? [:])
         case "edit":
-            if let diff = args["diff"] as? String, let path {
+            if let diff = args["diff"] as? String, let path, Self.hasContent(diff) {
                 let (old, new) = CodexBridge.sides(Self.body(diff))
                 return old.isEmpty ? ("Write", ["file_path": path, "content": new]) : ("Edit", ["file_path": path, "old_string": old, "new_string": new])
             }
 
             if let patch = raw as? String { return Self.patchTool(patch) }
-            return fallback ?? ("Edit", ["file_path": path ?? ""])
+            return fallback ?? ("Edit", ["file_path": path ?? ""])      // 沒附差異：只有檔名，卡片會寫明、不能允許
         case "search":
             return ("Grep", ["pattern": args["pattern"] as? String ?? args["query"] as? String ?? (tc["title"] as? String ?? "")])
         case "fetch":
-            return ("WebFetch", ["url": args["url"] as? String ?? (tc["title"] as? String ?? "")])
+            return ("WebFetch", (args["url"] as? String ?? standIn).map { ["url": $0] } ?? [:])
         default:
             return fallback ?? (tc["title"] as? String ?? "tool", args)
         }
     }
 
-    private func isWorkspaceRequest(_ toolCall: [String: Any], kind: String) -> Bool {
-        let paths = Self.permissionPaths(toolCall)
-        if paths.isEmpty { return kind == "search" }
-        let workspace = URL(fileURLWithPath: directory).standardizedFileURL.resolvingSymlinksInPath().path
-        let prefix = workspace.hasSuffix("/") ? workspace : workspace + "/"
-        return paths.allSatisfy { path in
-            let expanded = (path as NSString).expandingTildeInPath
-            let target: URL
-            if let parsed = URL(string: expanded), parsed.isFileURL, expanded.hasPrefix("file:") {
-                target = parsed
-            } else {
-                target = URL(fileURLWithPath: expanded, relativeTo: URL(fileURLWithPath: directory))
+    /// 檢查過的一個目標：實際路徑＋最近的已存在上層是哪一個（換掉同名資料夾或連結，路徑一樣身分也會不同）
+    private struct Target: Equatable {
+        let path: String
+        let device: dev_t
+        let inode: ino_t
+    }
+    /// 測試用：在兩次檢查之間換掉連結
+    var beforeAutoAllowForTest: (() -> Void)?
+
+    /// 「接受修改」能不能不問就放行：每個路徑都要在工作資料夾裡（照系統實際開檔的順序解開連結，跟本機模型同一套；
+    /// 目標還不存在時，看最近的已存在上層），改檔另外排除 .claude 與 .git。
+    /// nil＝要問；否則是檢查過的目標清單。
+    private func workspaceTargets(_ toolCall: [String: Any], kind: String) -> [Target]? {
+        guard let paths = CopilotRequestPaths.scan(toolCall, kind: kind, directory: directory) else { return nil }      // 有認不得的地方：要問
+        if paths.isEmpty { return kind == "search" ? [] : nil }
+        var targets: [Target] = []
+        for path in paths {
+            var expanded = (path as NSString).expandingTildeInPath
+            if expanded.lowercased().hasPrefix("file:") {
+                guard let url = URL(string: expanded), url.isFileURL, url.path.hasPrefix("/") else { return nil }
+                expanded = url.path
             }
-            let resolved = target.standardizedFileURL.resolvingSymlinksInPath().path
-            return resolved == workspace || resolved.hasPrefix(prefix)
+            if !expanded.hasPrefix("/") { expanded = (directory as NSString).appendingPathComponent(expanded) }
+            let resolved = LocalBridge.kernelResolvedPath(expanded)
+            guard LocalBridge.isInsideResolved(resolved, root: directory) else { return nil }
+            if kind == "edit", LocalToolGate.isProtectedFromAutoWrite(LocalToolGate.lexicalStandardizedPath(expanded))
+                || LocalToolGate.isProtectedFromAutoWrite(resolved) { return nil }
+            var existing = resolved
+            var info = stat()
+            while Darwin.lstat(existing, &info) != 0 {
+                guard existing != "/" else { return nil }
+                existing = (existing as NSString).deletingLastPathComponent
+            }
+            targets.append(Target(path: resolved, device: info.st_dev, inode: info.st_ino))
         }
+        return targets.sorted { $0.path < $1.path }      // 參數是字典，走訪順序每次可能不同
     }
 
-    private static func permissionPaths(_ toolCall: [String: Any]) -> [String] {
-        let pathKeys: Set<String> = ["path", "filename", "file_name", "file_path", "uri"]
-        var paths: [String] = []
-
-        func appendPatchPaths(_ patch: String) {
-            for line in patch.split(separator: "\n") {
-                let value = String(line)
-                for prefix in ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ", "+++ b/", "--- a/"] where value.hasPrefix(prefix) {
-                    let path = String(value.dropFirst(prefix.count))
-                    if path != "/dev/null" { paths.append(path) }
-                }
-            }
-        }
-
-        func collect(_ value: Any, key: String? = nil) {
-            if let text = value as? String {
-                if let key, pathKeys.contains(key.lowercased()), !text.isEmpty {
-                    paths.append(text)
-                } else if key == "patch" || key == "diff" || key == nil {
-                    appendPatchPaths(text)
-                }
-                return
-            }
-            if let values = value as? [Any] {
-                for item in values { collect(item, key: key) }
-                return
-            }
-            if let object = value as? [String: Any] {
-                for (childKey, child) in object { collect(child, key: childKey) }
-            }
-        }
-
-        collect(toolCall["rawInput"])
-        collect(toolCall["locations"])
-        return paths
+    /// 這份差異真的有內容嗎：有任何一行 +／-／內文，或寫明是新的空檔案。只有檔頭（或空字串）＝對方沒給
+    private static func hasContent(_ diff: String) -> Bool {
+        if diff.contains("new file mode") { return true }
+        return body(diff).textLines(omittingEmpty: true).contains { !$0.hasPrefix("--- ") && !$0.hasPrefix("+++ ") && !$0.hasPrefix("@@") }
     }
 
     /// git diff 去掉檔頭（diff --git、index、---、+++），留下 @@ 之後的
     private static func body(_ diff: String) -> String {
-        diff.split(separator: "\n", omittingEmptySubsequences: false)
+        diff.textLinesKeepingCR()
             .filter { !$0.hasPrefix("diff --git") && !$0.hasPrefix("index ") && !$0.hasPrefix("new file") && !$0.hasPrefix("deleted file") }
             .joined(separator: "\n")
     }
 
-    /// apply_patch 的內容（*** Add File: …／*** Update File: …）→ 寫檔或改檔卡
+    /// apply_patch 的內容（*** Add File: …／*** Update File: …）→ 單一新檔用寫檔卡，其他逐檔列出動作與內容
     private static func patchTool(_ patch: String) -> (String, [String: Any]) {
-        var files: [String] = []
-        var adds: [String: [Substring]] = [:]
-        var current: String?
-        for l in patch.split(separator: "\n", omittingEmptySubsequences: false) {
-            for pre in ["*** Add File: ", "*** Update File: ", "*** Delete File: "] where l.hasPrefix(pre) {
-                current = String(l.dropFirst(pre.count))
-                files.append(current!)
-                if pre == "*** Add File: " { adds[current!] = [] }
+        var changes: [(path: String, kind: String, moveTo: String?, lines: [Substring])] = []
+        for l in patch.textLines() {
+            if let (pre, kind) = [("*** Add File: ", "add"), ("*** Update File: ", "update"), ("*** Delete File: ", "delete")].first(where: { l.hasPrefix($0.0) }) {
+                changes.append((String(l.dropFirst(pre.count)), kind, nil, []))
+            } else if l.hasPrefix("*** Move to: "), !changes.isEmpty {
+                changes[changes.count - 1].moveTo = String(l.dropFirst("*** Move to: ".count))
+            } else if l.hasPrefix("*** Begin Patch") || l.hasPrefix("*** End ") {
+                continue
+            } else if let last = changes.last {
+                if last.kind == "add", !l.hasPrefix("+") { continue }
+                changes[changes.count - 1].lines.append(last.kind == "add" ? l.dropFirst() : l)
             }
-            if let c = current, adds[c] != nil, l.hasPrefix("+") { adds[c]!.append(l.dropFirst()) }
         }
-        if files.count == 1, let f = files.first, let lines = adds[f] { return ("Write", ["file_path": f, "content": lines.joined(separator: "\n")]) }
-        if files.count == 1, let f = files.first { return ("ApplyPatch", ["patch": patch, "file_path": f]) }
-        return ("ApplyPatch", ["files": files])
+        if changes.count == 1, let c = changes.first, c.kind == "add" { return ("Write", ["file_path": c.path, "content": c.lines.joined(separator: "\n")]) }
+        if changes.isEmpty { return ("ApplyPatch", ["patch": patch]) }
+        return ("ApplyPatch", ["changes": changes.map { c -> [String: Any] in
+            var out: [String: Any] = ["path": c.path, "kind": c.kind, "diff": c.lines.joined(separator: "\n").trimmingCharacters(in: .newlines)]
+            if let to = c.moveTo { out["move_to"] = to }
+            return out
+        }])
     }
 
     private func toolUse(_ id: String, _ name: String, _ input: [String: Any]) -> [String: Any] {
@@ -589,6 +673,7 @@ final class CopilotBridge {
 
     /// 記一筆進自己的紀錄檔（只記訊息；太長的工具結果截掉，重開才不會慢）
     private func record(_ obj: [String: Any]) {
+        guard !closed else { return }
         var obj = obj
         obj["timestamp"] = obj["timestamp"] ?? Transcripts.stamp()   // 跟 Claude 紀錄同欄位：md 和交接看得到時間
         if var msg = obj["message"] as? [String: Any], var blocks = msg["content"] as? [[String: Any]] {

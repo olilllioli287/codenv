@@ -16,14 +16,15 @@ struct KeyService: Equatable {
     let signup: String        // 去申請的網址
     let modelsURL: String?    // 「測試」打的端點（GET，Bearer）；nil＝沒有可打的
     let note: String
+    var publicList = false    // 端點不用金鑰就回 200（12/22 用假金鑰實測）：不能拿來說金鑰有效
 
     static let known: [KeyService] = [
-        KeyService(id: "nvidia", name: "NVIDIA", signup: "https://build.nvidia.com/settings/api-keys", modelsURL: "https://integrate.api.nvidia.com/v1/models", note: "OpenCode 的 NVIDIA 免費模型"),
-        KeyService(id: "openrouter", name: "OpenRouter", signup: "https://openrouter.ai/keys", modelsURL: "https://openrouter.ai/api/v1/models", note: "OpenCode 的 OpenRouter 免費模型"),
+        KeyService(id: "nvidia", name: "NVIDIA", signup: "https://build.nvidia.com/settings/api-keys", modelsURL: "https://integrate.api.nvidia.com/v1/models", note: "OpenCode 的 NVIDIA 免費模型", publicList: true),
+        KeyService(id: "openrouter", name: "OpenRouter", signup: "https://openrouter.ai/keys", modelsURL: "https://openrouter.ai/api/v1/key", note: "OpenCode 的 OpenRouter 免費模型"),
         KeyService(id: "google", name: "Google AI Studio", signup: "https://aistudio.google.com/apikey", modelsURL: "https://generativelanguage.googleapis.com/v1beta/models", note: "Gemini API"),
         KeyService(id: "groq", name: "Groq", signup: "https://console.groq.com/keys", modelsURL: "https://api.groq.com/openai/v1/models", note: ""),
         KeyService(id: "cloudflare", name: "Cloudflare", signup: "https://dash.cloudflare.com/profile/api-tokens", modelsURL: "https://api.cloudflare.com/client/v4/user/tokens/verify", note: "Workers AI 的 API Token"),
-        KeyService(id: "ollama", name: "Ollama", signup: "https://ollama.com/settings/keys", modelsURL: "https://ollama.com/api/tags", note: "Ollama 雲端"),
+        KeyService(id: "ollama", name: "Ollama", signup: "https://ollama.com/settings/keys", modelsURL: "https://ollama.com/api/tags", note: "Ollama 雲端", publicList: true),
     ]
     /// 偵測到但沒有專屬欄位的服務（只能存起來，不能測試）：存成 codenv-<id>
     static let extra: [KeyService] = [
@@ -55,14 +56,16 @@ enum KeyVaultPaste {
     static func save(
         _ raw: String,
         service: String,
-        exists: (String) -> Bool = { KeyVault.status(service: $0).exists },
+        exists: (String) throws -> Bool = { try KeyVault.exists(service: $0) },
         confirmOverwrite: (String) -> Bool = { _ in false },
-        writer: (String, String) -> String? = KeyVault.set
+        writer: ((String, String) -> String?)? = nil
     ) -> (placeholder: String?, error: String?) {
         let key = clean(raw)
         guard !key.isEmpty else { return (nil, "金鑰是空的") }
-        if exists(service), !confirmOverwrite(service) { return (nil, nil) }
-        if let error = writer(service, key) { return (nil, error) }
+        let taken: Bool
+        do { taken = try exists(service) } catch { return (nil, error.localizedDescription) }      // 查不出有沒有舊的：不寫，免得沒問過就蓋掉
+        if taken, !confirmOverwrite(service) { return (nil, nil) }
+        if let error = writer.map({ $0(service, key) }) ?? KeyVault.set(service: service, key: key, name: nil, overwrite: taken) { return (nil, error) }
         let name = KeyService.find(service)?.name ?? service
         return ("〔金鑰：\(name)，已存〕", nil)
     }
@@ -102,24 +105,42 @@ enum KeyVault {
 
     /// 寫入（沒有就新增、有就更新）。金鑰前後空白與換行會去掉。成功回 nil，失敗回說明。
     @discardableResult
-    static func set(service: String, key raw: String) -> String? {
+    static func set(service: String, key raw: String) -> String? { set(service: service, key: raw, name: nil, overwrite: true) }
+
+    /// name：使用者自己取的名字（「其他」），存在項目的屬性裡給金鑰頁顯示；nil＝不動原本的
+    /// overwrite：false＝使用者沒有同意蓋掉舊的，只准新增；寫的當下已經有一把就失敗，不會蓋掉（查詢當時失敗、或查完到寫入之間才出現的都擋得住）
+    @discardableResult
+    static func set(service: String, key raw: String, name: String?, overwrite: Bool) -> String? {
         forget(service)                    // 使寫入前已啟動的讀取失效
         defer { forget(service) }      // 先改鑰匙圈、再清快取（反過來的話，中間插進來的讀取會把舊值放回快取）
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return "金鑰是空的" }
         if isTestInstance, let testSetOverride { return testSetOverride(service, key) }
-        if ClaudeTestRoots.unitRoot != nil { return "單元測試需提供假寫入器" }
+        if ClaudeTestRoots.unitRoot != nil, testStore == nil { return "單元測試需提供假寫入器" }
         let data = Data(key.utf8)
-        let last4 = String(key.suffix(4))
-        var st = SecItemUpdate(base(service) as CFDictionary, [kSecValueData as String: data, kSecAttrComment as String: last4] as CFDictionary)
+        var values: [String: Any] = [kSecValueData as String: data, kSecAttrComment as String: String(key.suffix(4))]
+        values.merge(nameAttributes(name)) { $1 }
+        var st: Int32 = errSecItemNotFound
+        if overwrite { st = store.update(base(service), values) }
         if st == errSecItemNotFound {
-            var add = base(service)
-            add[kSecValueData as String] = data
-            add[kSecAttrComment as String] = last4
-            add[kSecAttrLabel as String] = "codenv API 金鑰（\(service)）"
-            st = SecItemAdd(add as CFDictionary, nil)
+            values[kSecAttrLabel as String] = "codenv API 金鑰（\(service)）"
+            st = store.add(base(service).merging(values) { $1 })
         }
+        if st == errSecDuplicateItem { return "這個位置已經有一把金鑰，沒有覆蓋。請再存一次，確認後才會換掉" }
         return st == errSecSuccess ? nil : "鑰匙圈寫入失敗（\(st)）"
+    }
+
+    static func nameAttributes(_ name: String?) -> [String: Any] {
+        guard let n = name?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty else { return [:] }
+        return [kSecAttrGeneric as String: Data(n.utf8)]
+    }
+    static func displayName(from attributes: [String: Any]) -> String? {
+        (attributes[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }.flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// 使用者自己取的名字（只讀屬性，不會跳授權視窗）；舊版存的沒有記，回 nil
+    static func displayName(service: String) -> String? {
+        if case .present(_, let name) = presence(service: service) { return name }
+        return nil
     }
 
     /// 讀金鑰本體（鑰匙圈鎖住或要授權時可能跳視窗；項目不在回 nil）
@@ -220,18 +241,68 @@ enum KeyVault {
         return st == errSecSuccess || st == errSecItemNotFound
     }
 
-    /// 只讀屬性、不讀本體（不會跳授權視窗）：有沒有這個項目、末四碼（註解欄；不是 codenv 寫的項目沒有）
-    static func status(service: String) -> (exists: Bool, last4: String?) {
-        if ClaudeTestRoots.unitRoot != nil { return (false, nil) }
+    /// 只讀屬性、不讀本體（不會跳授權視窗）：有沒有這個項目、末四碼（註解欄；不是 codenv 寫的項目沒有）、使用者取的名字
+    enum Presence: Equatable {
+        case present(last4: String?, name: String?)
+        case missing                     // 鑰匙圈明確說沒有這一筆
+        case unknown(Int32)              // 查詢失敗：可能有。不能當成沒有，不然會沒問過就蓋掉
+    }
+    static func presence(service: String) -> Presence {
+        if ClaudeTestRoots.unitRoot != nil, testStore == nil { return .missing }
         var q = base(service)
         q[kSecReturnAttributes as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var out: CFTypeRef?
         noteCopyMatchingCall()
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let a = out as? [String: Any] else { return (false, nil) }
-        let c = (a[kSecAttrComment as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        return (true, c)
+        let (st, a) = store.copyAttributes(q)
+        switch st {
+        case errSecSuccess:
+            guard let a else { return .unknown(st) }
+            return .present(last4: (a[kSecAttrComment as String] as? String).flatMap { $0.isEmpty ? nil : $0 }, name: displayName(from: a))
+        case errSecItemNotFound: return .missing
+        default: return .unknown(st)
+        }
     }
+
+    struct LookupFailure: LocalizedError {
+        let status: Int32
+        var errorDescription: String? { "查不出鑰匙圈裡有沒有舊的金鑰（錯誤碼 \(status)），所以沒有存，免得蓋掉。請再試一次" }
+    }
+    /// 寫入前判斷要不要問覆蓋：查不出來就丟錯，呼叫的人要停下來
+    static func exists(service: String) throws -> Bool {
+        switch presence(service: service) {
+        case .present: return true
+        case .missing: return false
+        case .unknown(let st): throw LookupFailure(status: st)
+        }
+    }
+
+    /// 只給顯示用；要寫入的地方用 exists(service:)，分得出「沒有」和「查不到」
+    static func status(service: String) -> (exists: Bool, last4: String?) {
+        status(of: presence(service: service))
+    }
+    static func status(of presence: Presence) -> (exists: Bool, last4: String?) {
+        if case .present(let last4, _) = presence { return (true, last4) }
+        return (false, nil)
+    }
+
+    /// 鑰匙圈的實作（測試換成假的，不碰真的鑰匙圈）
+    struct KeychainStore {
+        var copyAttributes: ([String: Any]) -> (Int32, [String: Any]?)
+        var add: ([String: Any]) -> Int32
+        var update: ([String: Any], [String: Any]) -> Int32
+
+        static let live = KeychainStore(
+            copyAttributes: { q in
+                var out: CFTypeRef?
+                let st = SecItemCopyMatching(q as CFDictionary, &out)
+                return (st, out as? [String: Any])
+            },
+            add: { SecItemAdd($0 as CFDictionary, nil) },
+            update: { SecItemUpdate($0 as CFDictionary, $1 as CFDictionary) }
+        )
+    }
+    static var testStore: KeychainStore?
+    private static var store: KeychainStore { testStore ?? .live }
 
     /// 列出所有 <前綴>… 的 api-key 項目的 service（只讀屬性）
     static func allServices() -> [String] {
@@ -244,11 +315,17 @@ enum KeyVault {
         return arr.compactMap { $0[kSecAttrService as String] as? String }.filter { $0.hasPrefix(prefix) }.sorted()
     }
 
-    /// 自訂名稱（「其他」）存成的 service：<前綴>other-<小寫英數>
+    /// 自訂名稱（「其他」）存成的 service：<前綴>other-<小寫英數>。
+    /// 名字裡有中文之類的，去掉後不同名字會變成同一個，所以後面再加原名的短雜湊；純英數的名字照舊規則，已經存的才對得上。
+    /// 舊版用中文名存的那一把（例如 other-key）不搬也不改，照樣列在金鑰頁。
     static func customService(named name: String) -> String {
         let slug = name.lowercased().unicodeScalars.map { CharacterSet.alphanumerics.contains($0) && $0.isASCII ? String($0) : "-" }.joined()
             .replacingOccurrences(of: "-+", with: "-", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return prefix + "other-" + (slug.isEmpty ? "key" : String(slug.prefix(24)))
+        let short = slug.isEmpty ? "key" : String(slug.prefix(24))
+        let plain = name.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping.lowercased()
+        guard !plain.allSatisfy(\.isASCII) else { return prefix + "other-" + short }
+        let hash = SHA256.hash(data: Data(plain.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
+        return prefix + "other-" + short + "-" + hash
     }
 
     // MARK: 測試（打該服務的 models 端點）
@@ -256,10 +333,36 @@ enum KeyVault {
     /// 只回 HTTP 狀態與模型數，不回傳內文。key 空白＝讀鑰匙圈。
     static func test(_ svc: KeyService, key: String? = nil, urlOverride: String? = nil, completion: @escaping (String) -> Void) {
         guard let endpoint = urlOverride ?? svc.modelsURL, let url = URL(string: endpoint) else { return completion("這個服務沒有可以測試的端點") }
-        guard let k = key ?? read(service: service(svc.id)), !k.isEmpty else { return completion("還沒有設定金鑰") }
+        if let key { return key.isEmpty ? completion("還沒有設定金鑰") : probe(svc, key: key, url: url, completion: completion) }
+        // 讀鑰匙圈可能跳授權框，等使用者按的時候不能卡住畫面：在背景讀
+        queue.async {
+            switch classify(reader(service(svc.id))) {
+            case .value(let k) where !k.isEmpty: probe(svc, key: k, url: url, completion: completion)
+            case .value, .missing: completion("還沒有設定金鑰")
+            case .denied(-25308), .pending: completion("沒有測試：現在不能跳出鑰匙圈的授權框。請把 codenv 切到前景再按一次")
+            case .denied: completion("沒有測試：鑰匙圈拒絕讀取這把金鑰（金鑰還在）。再按一次「測試」，在授權框按「永遠允許」，或重新貼一次金鑰")
+            case .failed(let code): completion("沒有測試：讀鑰匙圈失敗（錯誤碼 \(code)）")
+            }
+        }
+    }
+
+    static func probeRequest(_ svc: KeyService, key: String, url: URL) -> URLRequest {
         var req = URLRequest(url: url, timeoutInterval: 15)
-        req.setValue("Bearer " + k, forHTTPHeaderField: "Authorization")
-        if svc.id == "google" { req.setValue(k, forHTTPHeaderField: "x-goog-api-key") }
+        // Google 的 API 金鑰只能放 x-goog-api-key；一起送 Bearer 會先被當成 OAuth 憑證，正確的金鑰也回 401
+        if svc.id == "google" { req.setValue(key, forHTTPHeaderField: "x-goog-api-key") }
+        else { req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        return req
+    }
+
+    static func probeMessage(_ svc: KeyService, code: Int, count: Int?) -> String {
+        if code == 200, svc.publicList {
+            return "連得上" + (count.map { "，\($0) 個模型" } ?? "") + "；但這家的模型清單不用金鑰也能查，沒辦法確認金鑰對不對"
+        }
+        return "HTTP \(code)" + (count.map { "，\($0) 個模型" } ?? (code == 200 ? "（金鑰有效）" : ""))
+    }
+
+    private static func probe(_ svc: KeyService, key: String, url: URL, completion: @escaping (String) -> Void) {
+        let req = probeRequest(svc, key: key, url: url)
         URLSession(configuration: .ephemeral).dataTask(with: req) { data, resp, err in
             if let err { return completion("連不上：\((err as NSError).localizedDescription)") }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -268,7 +371,7 @@ enum KeyVault {
                 if let a = o["data"] as? [Any] { count = a.count }
                 else if let a = o["models"] as? [Any] { count = a.count }
             }
-            completion("HTTP \(code)" + (count.map { "，\($0) 個模型" } ?? (code == 200 ? "（金鑰有效）" : "")))
+            completion(probeMessage(svc, code: code, count: count))
         }.resume()
     }
 
@@ -281,8 +384,9 @@ enum KeyVault {
         guard case .value(let key) = classify(reader(service)) else { return "讀不到這把金鑰（可能按了拒絕）" }
         let backup = service + "-backup-" + String(UUID().uuidString.prefix(6)).lowercased()
         if let e = set(service: backup, key: key) { return "備份失敗，沒有動原本的項目：" + e }
+        guard case .present(_, let name) = presence(service: service) else { return "查不到原本那一筆的資料，沒有動它。備份在 \(backup)" }
         guard delete(service: service) else { return "原項目刪不掉（需要授權）。備份在 \(backup)" }
-        if let e = set(service: service, key: key) { return "寫回失敗：\(e)。金鑰還在備份 \(backup)" }
+        if let e = set(service: service, key: key, name: name, overwrite: false) { return "寫回失敗：\(e)。金鑰還在備份 \(backup)" }
         delete(service: backup)
         return nil
     }

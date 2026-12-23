@@ -49,24 +49,34 @@ struct TerminalTurnTracker {
         return (event, .completed)
     }
 
+    /// 停止時引擎沒有送 result 的補位事件
+    static let stoppedResult: [String: Any] = ["type": "result", "subtype": "stopped", "stopped": true, "is_error": false]
+    /// 不是有人按停止，是引擎的程序沒了
+    static let processEndedResult: [String: Any] = stoppedResult.merging(["process_ended": true]) { $1 }
+
     static func isStopped(_ event: [String: Any]) -> Bool {
         event["stopped"] as? Bool == true
             || ["stopped", "interrupted"].contains(event["subtype"] as? String ?? "")
-            || isInterruptionMarker(event)
+            || (event["type"] as? String == "result" && event["is_error"] as? Bool == true
+                && interruptionMarkers.contains(event["result"] as? String ?? ""))   // 錯誤結果的內容整個就是標記，不是答案裡提到
     }
 
+    /// 引擎自己插進對話的中斷標記：主回合的 user 事件、不是使用者訊息的回送（isReplay）、不是子代理的，而且整則就是那一句。
+    /// 答案、貼上的紀錄、工具結果裡「提到」這句話都不算（以前掃字串，會把正常完成判成已停止，還波及下一輪）。
     static func isInterruptionMarker(_ event: [String: Any]) -> Bool {
-        func containsStopMarker(_ value: String?) -> Bool {
-            value?.localizedCaseInsensitiveContains("[Request interrupted by user") == true
+        guard event["type"] as? String == "user", event["isReplay"] as? Bool != true,
+              event["isSidechain"] as? Bool != true,
+              event["parent_tool_use_id"] == nil || event["parent_tool_use_id"] is NSNull else { return false }
+        let content = (event["message"] as? [String: Any])?["content"]
+        let text: String?
+        if let blocks = content as? [[String: Any]] {
+            text = blocks.count == 1 && blocks[0]["type"] as? String == "text" ? blocks[0]["text"] as? String : nil
+        } else {
+            text = content as? String
         }
-        if containsStopMarker(event["result"] as? String) { return true }
-        guard event["type"] as? String == "user" else { return false }
-        let message = event["message"] as? [String: Any] ?? [:]
-        if containsStopMarker(message["content"] as? String) { return true }
-        return (message["content"] as? [[String: Any]] ?? []).contains {
-            containsStopMarker($0["text"] as? String)
-        }
+        return text.map { interruptionMarkers.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) } == true
     }
+    private static let interruptionMarkers: Set<String> = ["[Request interrupted by user]", "[Request interrupted by user for tool use]"]
 
     static func resultMessage(_ event: [String: Any]) -> String? {
         if let text = event["result"] as? String, !text.isEmpty { return text }

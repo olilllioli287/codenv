@@ -59,6 +59,17 @@ final class LargeDraftWriteState: @unchecked Sendable {
 
     func begin(_ make: (UInt64) -> LargeDraftSnapshot) -> LargeDraftSnapshot {
         lock.lock(); defer { lock.unlock() }
+        return beginLocked(make)
+    }
+
+    /// 主執行緒用：背景正握著鎖（例如在清舊圖）時最多等到 deadline，拿不到回 nil
+    func begin(before deadline: Date, _ make: (UInt64) -> LargeDraftSnapshot) -> LargeDraftSnapshot? {
+        guard lock.lock(before: deadline) else { return nil }
+        defer { lock.unlock() }
+        return beginLocked(make)
+    }
+
+    private func beginLocked(_ make: (UInt64) -> LargeDraftSnapshot) -> LargeDraftSnapshot {
         revision &+= 1
         pending = true
         let snapshot = make(revision)
@@ -92,8 +103,9 @@ final class LargeDraftWriteState: @unchecked Sendable {
 
     func commitIfCurrent(_ candidate: UInt64, _ commit: () -> Bool) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard revision == candidate else { return false }
-        return commit()
+        guard revision == candidate, commit() else { return false }
+        pending = false     // 檔案已經換好就不算待寫，後面只剩清舊圖
+        return true
     }
 
     func runIfCurrent(_ candidate: UInt64, _ body: () -> Void) {
@@ -104,6 +116,17 @@ final class LargeDraftWriteState: @unchecked Sendable {
 
     func withInvalidatedLock<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock(); defer { lock.unlock() }
+        revision &+= 1
+        pending = false
+        latest = nil
+        return try body()
+    }
+
+    /// deadline＝nil 會一直等；有期限而拿不到鎖就丟錯，什麼都不改
+    func withInvalidatedLock<T>(before deadline: Date?, _ body: () throws -> T) throws -> T {
+        guard let deadline else { return try withInvalidatedLock(body) }
+        guard lock.lock(before: deadline) else { throw POSIXError(.EBUSY) }
+        defer { lock.unlock() }
         revision &+= 1
         pending = false
         latest = nil
@@ -133,7 +156,8 @@ final class LargeDraftWriteState: @unchecked Sendable {
 }
 
 enum LargeDraftFileWriter {
-    static func writePrimary(_ snapshot: LargeDraftSnapshot, state: LargeDraftWriteState) -> Bool {
+    /// onCommitted：新檔已經換上去的當下呼叫（這時還沒清舊圖）
+    static func writePrimary(_ snapshot: LargeDraftSnapshot, state: LargeDraftWriteState, onCommitted: (() -> Void)? = nil) -> Bool {
         guard state.isCurrent(snapshot.revision) else { return false }
         if snapshot.testWriteDelay > 0 { Thread.sleep(forTimeInterval: snapshot.testWriteDelay) }
         let masked = KeyScan.redact(snapshot.text, strongOnly: true)
@@ -176,6 +200,7 @@ enum LargeDraftFileWriter {
                 return false
             }
             writtenImageURLs.removeAll()
+            onCommitted?()
             if let displacedRecoveryURL { cleanup(displacedRecoveryURL) }
             snapshot.testAfterPrimaryCommitBeforeImageCleanup?()
             state.runIfCurrent(snapshot.revision) {

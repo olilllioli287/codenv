@@ -38,7 +38,8 @@ final class ExternalServerLauncherSpecTests: XCTestCase {
              timeoutSeconds: TimeInterval = 5,
              pollInterval: TimeInterval = 0.05,
              isolatedTestInstance: Bool = true,
-             readyFile: URL? = nil) {
+             readyFile: URL? = nil,
+             probeDelay: TimeInterval = 0) {
             self.readyFile = readyFile
             let box = RigBox()
             self.launcher = ExternalServerLauncher(
@@ -48,6 +49,9 @@ final class ExternalServerLauncherSpecTests: XCTestCase {
                 probe: { _ in
                     guard let rig = box.rig else { return false }
                     rig.lock.lock(); rig.probeCalls += 1
+                    if probeDelay > 0, rig.probeCalls > 2 {      // 前兩次是啟動前的探測，不用拖
+                        rig.lock.unlock(); Thread.sleep(forTimeInterval: probeDelay); return false
+                    }
                     if !rig._probeSequence.isEmpty { let v = rig._probeSequence.removeFirst(); rig.lock.unlock(); return v }
                     let forced = rig._probeResult; rig.lock.unlock()
                     if forced { return true }
@@ -125,11 +129,10 @@ final class ExternalServerLauncherSpecTests: XCTestCase {
 
     private var tempDirs: [URL] = []
     private var suites: [String] = []
-    private var strayPIDs: [Int32] = []
+    private let owned = OwnedProcesses()      // 假腳本開出來、萬一沒收掉的
 
     override func tearDown() {
-        for pid in strayPIDs where pid > 1 { kill(pid, SIGKILL) }   // 只清自己假腳本留下的 pid
-        strayPIDs.removeAll()
+        owned.killAll()
         for dir in tempDirs { try? FileManager.default.removeItem(at: dir) }
         tempDirs.removeAll()
         for s in suites { removeTestSuiteFile(s) }
@@ -239,6 +242,7 @@ final class ExternalServerLauncherSpecTests: XCTestCase {
         echo $! > '\(pidFile.path)'
         wait
         """)
+        try warmUpScript(script.path, [])      // 沒給 up 就在第一行結束
         let rig = Rig(script: script, timeoutSeconds: 1.0)
         let results = Results()
 
@@ -246,7 +250,7 @@ final class ExternalServerLauncherSpecTests: XCTestCase {
         XCTAssertTrue(waitUntil { FileManager.default.fileExists(atPath: pidFile.path) }, "假腳本應已啟動子程序")
         let childPID = Int32((lines(of: pidFile).first ?? "").trimmingCharacters(in: .whitespaces)) ?? -1
         XCTAssertGreaterThan(childPID, 1)
-        strayPIDs.append(childPID)
+        XCTAssertTrue(owned.track(childPID))
         XCTAssertTrue(processExists(childPID), "逾時前子程序應還活著")
 
         XCTAssertTrue(waitUntil(15) { results.has("A") }, "逾時後應 done")
@@ -254,6 +258,83 @@ final class ExternalServerLauncherSpecTests: XCTestCase {
         XCTAssertFalse(err.isEmpty)
         XCTAssertTrue(waitUntil(5) { !self.processExists(childPID) },
                       "逾時要終止整個程序群組：子程序 \(childPID) 仍存在（kill(pid,0) 沒回 ESRCH）")
+    }
+
+    /// 假引擎：跟 Strata 一樣自成 session，啟動它的那一層隨後被砍掉，父程序變成 launchd
+    private static func orphaningScript(pidFile: URL, ending: String) -> String {
+        """
+        /usr/bin/python3 -c '
+        import os, subprocess, time
+        p = subprocess.Popen(["/bin/sleep", "300"], start_new_session=True)
+        open("\(pidFile.path)", "w").write(str(p.pid) + "\\n")
+        time.sleep(1.2)
+        os._exit(0)
+        '
+        \(ending)
+        """
+    }
+
+    // MARK: - ③-2 引擎已脫離父程序：逾時或 up 失敗都要停到它（不然模型一直占記憶體）
+
+    func testTimeoutStopsEngineWhoseParentAlreadyExited() throws {
+        let dir = try makeTempDir()
+        let pidFile = dir.appendingPathComponent("engine.pid")
+        let script = try writeScript("qwenlocal-orphan", in: dir, body: Self.orphaningScript(pidFile: pidFile, ending: "sleep 300"))
+        let rig = Rig(script: script, timeoutSeconds: 2.5)
+        let results = Results()
+        rig.ensure("A", into: results)
+        XCTAssertTrue(waitUntil { !self.lines(of: pidFile).isEmpty })
+        let engine = try XCTUnwrap(Int32(lines(of: pidFile).first ?? ""))
+        XCTAssertTrue(owned.track(engine))
+        XCTAssertTrue(waitUntil(20) { results.has("A") })
+        XCTAssertTrue(waitUntil(3) { !self.processExists(engine) }, "逾時後引擎 \(engine) 還在")
+    }
+
+    /// 探測卡很久時，中間那層在這段時間裡開了引擎就結束：一樣要記到
+    func testEngineOrphanedDuringSlowProbeIsStopped() throws {
+        let dir = try makeTempDir()
+        let pidFile = dir.appendingPathComponent("engine.pid")
+        let body = Self.orphaningScript(pidFile: pidFile, ending: "sleep 300").replacingOccurrences(of: "import os, subprocess, time", with: "import os, subprocess, time; time.sleep(1.0)")
+            .replacingOccurrences(of: "time.sleep(1.2)", with: "time.sleep(0.6)")
+        let script = try writeScript("qwenlocal-slow-probe", in: dir, body: body)
+        let rig = Rig(script: script, timeoutSeconds: 2.5, probeDelay: 2.5)
+        let results = Results()
+        rig.ensure("A", into: results)
+        XCTAssertTrue(waitUntil(20) { !self.lines(of: pidFile).isEmpty })
+        let engine = try XCTUnwrap(Int32(lines(of: pidFile).first ?? ""))
+        XCTAssertTrue(owned.track(engine))
+        XCTAssertTrue(waitUntil(30) { results.has("A") })
+        XCTAssertTrue(waitUntil(3) { !self.processExists(engine) }, "探測期間脫離的引擎 \(engine) 還在")
+    }
+
+    func testFailedUpStopsEngineItLeftBehind() throws {
+        let dir = try makeTempDir()
+        let pidFile = dir.appendingPathComponent("engine.pid")
+        let script = try writeScript("qwenlocal-fail-orphan", in: dir, body: Self.orphaningScript(pidFile: pidFile, ending: "exit 1"))
+        let rig = Rig(script: script, timeoutSeconds: 20)
+        let results = Results()
+        rig.ensure("A", into: results)
+        XCTAssertTrue(waitUntil { !self.lines(of: pidFile).isEmpty })
+        let engine = try XCTUnwrap(Int32(lines(of: pidFile).first ?? ""))
+        XCTAssertTrue(owned.track(engine))
+        XCTAssertTrue(waitUntil(20) { results.has("A") })
+        XCTAssertTrue(waitUntil(3) { !self.processExists(engine) }, "up 失敗後引擎 \(engine) 還在")
+    }
+
+    /// 啟動成功的引擎不能被收掉
+    func testSuccessfulStartKeepsEngineRunning() throws {
+        let dir = try makeTempDir()
+        let pidFile = dir.appendingPathComponent("engine.pid"), ready = dir.appendingPathComponent("ready")
+        let script = try writeScript("qwenlocal-good", in: dir, body: Self.orphaningScript(pidFile: pidFile, ending: "touch '\(ready.path)'"))
+        let rig = Rig(script: script, timeoutSeconds: 20, readyFile: ready)
+        let results = Results()
+        rig.ensure("A", into: results)
+        XCTAssertTrue(waitUntil { !self.lines(of: pidFile).isEmpty })
+        let engine = try XCTUnwrap(Int32(lines(of: pidFile).first ?? ""))
+        XCTAssertTrue(owned.track(engine))
+        XCTAssertTrue(waitUntil(20) { results.has("A") })
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertTrue(processExists(engine))
     }
 
     // MARK: - ④ single-flight：同時兩個呼叫者，只啟動一次，兩個都收到結果

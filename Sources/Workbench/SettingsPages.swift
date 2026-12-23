@@ -74,9 +74,11 @@ struct ChatPrefsPage: View {
         )) {
             Text(L(engine == .claude
                 ? "跟建立者相同（不超過一般預設：\(generalDefaultLabel(for: engine))）"
-                : "跟一般新聊天室一樣（不超過建立者，目前：\(generalDefaultLabel(for: engine))）"
+                : engine != .copilot
+                ? "跟一般新聊天室一樣（不超過建立者，目前：\(generalDefaultLabel(for: engine))）"
+                : "跟「Claude 動檔案、跑指令前」一樣（不超過建立者，目前：\(generalDefaultLabel(for: engine))）"      // 你自己開的 Copilot 不照那個設定
             )).tag("")
-            Text(L("每次都問（default）")).tag("default")
+            Text(L("每次都問（default）") + (PermissionMode.askIgnored(engine: engine, mode: "default") ? L("（agy 會直接執行）") : "")).tag("default")
             Text(autoLabel).tag("auto")
             Text(L("全部不問（bypassPermissions）")).tag("bypassPermissions")
         }
@@ -106,6 +108,7 @@ struct ChatPrefsPage: View {
                     Text(L("Claude 自己判斷危險的才問（auto）")).tag("auto")
                     Text(L("只規劃、不動手（plan）")).tag("plan")
                 }
+                Text(L("Copilot 的聊天室沒選過模式時，一律「每次都問」；這裡選「只規劃」的話，就只規劃。")).font(.caption).foregroundStyle(.secondary)
                 Text(L("這是新對話的起點；每段對話可以在輸入框按 ⇧ Tab（或點右下角的模式）自己換，馬上生效。")).font(.caption).foregroundStyle(.secondary)
             }
             Section(L("輸入")) {
@@ -171,7 +174,7 @@ struct ChatPrefsPage: View {
                 ClaudeAccountSettingsContent(manager: resolvedStore.claudeAccountManager)
             }
             Section(L("agy（Google Antigravity CLI）")) {
-                Toggle(L("使用 agy：Gemini 聊天室、灰字建議、用量查詢、看板 @agy 自動做事"), isOn: Binding(
+                Toggle(L("使用 agy：agy 聊天室、灰字建議、用量查詢、看板 @agy 自動做事"), isOn: Binding(
                     get: { p.agyEnabled },
                     set: { on in if !on { p.agyEnabled = false } else if Prefs.confirmEnableAgy() { p.agyEnabled = true } }))
                 Text(L("呼叫官方 agy -p；Google 寫明個人方案不支援包進 App，風險自負。")).font(.caption).foregroundStyle(.secondary)
@@ -197,6 +200,7 @@ struct ChatPrefsPage: View {
             Section(L("額度衝刺")) {
                 Toggle(L("衝刺聊天室每輪結束時檢查有沒有停在一半"), isOn: $p.sprintCheck)
                 Text(L("只在額度衝刺執行聊天室生效；Bolt-E4B 正在執行時優先使用，快取沒有 Bolt-E4B 時改用第一個可用的本機模型，否則使用 agy Gemini Hydrogen low。關閉時不判斷、不提醒。")).font(.caption).foregroundStyle(.secondary)
+                Text(L("沙盒聊天室不做這項檢查，閒置時照樣提醒。")).font(.caption).foregroundStyle(.secondary)
             }
             Section(L("總指揮監督")) {
                 Toggle(L("施工聊天室完成或出錯時，通知派工者"), isOn: $p.commanderCompletionNotices)
@@ -264,7 +268,7 @@ struct ChatPrefsPage: View {
                 Stepper(value: $p.cloudCompactTokens, in: 100_000...1_000_000, step: 20_000) {
                     Text(L("雲端模型（Claude）：\(p.cloudCompactTokens / 1000)K token"))
                 }
-                Text(L("對話長到這裡，Claude 自己把前面整理成摘要。codenv 裡的 Claude 聊天室以這裡為準（蓋過 ~/.claude/settings.json 的 autoCompactWindow；iTerm 裡直接開的 claude 不受影響）。實際取這個值和模型上限的較小值；Gemini、Codex、Copilot 由它們自己的程式決定，這裡管不到。新開的對話生效。"))
+                Text(L("對話長到這裡，Claude 自己把前面整理成摘要。codenv 裡的 Claude 聊天室以這裡為準（蓋過 ~/.claude/settings.json 的 autoCompactWindow；iTerm 裡直接開的 claude 不受影響）。實際取這個值和模型上限的較小值；agy、Codex、Copilot 由它們自己的程式決定，這裡管不到。新開的對話生效。"))
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle(L("壓縮後自動補回上下文"), isOn: $p.compactGuard)
                 Text(L("壓縮前把最近 5 則你的原話、還在跑的背景任務、未完成清單、最近工具動作與改過的檔存成快照，壓縮後自動補回上下文（避免壓縮摘要漏掉原話與進度；只用本機腳本、不花模型額度，新開的對話生效）。"))
@@ -319,6 +323,7 @@ struct ChatPrefsPage: View {
                 Toggle(L("E4B 每日檢討（建議記憶與技能）"), isOn: $p.e4bDailyReviewEnabled)
                 Text(L("交接完成後，在可用記憶體至少 9 GB 時使用本機 Nemotron E4B 分析交接內容；所有記憶與技能建議只送到看板提議區，不會自行修改記憶檔。另列出 30 天未提及項目供你檢視。"))
                     .font(.caption).foregroundStyle(.secondary)
+                Text(L("沙盒聊天室不做檢討。")).font(.caption).foregroundStyle(.secondary)
                 Stepper(value: $p.dailyHandoffHour, in: 0...23) { Text(L("分界時間：每天 \(p.dailyHandoffHour) 點")) }.disabled(!p.dailyHandoffEnabled)
                 Stepper(value: $p.dailyHandoffMax, in: 1...50) { Text(L("一天最多交接：\(p.dailyHandoffMax) 件")) }.disabled(!p.dailyHandoffEnabled)
                 Text(L("過了分界時間，App 開著時會一件一件在背景交接：未封存的 Claude 聊天室、上次交接後有新對話、上下文超過 20K token 才做；總指揮優先，每件間隔 20 秒，Claude 5 小時或每週額度剩不到 15% 就暫停。正在回答或有權限詢問的聊天室延到下一輪。不會切換你正在看的畫面。")).font(.caption).foregroundStyle(.secondary)

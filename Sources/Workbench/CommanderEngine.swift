@@ -1,6 +1,14 @@
 import Foundation
 import Darwin
 
+/// `codenv-todo new --engine …` 沒寫 --model 時用的模型。跟派工規則一致（停用 Luna、只用 Astra 6.3 low；
+/// 12/19 Hydrogen 只當後備），改派工規則時這裡要一起改。
+enum CommanderEngineDefaults {
+    static let codexModel = "gpt-6.3-astra"
+    static let codexEffort = "low"
+    static let agyModel = "gemini-4-neon-high"
+}
+
 extension Store {
     /// 呼叫者（CODENV_CONVERSATION）→ 聊天室：空字串、短於 8 碼、或配到不只一段都當作找不到（空字串會配到第一段，短前綴可能配錯人）
     func conversation(callerPrefix raw: String?) -> Conversation? {
@@ -22,6 +30,7 @@ extension Store {
         topic: String?,
         area: String? = nil,
         worktree: String? = nil,
+        openedByUser: Bool = false,
         permissionOverrides: CommanderPermissionOverrides? = nil
     ) -> (reply: [String: Any], conversation: Conversation?) {
         if let soloErr = soloModeCommandError(cmd: "new_engine", caller: caller) {
@@ -32,7 +41,7 @@ extension Store {
         let raw = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if raw.lowercased().contains("fable") { return (["ok": false, "error": "不能用 Fable（使用者嚴禁）"], nil) }
         if engine == "claude" {
-            let r = commanderCreate(caller: caller, name: name, dir: dir, project: project, model: raw.isEmpty ? nil : raw, effort: effort, mcp: mcp, topic: topic, area: area, worktree: worktree, permissionOverrides: permissionOverrides)
+            let r = commanderCreate(caller: caller, name: name, dir: dir, project: project, model: raw.isEmpty ? nil : raw, effort: effort, mcp: mcp, topic: topic, area: area, worktree: worktree, openedByUser: openedByUser, permissionOverrides: permissionOverrides)
             return (r.reply, r.conversation)
         }
         if mcp != nil && !mcp!.isEmpty { return (["ok": false, "error": "非 Claude 引擎不支援 --mcp"], nil) }
@@ -42,9 +51,9 @@ extension Store {
         let proposed: String
         if raw.isEmpty {
             if engine == "codex" {
-                proposed = ModelCatalog.shared.resolvedDefaultModelID(for: .codex, preferred: "gpt-6-luna")
+                proposed = ModelCatalog.shared.resolvedDefaultModelID(for: .codex, preferred: CommanderEngineDefaults.codexModel)
             } else if engine == "agy" {
-                proposed = ModelCatalog.shared.resolvedDefaultModelID(for: .agy, preferred: "gemini-4-hydrogen-high")
+                proposed = ModelCatalog.shared.resolvedDefaultModelID(for: .agy, preferred: CommanderEngineDefaults.agyModel)
             } else {
                 proposed = "auto"
             }
@@ -67,7 +76,12 @@ extension Store {
             guard !levels.isEmpty else { return (["ok": false, "error": "這個模型沒有強度可調"], nil) }
             guard levels.contains(e.lowercased()) else { return (["ok": false, "error": "--effort 只接受 \(levels.joined(separator: "、"))"], nil) }
         }
-        let resolvedEffort: String? = engine == "agy" || (effort ?? "").isEmpty ? nil : effort?.lowercased()
+        var resolvedEffort: String? = engine == "agy" || (effort ?? "").isEmpty ? nil : effort?.lowercased()
+        // 模型和強度都沒寫：強度也照派工規則，不跟著模型清單的預設走
+        if engine == "codex", raw.isEmpty, resolvedEffort == nil, id == CommanderEngineDefaults.codexModel,
+           CodexBridge.levels(for: id).contains(CommanderEngineDefaults.codexEffort) {
+            resolvedEffort = CommanderEngineDefaults.codexEffort
+        }
         let config = CommanderCreateEngineConfig(
             engine: permEngine,
             storedModel: "\(engine):\(storedID)",
@@ -84,6 +98,7 @@ extension Store {
             topic: topic,
             area: area,
             worktree: worktree,
+            openedByUser: openedByUser,
             engineConfig: config,
             permissionOverrides: permissionOverrides
         )
@@ -217,13 +232,16 @@ extension MainWindowController {
                 return ["ok": false, "error": decision.message, "reason": decision.reason]
             }
         }
+        DispatchStopRequests.shared.note(target: c.id, by: me.id)
         if let pane = workspace.panes[c.id] as? ChatPane {
             commanderInterrupt(pane)
             if !pane.session.isRunning, store.status[c.id] == .working {
                 store.status[c.id] = nil
             }
+            settleAfterStop(pane, c.id)
         } else {
             store.status[c.id] = nil
+            settleDispatchesWithoutResult(c.id)
         }
         EventLog.log("總指揮", "總指揮 \(store.commander(of: c.id)?.name ?? "?") 停止了 \(c.title)")
         return ["ok": true, "id": String(c.id.uuidString.prefix(8)).lowercased(), "name": c.title, "stopped": true]
@@ -238,9 +256,9 @@ extension MainWindowController {
         let branch = rawBranch.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = rawBase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "main" : rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !branch.isEmpty else { return ["ok": false, "error": "請指定 worktree 分支"] }
-        let matches = store.conversations(inCommander: team).filter { $0.worktreeBranch == branch && $0.worktreePath != nil }
-        guard matches.count == 1, let conversation = matches.first, let path = conversation.worktreePath else {
-            return ["ok": false, "error": matches.isEmpty ? "你的總指揮底下找不到 worktree 分支「\(branch)」" : "有多個聊天室使用「\(branch)」，請先整理重複分支"]
+        let owners = store.worktreeOwners(branch: branch, in: team)
+        guard owners.count == 1, let path = owners.first?.worktreePath else {
+            return ["ok": false, "error": owners.isEmpty ? "你的總指揮底下找不到 worktree 分支「\(branch)」" : "有多個聊天室使用「\(branch)」，請先整理重複分支"]
         }
         do {
             switch try CommanderWorktree.check(worktreePath: path, branch: branch, base: base) {
@@ -257,7 +275,7 @@ extension MainWindowController {
     }
 
     /// 對非 Claude 聊天室送訊息，可非同步等待回答。
-    func commanderSendChat(caller: String?, target: String, text: String, wait: Bool, timeout: TimeInterval, interrupt: Bool = false, steer: Bool = false, allowClaudeAfterInterrupt: Bool = false, worktree: String? = nil, supervisedRetry: Bool = false, dispatchID: String? = nil, parentMessageID: String? = nil, watchRequest: AutoWatchRequest = AutoWatchRequest(), scoped: Bool = false, done: @escaping ([String: Any]) -> Void) {
+    func commanderSendChat(caller: String?, target: String, text: String, wait: Bool, timeout: TimeInterval, interrupt: Bool = false, steer: Bool = false, allowClaudeAfterInterrupt: Bool = false, worktree: String? = nil, supervisedRetry: Bool = false, dispatchID: String? = nil, parentMessageID: String? = nil, watchRequest: AutoWatchRequest = AutoWatchRequest(), scoped: Bool = false, clientAlive: @escaping () -> Bool = { true }, done: @escaping ([String: Any]) -> Void) {
         if let soloErr = store.soloModeCommandError(cmd: "send", caller: caller, target: target) {
             return done(["ok": false, "error": soloErr])
         }
@@ -364,16 +382,25 @@ extension MainWindowController {
                     return done(["ok": false, "error": decision.message, "reason": decision.reason])
                 }
             }
+            DispatchStopRequests.shared.note(target: c.id, by: me.id)
             commanderInterrupt(pane)
+            settleAfterStop(pane, c.id)
             let deadline = Date().addingTimeInterval(15)
             func waitUntilStopped() {
                 if store.status[c.id] != .working {
-                    commanderSendChat(caller: caller, target: target, text: text, wait: wait, timeout: timeout, interrupt: false, allowClaudeAfterInterrupt: true, worktree: worktree, dispatchID: normalizedDispatchID, parentMessageID: parentMessageID, watchRequest: watchRequest, scoped: scoped, done: done)
+                    commanderSendChat(caller: caller, target: target, text: text, wait: wait, timeout: timeout, interrupt: false, allowClaudeAfterInterrupt: true, worktree: worktree, dispatchID: normalizedDispatchID, parentMessageID: parentMessageID, watchRequest: watchRequest, scoped: scoped, clientAlive: clientAlive, done: done)
                 } else if Date() >= deadline { done(["ok": false, "error": "中斷後 15 秒仍未確認停止，沒有送出新訊息"] ) }
                 else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: waitUntilStopped) }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: waitUntilStopped)
             return
+        }
+        // 上一輪的程序剛結束、最後的輸出還在收（例如剛按了停止）：現在送會重開程序，丟掉最後的輸出，
+        // 上一件的收尾也會算到這件頭上。等收尾跑完再從頭走一次
+        if let session = (workspace.panes[c.id] as? ChatPane)?.session, session.isCollectingLastOutput {
+            return session.afterLastOutput { [weak self] in
+                self?.commanderSendChat(caller: caller, target: target, text: text, wait: wait, timeout: timeout, steer: steer, allowClaudeAfterInterrupt: allowClaudeAfterInterrupt, worktree: worktree, supervisedRetry: supervisedRetry, dispatchID: normalizedDispatchID, parentMessageID: parentMessageID, watchRequest: watchRequest, scoped: scoped, clientAlive: clientAlive, done: done)
+            }
         }
         var worktreeAssignment: CommanderWorktree.Assignment?
         if let branch = worktree {
@@ -433,12 +460,12 @@ extension MainWindowController {
         let message = assembled.displayText
         workspace.woken.insert(c.id)       // 不在版面上的格子不要在回答到一半被 releaseUnplaced 收掉（程序還在跑就留著，閒置 15 分才由 releaseBackgroundIdle 收）
         let baselineFailure = pane.session.failureGeneration
-        let baselineStop = pane.session.stopGeneration
         let beforeSend = store.status[c.id] ?? .idle
         let busy = beforeSend == .working || beforeSend == .waiting
         let supportsSteer = ["codex", "local"].contains(c.modelCategory)
         let steerNow = steer && beforeSend == .working && supportsSteer
         let messageID = normalizedDispatchID
+        DispatchStopRequests.shared.clear(target: c.id)     // 之前的停止跟這件新的無關
         let assignment = commanderDispatchAssigner(caller: sender, target: c)
         let outbox = pane.session.outboxPersistence ?? OutboxPersistence(directory: store.directory, conversationID: c.id)
         let createdAt = Date()
@@ -509,14 +536,14 @@ extension MainWindowController {
         }
 
         let responseTimeout = max(1, min(1800, timeout))
-        var deadline: Date?
-        let existingReply = pane.session.transcriptURL.flatMap { Transcripts.turns($0, model: c.model ?? "").last(where: { !$0.user })?.text }
-        var base: [String: Any] = ["ok": true, "id": id, "name": c.title, "engine": engine, "sent": true, "messageID": messageID]
+        var base: [String: Any] = ["ok": true, "id": id, "name": c.title, "engine": engine, "sent": true, "messageID": messageID,
+                                   "permissionMode": pane.session.confirmedMode]      // codenv-todo 用來提醒派工的人這格會等核准
         if let path = current.worktreePath { base["worktreePath"] = path; base["worktreeBranch"] = current.worktreeBranch ?? "" }
         var finished = false
         func finish(_ response: [String: Any]) {
             guard !finished else { return }
             finished = true
+            if wait { DispatchTurnWaiters.shared.remove(messageID: messageID) }
             var finalResponse = response
             if finalResponse["ok"] as? Bool == true {
                 if let plan = pendingWatchPlan {
@@ -563,14 +590,15 @@ extension MainWindowController {
             AgyBridge.recordTestProbe(["event": "commander_result", "conversation": c.id.uuidString.lowercased(), "response": finalResponse])
             done(finalResponse)
         }
-        func failure(_ fallback: String) -> [String: Any] {
-            let currentFailure = pane.session.failureGeneration > baselineFailure ? pane.session.lastFailureMessage : nil
+        var turnStartedAt: DispatchTime?     // --wait：引擎讀進這一則的時間
+        /// waiting：等待途中自己放棄（逾時、斷線）。排在前面的別則失敗過也不能拿那個錯誤當成這則的
+        /// partial：--wait 這一輪已經寫出來的內容
+        func failure(_ fallback: String, waiting: Bool = false, partial: String? = nil) -> [String: Any] {
+            let currentFailure = !waiting && pane.session.failureGeneration > baselineFailure ? pane.session.lastFailureMessage : nil
             var out: [String: Any] = ["ok": false, "error": currentFailure ?? fallback,
                                       "id": id, "name": c.title, "engine": engine, "messageID": messageID]
-            if let url = pane.session.transcriptURL,
-               let turn = Transcripts.turns(url, model: c.model ?? "").last(where: { !$0.user }), turn.text != existingReply {
-                out["partial"] = turn.text
-            }
+            // 排隊的那段時間別則可能寫過回答，只能拿自己這一輪的
+            if let mine = partial ?? DispatchTurnReplies.shared.text(messageID) { out["partial"] = mine }
             return out
         }
 
@@ -621,47 +649,82 @@ extension MainWindowController {
             return finish(response)
         }
         let deliveryTimeout: TimeInterval? = wait ? nil : 60
+        /// 沒等到結果就要回覆：這筆改成一般派工，做完另外通知；回傳接在訊息後面的說明
+        func releaseWait() -> String {
+            guard dispatch != nil, store.releaseDispatchWait(conversationID: c.id, messageID: messageID) else { return "" }
+            CommanderStuck.shared.registerDispatch(target: c.id, messageID: messageID, assignerID: dispatch?.assignerID ?? c.id,
+                                                    text: dispatchText)
+            return "；這則還在，做完會另外通知派工者，不要重送"
+        }
+        // timeout 從目標讀進這則訊息時起算；但客戶端從送出起最多只等「秒數＋10」，排隊太久要趕在它斷線前回覆。
+        let started = DispatchTime.now()
+        func seconds(since t: DispatchTime) -> TimeInterval { TimeInterval(DispatchTime.now().uptimeNanoseconds - t.uptimeNanoseconds) / 1e9 }
+        var idleDeadPolls = 0
+        func waitTurnStarted() {
+            guard turnStartedAt == nil else { return }
+            turnStartedAt = .now()
+            DispatchTurnWaiters.shared.start(messageID: messageID)
+        }
+        func pollWait() {
+            guard !finished else { return }
+            if DispatchTurnWaiters.shared.hasStarted(messageID) { waitTurnStarted() }
+            if !clientAlive() {
+                EventLog.log("總指揮", "send --wait 的呼叫端已斷線，「\(c.title)」這則改成做完再通知（messageID=\(messageID.prefix(8))）")
+                return finish(failure("呼叫端已斷線" + releaseWait(), waiting: true))
+            }
+            if turnStartedAt != nil, store.status[c.id] == .waiting {
+                var out = base; out["waiting"] = true; out["note"] = "聊天室正在等權限或選擇題回覆" + releaseWait()
+                return finish(out)
+            }
+            if let t = turnStartedAt, seconds(since: t) >= responseTimeout { return finish(failure("逾時" + releaseWait(), waiting: true)) }
+            if seconds(since: started) >= responseTimeout + 5 {
+                return finish(failure((turnStartedAt == nil ? "逾時：對方還在忙，這則還在排隊" : "逾時") + releaseWait(), waiting: true))
+            }
+            // 引擎的程序沒了、也沒有送 result（例如格子被收掉）：再等也不會有結果
+            idleDeadPolls = turnStartedAt != nil && !pane.session.isRunning && (store.status[c.id] ?? .idle) == .idle ? idleDeadPolls + 1 : 0
+            if idleDeadPolls >= 6 {
+                finish(failure("聊天室的程序結束了，沒有回報結果", waiting: true))
+                return settleDispatchesWithoutResult(c.id, event: TerminalTurnTracker.processEndedResult)   // 同一輪還有別件的話照樣通知
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: pollWait)
+        }
         let delivered: (Bool) -> Void = { acknowledged in
             guard !finished else { return }
             guard acknowledged else {
                 // 已越過 Step 3b（sending），絕不刪除帳本與 outbox，留待重啟對帳或人工檢查。
+                if wait { _ = releaseWait() }
                 return finish(failure("引擎未確認讀入訊息；訊息可能仍在排隊，請用 codenv-todo last 或 dispatch ls 確認狀態，不要重送"))
             }
             guard wait else { return finish(base) }
-            // timeout 從 isReplay 回條確認目標已開始這則訊息時起算；排隊時間不扣除。
-            deadline = Date().addingTimeInterval(responseTimeout)
-            // isReplay 是目標已開始處理這則訊息的確認。快速完成時，第一次輪詢
-            // 可能已看到 idle；仍應把它視為本次處理完成，而不是等到逾時。
-            func poll() {
-                guard !finished else { return }
-                if pane.session.failureGeneration > baselineFailure {
-                    return finish(failure(pane.session.lastFailureMessage ?? "引擎回報執行錯誤"))
-                }
-                if pane.session.stopGeneration > baselineStop {
+            waitTurnStarted()
+        }
+        if wait {
+            // 送出之前就要登記：回條和 result 可能在送出的同一個呼叫裡就到
+            DispatchTurnWaiters.shared.add(messageID: messageID, conversationID: c.id, clientAlive: clientAlive) { outcome in
+                switch outcome {
+                case .reply(let text):
+                    var out = base
+                    if let text, !text.isEmpty { out["reply"] = text }
+                    finish(out)
+                case .stopped:
                     var out = base
                     out["ok"] = false
                     out["stopped"] = true
                     out["error"] = L("已停止")
                     out["state"] = L("已停止")
-                    return finish(out)
-                }
-                let state = self.store.status[c.id] ?? .idle
-                if state == .waiting {
-                    var out = base; out["waiting"] = true; out["note"] = "聊天室正在等權限或選擇題回覆"
-                    return finish(out)
-                }
-                if state == .idle {
+                    finish(out)
+                case .unanswered:
                     var out = base
-                    if let url = pane.session.transcriptURL,
-                       let turn = Transcripts.turns(url, model: c.model ?? "").last(where: { !$0.user }), turn.text != existingReply {
-                        out["reply"] = turn.text
-                    }
-                    return finish(out)
+                    out["ok"] = false
+                    out["unanswered"] = true
+                    out["state"] = DispatchTurnReplies.unansweredLabel
+                    out["error"] = "這一輪結束了，但沒有看到對這則的回答，不確定有沒有做"
+                    finish(out)
+                case .failed(let message, let partial):
+                    finish(failure(message ?? "引擎回報執行錯誤", partial: partial))
                 }
-                if let deadline, Date() >= deadline { return finish(failure("逾時")) }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: poll)
             }
-            poll()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: pollWait)
         }
         let sent = withDispatchDeliveryContext(deliveryContext) {
             commanderDeliver(pane, message, messageID, false, deliveryTimeout, delivered, automatedSource)
@@ -745,8 +808,35 @@ extension MainWindowController {
         _ = store.saveNow()
     }
 
+    /// 按了停止：程序還在的話等它送 result；已經不在就直接收尾，但要先等最後的輸出收完，裡面可能就有 result
+    func settleAfterStop(_ pane: ChatPane, _ id: UUID) {
+        guard !pane.session.isRunning else { return }
+        pane.session.afterLastOutput { [weak self] in self?.settleDispatchesWithoutResult(id) }
+    }
+
+    /// 停止時程序已經不在，不會再有 result：進行中的派工在這裡收尾（已經收過的不會再動、不會重複通知）
+    func settleDispatchesWithoutResult(_ id: UUID, event: [String: Any] = TerminalTurnTracker.stoppedResult) {
+        commanderDispatchEvent(conversationID: id, messageID: "", event: event)
+    }
+
     /// ChatPane 以 replay 標記派工訊息已開始；只在該輪 result 後轉 completed（保留終結冪等視窗）並通知，waiting 不會消耗派工。
     func commanderDispatchEvent(conversationID: UUID, messageID: String, event: [String: Any]) {
+        let waiters = DispatchTurnWaiters.shared, replies = DispatchTurnReplies.shared
+        let isResult = event["type"] as? String == "result", stopped = isResult && TerminalTurnTracker.isStopped(event)
+        if event["type"] as? String == "assistant" { return replies.observe(conversationID: conversationID, event: event) }
+        if event["type"] as? String == "user", !messageID.isEmpty {
+            waiters.start(messageID: messageID)
+            replies.start(messageID: messageID, conversationID: conversationID)
+        }
+        defer {
+            if isResult {
+                waiters.finish(conversationID: conversationID, event: event)
+                replies.clear(conversationID: conversationID)
+            }
+        }
+        // 正常做完也要取出來：剛好在停止前一刻做完的話，那筆留著會吃掉下一件派工的停止通知
+        let requester = isResult ? DispatchStopRequests.shared.take(target: conversationID) : nil
+        let stoppedBy = stopped ? requester : nil
         let finished = store.applyCommanderDispatchEvent(
             conversationID: conversationID,
             messageID: messageID,
@@ -755,28 +845,14 @@ extension MainWindowController {
             isAutomaticStopResult: { CommanderStuck.shared.consumeAutomaticStopResult(conversationID) }
         )
         guard !finished.isEmpty else { return }
-        let notifiable = CommanderDispatch.notifiableAfterResult(finished)
+        let notifiable = CommanderDispatch.notifiableAfterResult(finished).filter { stoppedBy == nil || $0.assignerID != stoppedBy }
         guard !notifiable.isEmpty,
               Prefs.shared.commanderCompletionNotices,
               let worker = store.conversation(conversationID) else { return }
         let state = TerminalTurnTracker.completionLabel(event)
-        let transcriptSummary = event["is_error"] as? Bool == true ? nil : (workspace.panes[conversationID] as? ChatPane)?.session.transcriptURL
-            .flatMap { Transcripts.turns($0, model: worker.model ?? "").last(where: { !$0.user })?.text }
-        let rawSummary: String
-        if let transcriptSummary, !transcriptSummary.isEmpty { rawSummary = transcriptSummary }
-        else if let value = event["result"] as? String { rawSummary = value }
-        else if let value = event["result"] as? [String: Any] {
-            rawSummary = (value["error"] as? String) ?? (value["message"] as? String) ?? (event["subtype"] as? String) ?? "本輪已結束"
-        } else { rawSummary = (event["subtype"] as? String) ?? "本輪已結束" }
-        let cleaned = KeyScan.redact(rawSummary, strongOnly: false).components(separatedBy: .newlines).joined(separator: " ")
-        let summary = cleaned.count > 200 ? String(cleaned.prefix(200)) + "…" : cleaned
-        let latestByAssigner = Dictionary(grouping: notifiable, by: \.assignerID).compactMap { _, records in
-            records.max { $0.sequence < $1.sequence }
-        }
-        for record in latestByAssigner {
+        for (record, notice, summary) in replies.notices(notifiable, worker: worker.title, event: event) {
             guard let assigner = store.conversation(record.assignerID), Store.isChat(assigner),
                   assigner.modelCategory == "claude", !store.isArchived(assigner) else { continue }
-            let notice = "〔施工完成通知・派工 #\(record.sequence)〕「\(worker.title)」\(state)。摘要：\(summary)"
             guard let pane = workspace.pane(for: assigner) as? ChatPane else { continue }
             workspace.woken.insert(assigner.id)
             let senderText = QuoteText.neutralize(notice)
@@ -787,7 +863,7 @@ extension MainWindowController {
                 quotaWakes.cancelScheduledWakeKeepingAttempts(for: assigner.id, reason: "施工完成通知")
                 AgyBridge.recordTestProbe(["event": "dispatch_notice_sent", "conversation": conversationID.uuidString.lowercased(),
                                            "assigner": assigner.id.uuidString.lowercased(), "sequence": record.sequence,
-                                           "status": state, "summary": summary])
+                                           "status": replies.isUnanswered(record.messageID, event: event) ? DispatchTurnReplies.unansweredLabel : state, "summary": summary])
             }
         }
     }
@@ -1258,12 +1334,12 @@ enum DispatchReconciler {
         }
         guard let message = rawObj["message"] as? [String: Any] else { return false }
         if let text = message["content"] as? String {
-            return !text.isEmpty && !text.contains("<task-notification>")
+            return !text.isEmpty && !ChatSession.isTaskNotification(rawObj)
         }
         let blocks = message["content"] as? [[String: Any]] ?? []
         if blocks.contains(where: { $0["type"] as? String == "tool_result" }) { return false }
         let text = blocks.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: "\n")
-        return !text.isEmpty && !text.contains("<task-notification>")
+        return !text.isEmpty && !ChatSession.isTaskNotification(rawObj)
     }
 
     private static func extractAssistantContent(from rawObj: [String: Any]) -> (text: String, hasToolUse: Bool) {
@@ -1812,7 +1888,7 @@ enum DispatchReconciler {
                 report.notices.append((recipient, item.text))
                 notify(recipient, item.text)
             } else {
-                EventLog.log("派工對帳", "找不到可用收件人接收派工通知（保留於目標帳本清單）：\(String(item.text.prefix(120)))")
+                EventLog.log("派工對帳", "找不到可用收件人接收派工通知（保留於目標帳本清單，目標 \(item.targetID.uuidString.prefix(8).lowercased())，\(item.text.count) 字）")
             }
         }
         return report
@@ -1820,15 +1896,16 @@ enum DispatchReconciler {
 }
 
 extension Store {
-    /// 處理派工相關事件（user replay → running；result → completed 並保留終結冪等視窗）。
-    /// 回傳本次於 result 實際完成之派工清單（供通知派工者用）。
+    /// 處理派工相關事件（user replay → running；result → completed，使用者按停止 → cancelled；都保留終結冪等視窗）。
+    /// 回傳本次於 result 結束之派工清單（供通知派工者用）。
     @discardableResult
     func applyCommanderDispatchEvent(
         conversationID: UUID,
         messageID: String,
         event: [String: Any],
         now: Date = Date(),
-        isAutomaticStopResult: () -> Bool = { false }
+        isAutomaticStopResult: () -> Bool = { false },
+        replies: DispatchTurnReplies = .shared
     ) -> [CommanderDispatch] {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return [] }
         let type = event["type"] as? String
@@ -1841,6 +1918,7 @@ extension Store {
             return []
         }
         guard type == "result" else { return [] }
+        releaseAbandonedWaits(in: conversationID)      // 沒有 result 就直接收尾的（按停止時程序已不在等）也從這裡經過
         if isAutomaticStopResult() {
             if var rows = conversations[index].commanderDispatches {
                 for i in rows.indices where !rows[i].isTerminal && (rows[i].started || rows[i].effectiveState == .running) {
@@ -1851,16 +1929,19 @@ extension Store {
             _ = saveNow()
             return []
         }
-        if TerminalTurnTracker.isStopped(event) { return [] }
+        // 按了停止：這一輪的派工到此為止。留在 running 的話，之後問那格別的事，答完會被當成這件派工完成
+        let finalState: CommanderDispatchState = TerminalTurnTracker.isStopped(event) ? .cancelled : .completed
         let existing = conversations[index].commanderDispatches ?? []
         let finished = existing.filter { !$0.isTerminal && ($0.started || $0.effectiveState == .running) }
         guard !finished.isEmpty else { return [] }
         var updated = existing
         for i in updated.indices where !updated[i].isTerminal && (updated[i].started || updated[i].effectiveState == .running) {
-            updated[i] = updated[i].lightweightTerminal(state: .completed, finishedAt: now)
+            let unanswered = replies.isUnanswered(updated[i].messageID, event: event)
+            updated[i] = updated[i].lightweightTerminal(state: unanswered ? .cancelled : finalState, finishedAt: now)
+            if unanswered { updated[i].unanswered = true }
         }
         conversations[index].commanderDispatches = CommanderDispatch.pruned(updated, now: now)
-        _ = saveNow() // 先標記已完成並留存冪等視窗，重複 result 不會重複通知，同 dispatchID 重送也會被攔截。
+        _ = saveNow() // 先標記已結束並留存冪等視窗，重複 result 不會重複通知，同 dispatchID 重送也會被攔截。
         return finished
     }
 
@@ -1923,7 +2004,7 @@ extension Store {
         }
         for conv in orderedConvs {
             if let hit = conv.commanderDispatches?.first(where: { $0.messageID.lowercased() == id }) {
-                return hit.effectiveState.rawValue
+                return hit.unanswered == true ? DispatchTurnReplies.unansweredLabel : hit.effectiveState.rawValue
             }
         }
         if let pref = preferredTargetID {
@@ -2637,6 +2718,7 @@ extension Store {
                 "id": shortTargetID,
                 "name": target.title,
                 "engine": target.modelCategory,
+                "permissionMode": PermissionMode.effectiveMode(category: target.modelCategory, stored: conversation(target.id)?.permissionMode, generalDefault: Prefs.shared.permissionMode),
             ]
             var warnings: [String] = []
             if parentState == .interruptedUncertain {
@@ -3237,7 +3319,7 @@ enum AutoWatchPolicy {
             data.append(contentsOf: buf[0..<n])
         }
         let content = String(decoding: data, as: UTF8.self)
-        let firstLine = content.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first.map(String.init) ?? ""
+        let firstLine = content.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         let mtime = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
         return .success((firstLine, mtime))
     }
@@ -3477,7 +3559,7 @@ extension Store {
         team: Bool,
         tokens: WatchTokenStore = BrowserServer.shared.watchTokens,
         appInstanceID: String = BrowserServer.shared.appInstanceID,
-        now: Date = Date()
+        now: AwakeTime = .now
     ) -> [String: Any] {
         guard let caller = conversation(callerPrefix: rawCaller),
               Store.isChat(caller),
@@ -3508,6 +3590,7 @@ extension Store {
             return true
         }
         let iso = ISO8601DateFormatter()
+        let wallNow = Date()
         let rows: [[String: Any]] = entries.map { e in
             var row: [String: Any] = [
                 "watchID": e.watchID,
@@ -3517,8 +3600,8 @@ extension Store {
                 "targetID": e.targetID.uuidString.lowercased(),
                 "targetShortID": String(e.targetID.uuidString.prefix(8)).lowercased(),
                 "targetName": e.targetTitle,
-                "createdAt": iso.string(from: e.createdAt),
-                "expiresAt": iso.string(from: e.expiresAt),
+                "createdAt": iso.string(from: e.wallCreatedAt),
+                "expiresAt": iso.string(from: wallNow.addingTimeInterval(e.expiresAt.uptime - now.uptime)),
                 "ttlSeconds": Int(e.ttlSeconds),
                 "graceSeconds": Int(e.graceSeconds),
                 "startGraceSeconds": Int(e.startGraceSeconds),
@@ -3536,7 +3619,7 @@ extension Store {
         caller rawCaller: String?,
         idOrTarget rawKey: String,
         tokens: WatchTokenStore = BrowserServer.shared.watchTokens,
-        now: Date = Date()
+        now: AwakeTime = .now
     ) -> [String: Any] {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
@@ -3549,17 +3632,25 @@ extension Store {
             return ["ok": false, "error": "找不到你有權限操作的監看"]
         }
         let lowered = key.lowercased()
-        let permitted = tokens.activeEntries(now: now).filter { canManageWatch(caller: caller, entry: $0) }
-        var hits = permitted.filter { $0.watchID == lowered }
-        if hits.isEmpty, lowered.count >= 4 {
-            hits = permitted.filter { $0.watchID.hasPrefix(lowered) }
+        func matches(_ entries: [WatchTokenStore.Entry]) -> [WatchTokenStore.Entry] {
+            let permitted = entries.filter { canManageWatch(caller: caller, entry: $0) }
+            var hits = permitted.filter { $0.watchID == lowered }
+            if hits.isEmpty, lowered.count >= 4 {
+                hits = permitted.filter { $0.watchID.hasPrefix(lowered) }
+            }
+            if hits.isEmpty {
+                hits = permitted.filter { $0.targetTitle == key || $0.targetTitle.lowercased() == lowered }
+            }
+            if hits.isEmpty, lowered.count >= 4 {
+                hits = permitted.filter { $0.targetID.uuidString.lowercased().hasPrefix(lowered) }
+            }
+            return hits
         }
-        if hits.isEmpty {
-            hits = permitted.filter { $0.targetTitle == key || $0.targetTitle.lowercased() == lowered }
-        }
-        if hits.isEmpty, lowered.count >= 4 {
-            hits = permitted.filter { $0.targetID.uuidString.lowercased().hasPrefix(lowered) }
-        }
+        var hits = matches(tokens.activeEntries(now: now))
+        // 過期的也要能取消：監看程式還在跑，收到「已過期」會自己重新掛回來。
+        // 還有效的優先；同一個對象留下好幾份過期的，一次全部取消，不用一份一份問
+        let old = matches(tokens.expiredEntries(now: now))
+        if hits.isEmpty, let newest = old.last { hits = old.allSatisfy({ $0.targetID == newest.targetID }) ? [newest] : old }
         guard !hits.isEmpty else {
             return ["ok": false, "error": "找不到你有權限操作的監看"]
         }
@@ -3568,6 +3659,7 @@ extension Store {
             return ["ok": false, "error": "有多筆監看符合「\(key)」（\(ids)），請指定完整 watchID"]
         }
         _ = tokens.revoke(watchID: chosen.watchID, now: now)
+        for e in old where e.targetID == chosen.targetID { _ = tokens.revoke(watchID: e.watchID, now: now) }
         EventLog.log("自動監看", "「\(caller.title)」已取消對「\(chosen.targetTitle)」的監看（watchID=\(chosen.watchID.prefix(8))）")
         return [
             "ok": true,
@@ -3584,7 +3676,7 @@ extension Store {
         watchID rawWatchID: String?,
         watchToken rawWatchToken: String?,
         tokens: WatchTokenStore = BrowserServer.shared.watchTokens,
-        now: Date = Date()
+        now: AwakeTime = .now
     ) -> [String: Any] {
         let token = rawWatchToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let watchID = rawWatchID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -3596,7 +3688,7 @@ extension Store {
         }
         guard !watchID.isEmpty,
               let caller = conversation(callerPrefix: rawCaller),
-              let entry = tokens.entry(watchID: watchID, now: now),
+              let entry = tokens.entry(watchID: watchID, now: now) ?? tokens.expiredEntries(now: now).first(where: { $0.watchID == watchID }),
               canManageWatch(caller: caller, entry: entry) else {
             return ["ok": false, "error": "找不到你有權限操作的監看"]
         }

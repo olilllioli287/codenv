@@ -306,6 +306,122 @@ final class PetProgressOwnerTests: XCTestCase {
         XCTAssertEqual(noSelectionPartition.sectionItems[0].ownerChatTitle, "目前視窗格")
     }
 
+    // MARK: - 右欄只列目前總指揮的長任務（截圖回報）
+
+    /// 兩個總指揮：工具（底下還有子區）、codenv。目前選「工具」的總指揮格。
+    private struct TwoCommanders {
+        let store: Store
+        let activity: SessionActivity
+        let toolChief: Conversation
+        let codeChief: Conversation
+        let tasks: [PetProgressTask]
+    }
+
+    private func makeTwoCommanders() throws -> TwoCommanders {
+        let (store, project, tools) = try makeIsolatedStore()
+        let activity = SessionActivity()
+        let code = ConvGroup(name: "codenv")
+        var area = ConvGroup(name: "工具子區")
+        area.parentID = tools.id
+        store.groups = [tools, code, area]
+        func chat(_ title: String, _ group: UUID) -> Conversation {
+            var c = Conversation(projectID: project.id, title: title)
+            c.groupID = group
+            return c
+        }
+        let toolChief = chat("工具", tools.id), toolHidden = chat("電池", tools.id)
+        let toolArea = chat("子區格", area.id), toolDetached = chat("分離格", tools.id)
+        let codeChief = chat("codenv", code.id)
+        var codeArchived = chat("舊施工", code.id)
+        codeArchived.manualArchive = true
+        var codeDraft = chat("新對話", code.id)
+        codeDraft.draft = true
+        let chats = [toolChief, toolHidden, toolArea, toolDetached, codeChief, codeArchived, codeDraft]
+        store.conversations = chats
+        let toolWin = WindowLayout(name: "主", root: .leaf(toolChief.id), focused: toolChief.id)
+        let otherWin = WindowLayout(name: "分離", root: .leaf(toolDetached.id), focused: toolDetached.id)
+        let codeWin = WindowLayout(name: "主", root: .leaf(codeChief.id), focused: codeChief.id)
+        store.sessions = [
+            SessionLayout(name: "工具", windows: [toolWin, otherWin], current: toolWin.id, groups: [tools.id], chief: toolChief.id),
+            SessionLayout(name: "codenv", windows: [codeWin], current: codeWin.id, groups: [code.id], chief: codeChief.id),
+        ]
+        store.currentSession = store.sessions[0].id
+        store.selected = toolChief.id
+        for (i, c) in chats.enumerated() { activity.register(c.id, pid: { Int32(40_001 + i) }) }
+        _ = activity.collectScanOwners()
+        addTeardownBlock { chats.forEach { activity.unregister($0.id) } }
+        let names = ["tool-chief", "tool-hidden", "tool-area", "tool-detached", "code-chief", "code-archived", "code-draft"]
+        var tasks = names.enumerated().map { makeTask(id: $1, label: $1, claudePID: Int32(40_001 + $0)) }
+        tasks += [makeTask(id: "no-pid", label: "手動"), makeTask(id: "unknown-pid", label: "未知", claudePID: 99_777)]
+        return TwoCommanders(store: store, activity: activity, toolChief: toolChief, codeChief: codeChief, tasks: tasks)
+    }
+
+    /// 跟 RPWindowsTab.running 同一套算法的「正在跑 (n)」
+    private func headerCount(_ p: PetProgressPartition, _ t: TwoCommanders) -> Int {
+        let ids = t.store.selected == nil ? [] : RunningActivitySummary.visibleChatIDs(t.store)
+        let attachedOnly = RunningPanelHeaderLogic.attachedOnlyIdleChatCount(
+            visibleChatIDs: ids, isIdle: { (t.store.status[$0] ?? .idle) == .idle }, runningItems: { t.activity.running($0) },
+            hasAttachedLongTask: { !p.attachedTasks(for: $0).isEmpty })
+        return RunningPanelHeaderLogic.totalCount(activeChats: 0, attachedOnlyIdleChats: attachedOnly, aggregatedCount: 0, longTaskCount: p.sectionCount)
+    }
+
+    func testOtherCommanderTasksAreNeitherListedNorCounted() throws {
+        let t = try makeTwoCommanders()
+        let foreign = t.tasks.filter { $0.id.hasPrefix("code-") }      // 含封存與草稿
+        XCTAssertEqual(foreign.count, 3)
+        let p = PetProgressStateMachine.partition(tasks: foreign, store: t.store, activity: t.activity)
+        XCTAssertEqual(p.sectionItems.map(\.id), [], "別的總指揮（含它封存、草稿的聊天室）不列")
+        XCTAssertTrue(p.attachedByChat.isEmpty)
+        XCTAssertEqual(headerCount(p, t), 0, "也不能算進「正在跑 (n)」")
+    }
+
+    func testSameCommanderHiddenChatsStayListedWithPrefix() throws {
+        let t = try makeTwoCommanders()
+        let p = PetProgressStateMachine.partition(tasks: t.tasks, store: t.store, activity: t.activity)
+        XCTAssertEqual(p.attachedTasks(for: t.toolChief.id).map(\.id), ["tool-chief"])
+        // 同總指揮但不在視窗：一般格、子區的格、開在另一個視窗的格，都留著加前綴
+        XCTAssertEqual(p.sectionItems.filter { $0.ownerChatTitle != nil }.map { "\($0.id)=\($0.ownerChatTitle!)" },
+                       ["tool-hidden=電池", "tool-area=子區格", "tool-detached=分離格"])
+        XCTAssertEqual(headerCount(p, t), 6)       // 掛著的 1 格＋同總指揮 3＋對不到 2
+    }
+
+    func testUnmatchedTasksStayListedWithoutPrefix() throws {
+        let t = try makeTwoCommanders()
+        let p = PetProgressStateMachine.partition(tasks: t.tasks, store: t.store, activity: t.activity)
+        let unmatched = p.sectionItems.filter { $0.ownerChatTitle == nil }
+        XCTAssertEqual(unmatched.map(\.id), ["no-pid", "unknown-pid"], "對不到聊天室的要留著，不然使用者找不到")
+    }
+
+    func testSwitchingCommanderUpdatesListAndCount() throws {
+        let t = try makeTwoCommanders()
+        func ids() -> [String] {
+            let p = PetProgressStateMachine.partition(tasks: t.tasks, store: t.store, activity: t.activity)
+            return (p.attachedByChat.values.flatMap { $0 }.map(\.id) + p.sectionItems.map(\.id)).sorted()
+        }
+        XCTAssertEqual(ids(), ["no-pid", "tool-area", "tool-chief", "tool-detached", "tool-hidden", "unknown-pid"])
+        // 右欄觀察 store：換選取一定會發布，畫面才會重算
+        var published = 0
+        let sink = t.store.objectWillChange.sink { published += 1 }
+        defer { sink.cancel() }
+        t.store.currentSession = t.store.sessions[1].id
+        t.store.selected = t.codeChief.id
+        XCTAssertGreaterThan(published, 0)
+        // 封存與草稿現在是同一個總指揮：照舊留著、不加前綴
+        XCTAssertEqual(ids(), ["code-archived", "code-chief", "code-draft", "no-pid", "unknown-pid"])
+        let p = PetProgressStateMachine.partition(tasks: t.tasks, store: t.store, activity: t.activity)
+        XCTAssertEqual(p.attachedTasks(for: t.codeChief.id).map(\.id), ["code-chief"])
+        XCTAssertTrue(p.sectionItems.allSatisfy { $0.ownerChatTitle == nil })
+        XCTAssertEqual(headerCount(p, t), 5)
+    }
+
+    func testNoSelectionStillListsEverything() throws {
+        let t = try makeTwoCommanders()
+        t.store.selected = nil
+        let p = PetProgressStateMachine.partition(tasks: t.tasks, store: t.store, activity: t.activity)
+        XCTAssertEqual(p.sectionItems.map(\.id), t.tasks.map(\.id))
+        XCTAssertEqual(headerCount(p, t), t.tasks.count)
+    }
+
     func testOwnerPrefixFormattingTruncationMultibyteEmojiAnd80CharCap() {
         // 1. 剛好 12 字（中文）：不截斷
         let exact12 = "一二三四五六七八九十甲乙"

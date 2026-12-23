@@ -12,7 +12,8 @@ final class SprintRunner {
     private let maxNudges = 40
     private var idleSince: Date?
     private var sawWorkingAfterWind = false
-    private var judgingRounds: Set<String> = []
+    private lazy var judge = SprintJudge(read: { [sprint] in sprint.state }, update: { [sprint] in sprint.update($0) },
+                                         sandboxed: { [weak self] in self?.sandboxed ?? true })
     private struct TranscriptStamp: Equatable { var size: UInt64; var modified: Date }
     private struct TranscriptSnapshot { var stamp: TranscriptStamp; var round: (text: String, userText: String, tools: [String], id: String)? }
     private var transcriptSnapshots: [UUID: TranscriptSnapshot] = [:]
@@ -30,6 +31,7 @@ final class SprintRunner {
 
     private var store: Store { host.store }
     private var chat: Conversation? { sprint.state.convID.flatMap(UUID.init(uuidString:)).flatMap { store.conversation($0) } }
+    private var sandboxed: Bool { SprintCheck.isSandboxed(sprint.state, in: store) }
     private func log(_ s: String) {
         guard CommandLine.arguments.contains("--state-dir") else { return }
         let url = SprintStore.fileURL.deletingLastPathComponent().appendingPathComponent("sprint.log")
@@ -51,7 +53,7 @@ final class SprintRunner {
         guard !list.isEmpty else { return alert(L("找不到總指揮聊天室"), L("衝刺預設交給總指揮聊天室；目前沒有。可以用 codenv-todo sprint start \"<聊天室名字>\" 指定。")) }
         let a = NSAlert()
         a.messageText = L("開始額度衝刺？")
-        let (label, target) = watchTarget()
+        let (label, target, _) = watchTarget()
         a.informativeText = L("選一個聊天室去規劃並執行會消耗額度的工作。額度（\(label)）重置時，codenv 會通知它收尾並總結。\n注意：衝刺期間它會持續用額度，也可能開其他聊天室幫忙。") + (target.map { L("\n預計重置：") + UsageMonitor.when($0) } ?? L("\n（查不到重置時間，改以 5 小時後當作結束）"))
         let pop = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
         pop.addItems(withTitles: list.map(\.title))
@@ -69,13 +71,10 @@ final class SprintRunner {
         if let w = host.window { a.beginSheetModal(for: w) } else { a.runModal() }
     }
 
-    /// 盯哪一格：Claude 的「5 小時」（衝刺的聊天室用的就是它）；沒有就挑重置最近的 5 小時；都沒有就 nil
-    private func watchTarget() -> (label: String, at: Date?) {
+    /// 盯哪一格（規則見 SprintTarget.pick）
+    private func watchTarget() -> (label: String, at: Date?, used: Int) {
         let m = UsageMonitor.shared
-        if let b = m.buckets.first(where: { $0.label.contains("5") && $0.resetAt != nil }) { return (b.label, b.resetAt) }
-        let others = (m.agyBuckets + m.codexBuckets).filter { $0.label.hasSuffix("5 小時") && $0.resetAt != nil }.sorted { $0.resetAt! < $1.resetAt! }
-        if let b = others.first { return (b.label, b.resetAt) }
-        return ("5 小時", nil)
+        return SprintTarget.pick(claude: m.buckets, agy: m.agyBuckets, codex: m.codexBuckets, now: Date())
     }
 
     /// 開始衝刺；回傳錯誤文字（nil＝成功）
@@ -83,9 +82,8 @@ final class SprintRunner {
     func start(chat c: Conversation) -> String? {
         guard !sprint.isActive else { return "已經有衝刺在進行中" }
         guard let pane = host.workspace.pane(for: c) as? ChatPane else { return "開不出這格" }
-        let (label, at) = watchTarget()
+        let (label, at, used) = watchTarget()
         let target = at ?? Date().addingTimeInterval(5 * 3600)
-        let used = UsageMonitor.shared.buckets.first(where: { $0.label == label })?.used ?? 0
         sprint.update {
             $0 = SprintState(phase: "running", convID: c.id.uuidString, convTitle: c.title, startedAt: Date(), watchLabel: label,
                              targetReset: target, baselineUsed: used, targetKnown: at != nil)
@@ -104,6 +102,7 @@ final class SprintRunner {
         func lines(_ title: String, _ bs: [UsageBucket]) -> String? {
             bs.isEmpty ? nil : "- \(title)：" + bs.map {
                 $0.isResetExpired(now: now) ? "\($0.label) —（" + L("已重置，待更新") + "）"
+                    : $0.isNotStarted ? "\($0.label) " + L("尚未開始")
                     : "\($0.label) 剩 \($0.remaining)%" + ($0.resets.isEmpty ? "" : "（\($0.resets) 重置）")
             }.joined(separator: "；")
         }
@@ -131,9 +130,9 @@ final class SprintRunner {
     func tick() {
         let st = sprint.state
         if st.phase == "running" {
-            if !st.targetKnown, let at = watchTarget().at, at > Date() {
-                let (label, _) = watchTarget()
-                let used = (UsageMonitor.shared.buckets + UsageMonitor.shared.agyBuckets + UsageMonitor.shared.codexBuckets).first(where: { $0.label == label })?.used ?? st.baselineUsed
+            let found = st.targetKnown ? nil : watchTarget()
+            if let found, let at = found.at {
+                let (label, used) = (found.label, found.used)
                 sprint.update { $0.watchLabel = label; $0.targetReset = at; $0.baselineUsed = used; $0.targetKnown = true }
                 log("adopt real reset \(at)")
                 return
@@ -147,14 +146,9 @@ final class SprintRunner {
     }
 
     private func resetDetected(_ st: SprintState) -> Bool {
-        guard let target = st.targetReset else { return false }
-        if Date() >= target { return true }
-        // 重置時間提早（例如手動重置）：同一格的下次重置時間往後跳了，或用量大幅掉下來
-        if let b = UsageMonitor.shared.buckets.first(where: { $0.label == st.watchLabel }) ?? (UsageMonitor.shared.agyBuckets + UsageMonitor.shared.codexBuckets).first(where: { $0.label == st.watchLabel }) {
-            if let r = b.resetAt, r > target.addingTimeInterval(600) { return true }
-            if st.baselineUsed >= 30, b.used <= st.baselineUsed - 30 { return true }
-        }
-        return false
+        let m = UsageMonitor.shared
+        let watched = SprintTarget.labeled(claude: m.buckets, agy: m.agyBuckets, codex: m.codexBuckets).first { $0.label == st.watchLabel }?.bucket
+        return SprintTarget.resetDetected(st, watched: watched, now: Date())
     }
 
     private func beginWinding(reason: String) {
@@ -185,7 +179,7 @@ final class SprintRunner {
         if status != .idle { sawWorkingAfterWind = true }
         let elapsed = Date().timeIntervalSince(at)
         if elapsed >= windTimeout || (status == .idle && (sawWorkingAfterWind || elapsed >= 60) && elapsed >= 30) {
-            finish(summary: lastReply(of: c) ?? "（它沒有交總結，聊天室也沒有可擷取的回覆。）", auto: true)
+            finish(summary: SprintCheck.closingSummary(st, in: store) { lastReply(of: c) }, auto: true)
         }
     }
 
@@ -245,11 +239,8 @@ final class SprintRunner {
             finishIdleJudgement(verdict, round: round, stamp: stamp, id: id, pane: pane)
             return
         }
-        guard !judgingRounds.contains(round.id) else { return }
-        judgingRounds.insert(round.id)
-        SprintCheck.judge(last: round.text, tools: round.tools) { [weak self, weak pane] verdict, _ in
+        judge.judge(roundID: round.id, last: round.text, tools: round.tools) { [weak self, weak pane] verdict in
             guard let self else { return }
-            self.judgingRounds.remove(round.id)
             guard self.sprint.state.phase == "running",
                   self.sprint.state.convID == id.uuidString,
                   self.store.status[id, default: .idle] == .idle,
@@ -379,9 +370,7 @@ final class SprintRunner {
         let status = store.status[c.id] ?? .idle
         guard status == .idle else { idleSince = nil; return }
         if Prefs.shared.sprintCheck {
-            guard SprintCheck.shouldNudgeIdle(checkedRound: st.checkLastRound,
-                                              nudgeRound: st.checkNudgeRound,
-                                              counts: checkCounts(for: c.id)) else { idleSince = nil; return }
+            guard SprintCheck.mayNudge(st, counts: checkCounts(for: c.id), sandboxed: sandboxed, now: Date()) else { idleSince = nil; return }
         }
         if idleSince == nil { idleSince = Date(); return }
         guard Date().timeIntervalSince(idleSince!) >= nudgeAfter, st.nudges < maxNudges else { return }
@@ -414,7 +403,7 @@ final class SprintRunner {
         let st = sprint.state
         switch sub {
         case "status":
-            var o: [String: Any] = ["ok": true, "phase": st.phase, "goal": st.goal, "summary": st.summary, "chat": st.convTitle, "notes": st.notes.suffix(10).map { $0.text }]
+            var o: [String: Any] = ["ok": true, "phase": st.phase, "goal": st.goal, "summary": SprintCheck.statusSummary(st, in: store), "chat": st.convTitle, "notes": st.notes.suffix(10).map { $0.text }]
             if let t = st.targetReset { o["reset"] = UsageMonitor.when(t); o["minutesLeft"] = Int(t.timeIntervalSinceNow / 60) }
             return o
         case "start":

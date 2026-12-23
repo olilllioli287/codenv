@@ -678,8 +678,9 @@ struct RPWindowsTab: View {
     @State private var panelHeight: CGFloat = 0
     @State private var panelWidth: CGFloat = 0
     @State private var graphLayoutOpen = false
-    private let tick = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
-    private let progressTick = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+    // 計時器放 @State：View 重新建立時沿用同一個，不會每次重畫都從 0 重數（ActivityBlock 同理）
+    @State private var tick = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
+    @State private var progressTick = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         let showGraph = panelModel.chatGraph && (store.currentSessionLayout?.groups != nil)
@@ -910,19 +911,23 @@ struct RPWindowsTab: View {
             runningItems: { activity.running($0) },
             hasAttachedLongTask: { !partition.attachedTasks(for: $0).isEmpty }
         )
+        let others = ActivityBlock.groupAggregated(aggregated)
         let n = RunningPanelHeaderLogic.totalCount(
             activeChats: RunningActivitySummary.activeChatCount(ids, store: store),
             hiddenWatchOnlyChats: hiddenWatchOnlyChats,
             attachedOnlyIdleChats: attachedOnlyIdleChats,
-            aggregatedCount: aggregated.count,
-            longTaskCount: partition.sectionCount
+            aggregatedCount: others.count,
+            longTaskCount: partition.sectionCount,
+            extraRows: RunningPanelHeaderLogic.extraRows(itemCounts: others.map(\.items.count) + ids.map {
+                ActivityBlock.displayRunningItems(activity.running($0), showsLongTasks: true).count + partition.attachedTasks(for: $0).count
+            })
         )
         let open = RunningPanelHeaderLogic.isExpanded(userOverride: runOpen, totalCount: n)
         VStack(alignment: .leading, spacing: 0) {
             Button { runOpen = !open } label: {
                 HStack(spacing: 4) {
                     Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 8 * s, weight: .semibold))
-                    Text(L("正在跑 (\(n))")).font(InterfaceFont.swiftUIFont(size: 10.5 * s, weight: .semibold))
+                    Text(L("正在跑 (\(n))")).font(InterfaceFont.swiftUIFont(size: 10.5 * s, weight: .semibold)).lineLimit(1).fixedSize()
                     Spacer()
                 }
                 .foregroundStyle(n > 0 ? Color.green : Color(nsColor: Theme.secondaryTextColor))
@@ -934,7 +939,7 @@ struct RPWindowsTab: View {
                     ActivityBlock(
                         store: store,
                         progress: progress,
-                        aggregated: aggregated,
+                        groups: others,
                         petProgress: petProgress,
                         partition: partition,
                         showsLongTasks: true
@@ -1163,7 +1168,7 @@ struct RPFilesTab: View {
                     }
                     .padding(.horizontal, 10).frame(height: 20 * s)
                     .contentShape(Rectangle())
-                    .onTapGesture { if n.isDir { tree.toggle(n) } else { NSWorkspace.shared.open(URL(fileURLWithPath: n.path)) } }
+                    .onTapGesture { if n.isDir { tree.toggle(n) } else { FileClick.open(n.path) } }
                     .contextMenu {
                         Button(L("在 Finder 顯示")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: n.path)]) }
                         if !n.isDir { Button(L("打開")) { NSWorkspace.shared.open(URL(fileURLWithPath: n.path)) } }
@@ -1194,7 +1199,7 @@ struct RPFilesTab: View {
                     .padding(.horizontal, 10).padding(.vertical, 2.5)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
-                    .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: h.path)) }
+                    .onTapGesture { FileClick.open(h.path) }
                     .contextMenu { Button(L("在 Finder 顯示")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: h.path)]) } }
                     .help(h.rel)
                 }
@@ -1211,7 +1216,7 @@ struct RPGitTab: View {
     @ObservedObject var model: RightPanelModel
     @ObservedObject private var git: GitPanelModel
     @State private var wtOpen: Bool?
-    private let tick = Timer.publish(every: 8, on: .main, in: .common).autoconnect()
+    @State private var tick = Timer.publish(every: 8, on: .main, in: .common).autoconnect()
 
     init(store: Store, model: RightPanelModel) {
         self.store = store
@@ -1449,7 +1454,7 @@ struct RPGitTab: View {
     }
 
     private var diffView: some View {
-        let lines = Array(git.diff.split(separator: "\n", omittingEmptySubsequences: false).prefix(3000))
+        let lines = GitPanelModel.diffLines(git.diff).prefix(3000)
         return VStack(spacing: 0) {
             HStack {
                 Text(git.selected?.path ?? "").font(InterfaceFont.swiftUIFont(size: 10.5 * s, weight: .semibold)).lineLimit(1).truncationMode(.head)
@@ -1672,7 +1677,7 @@ extension RightPanelModel {
             o["changes"] = git.changes.map { "\($0.kind.rawValue) \($0.code) \($0.path)" }
             o["worktrees"] = git.worktrees.map { "\($0.branch) \($0.path)\($0.isCurrent ? " *" : "")" }
             o["selected"] = git.selected?.path ?? NSNull()
-            o["diffLines"] = git.diff.split(separator: "\n", omittingEmptySubsequences: false).count
+            o["diffLines"] = GitPanelModel.diffLines(git.diff).count
         case .history:
             o["hits"] = history.hits.prefix(40).map { "\($0.title) [\($0.role)] \($0.snippet)" }
             o["scanned"] = history.scanned; o["total"] = history.total; o["indexed"] = history.indexed

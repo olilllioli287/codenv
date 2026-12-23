@@ -10,6 +10,79 @@ import CryptoKit
 // 模型：本機預設 Bolt-E4B（快取沒有時用第一個可用模型，不開思考）正在跑就用它，沒開就用 agy 的 Gemini Hydrogen low；兩個都不行就放行（只記紀錄）。不用 Opus、Fable。
 // 送給模型之前先遮掉看起來像金鑰／token 的字串。
 
+/// 衝刺盯哪一個 5 小時窗。Codex 的桶標籤跟 Claude 一樣叫「5 小時」，前面加「Codex 」才不會拿錯家比。
+enum SprintTarget {
+    static func labeled(claude: [UsageBucket], agy: [UsageBucket], codex: [UsageBucket]) -> [(label: String, bucket: UsageBucket)] {
+        claude.map { ($0.label, $0) } + agy.map { ($0.label, $0) } + codex.map { ("Codex " + $0.label, $0) }
+    }
+
+    /// Claude 的 5 小時（衝刺的聊天室用的就是它）；沒有就挑重置最近的 5 小時；都沒有就 nil。已經過去的重置時間不算。
+    static func pick(claude: [UsageBucket], agy: [UsageBucket], codex: [UsageBucket], now: Date) -> (label: String, at: Date?, used: Int) {
+        func usable(_ b: UsageBucket) -> Bool { b.resetAt.map { $0 > now } ?? false }
+        if let b = claude.first(where: { $0.label.contains("5") && usable($0) }) { return (b.label, b.resetAt, b.used) }
+        let others = labeled(claude: [], agy: agy, codex: codex).filter { $0.label.hasSuffix("5 小時") && usable($0.bucket) }
+        if let hit = others.min(by: { $0.bucket.resetAt! < $1.bucket.resetAt! }) { return (hit.label, hit.bucket.resetAt, hit.bucket.used) }
+        return ("5 小時", nil, 0)
+    }
+
+    static func resetDetected(_ st: SprintState, watched b: UsageBucket?, now: Date) -> Bool {
+        guard let target = st.targetReset else { return false }
+        if now >= target { return true }
+        // 重置時間提早（例如手動重置）：同一格的下次重置時間往後跳了，或用量大幅掉下來
+        guard let b else { return false }
+        if let r = b.resetAt, r > target.addingTimeInterval(600) { return true }
+        return st.baselineUsed >= 30 && b.used <= st.baselineUsed - 30
+    }
+}
+
+/// 衝刺檢查呼叫模型的唯一入口：同一輪不重疊、退避或停用時不叫、每次失敗都計次。沙盒聊天室不叫（模型在沙盒外，agy 還會送出這台電腦）。
+final class SprintJudge {
+    typealias Call = (_ last: String, _ tools: [String], _ done: @escaping (SprintCheck.Verdict?, String) -> Void) -> Void
+    private var inFlight: Set<String> = []
+    private var saidSandboxed: String?       // 哪一段已經記過「不做檢查」
+    private let read: () -> SprintState
+    private let update: ((inout SprintState) -> Void) -> Void
+    private let sandboxed: () -> Bool
+    private let call: Call
+    private let clock: () -> Date
+    private let log: (String) -> Void
+
+    init(read: @escaping () -> SprintState,
+         update: @escaping ((inout SprintState) -> Void) -> Void,
+         sandboxed: @escaping () -> Bool,
+         call: @escaping Call = { SprintCheck.judge(last: $0, tools: $1, done: $2) },
+         clock: @escaping () -> Date = Date.init,
+         log: @escaping (String) -> Void = { EventLog.log("衝刺檢查", $0) }) {
+        self.read = read
+        self.update = update
+        self.sandboxed = sandboxed
+        self.call = call
+        self.clock = clock
+        self.log = log
+    }
+
+    func judge(roundID: String, last: String, tools: [String], done: @escaping (SprintCheck.Verdict?) -> Void) {
+        let conv = read().convID
+        guard !sandboxed() else {
+            if saidSandboxed != conv { saidSandboxed = conv; log("沙盒聊天室不做模型檢查；衝刺照常進行") }
+            return
+        }
+        guard !inFlight.contains(roundID), !SprintCheck.isPaused(read(), now: clock()) else { return }
+        inFlight.insert(roundID)
+        call(last, tools) { [weak self] verdict, _ in
+            guard let self else { return }
+            self.inFlight.remove(roundID)
+            // 呼叫已經花掉了：結果過不過期都要算進失敗次數（衝刺已結束或換格就不算）
+            if verdict == nil, self.read().phase == "running", self.read().convID == conv {
+                var reachedLimit = false
+                self.update { reachedLimit = SprintCheck.noteFailure(&$0, now: self.clock()) }
+                if reachedLimit { self.log("模型檢查已失敗 \(SprintCheck.maxFailures) 次，這次衝刺不再檢查；衝刺照常進行") }
+            }
+            done(verdict)
+        }
+    }
+}
+
 enum SprintCheck {
     static var localModel: String? { LocalBridge.defaultAvailableModel?.id }
     static let kinds = ["ok", "waiting_user", "done", "no_action", "broken_promise", "unwatched"]
@@ -55,6 +128,43 @@ enum SprintCheck {
         }
     }
 
+    // MARK: 模型檢查失敗的退避與上限
+
+    /// 每次衝刺最多容忍幾次失敗；到了就停用檢查，衝刺本身照常
+    static let maxFailures = 5
+
+    static func isDisabled(_ st: SprintState) -> Bool { (st.checkFailures ?? 0) >= maxFailures }
+
+    /// 衝刺的聊天室是不是沙盒聊天室；找不到那段聊天室時當成是（寧可不檢查）
+    static func isSandboxed(_ st: SprintState, in store: Store) -> Bool {
+        st.convID.flatMap(UUID.init(uuidString:)).map { store.isSandboxed($0) } ?? true
+    }
+
+    static let sandboxSummary = "沙盒聊天室，請自己打開看"
+    /// 收尾時它沒自己交總結：抓最後一則回覆。沙盒聊天室不抓，衝刺總結任何 AI 用 codenv-todo sprint status 都讀得到
+    static func closingSummary(_ st: SprintState, in store: Store, reply: () -> String?) -> String {
+        if isSandboxed(st, in: store) { return sandboxSummary }
+        return reply() ?? "（它沒有交總結，聊天室也沒有可擷取的回覆。）"
+    }
+    /// codenv-todo sprint status 印的總結：舊版抓下來存著的、收尾後才開沙盒的，也不給
+    static func statusSummary(_ st: SprintState, in store: Store) -> String {
+        st.summaryAuto && !st.summary.isEmpty && isSandboxed(st, in: store) ? sandboxSummary : st.summary
+    }
+
+    /// 停用或還在退避：這段時間不呼叫模型
+    static func isPaused(_ st: SprintState, now: Date) -> Bool {
+        isDisabled(st) || (st.checkRetryAt.map { now < $0 } ?? false)
+    }
+
+    /// 記一次失敗（1、2、4、8 分鐘後才能再試）；剛好到上限時回 true，只有這一次要記事件
+    static func noteFailure(_ st: inout SprintState, now: Date) -> Bool {
+        guard !isDisabled(st) else { return false }
+        let failures = (st.checkFailures ?? 0) + 1
+        st.checkFailures = failures
+        st.checkRetryAt = now.addingTimeInterval(60 * pow(2, Double(failures - 1)))
+        return failures >= maxFailures
+    }
+
     static func didAct(tools: [String], userMessage: String) -> Bool {
         if !tools.isEmpty { return true }
         let internalMarkers = [marker, "【額度衝刺開始】", "【額度衝刺：", "【額度衝刺】"]
@@ -62,8 +172,15 @@ enum SprintCheck {
             && !internalMarkers.contains(where: userMessage.contains)
     }
 
-    static func shouldNudgeIdle(checkedRound: String?, nudgeRound: String?, counts: Counts) -> Bool {
-        checkedRound != nil && checkedRound == nudgeRound && counts.total == 0
+    /// 閒置時能不能提醒；模型檢查停用或退避中由這裡判斷，呼叫端不必另外傳。沙盒聊天室不會有檢查結果，也不等
+    static func mayNudge(_ st: SprintState, counts: Counts, sandboxed: Bool, now: Date) -> Bool {
+        shouldNudgeIdle(checkedRound: st.checkLastRound, nudgeRound: st.checkNudgeRound, counts: counts, paused: sandboxed || isPaused(st, now: now))
+    }
+
+    /// paused＝模型檢查停用或退避中：不等檢查結果，只看有沒有背景工作
+    static func shouldNudgeIdle(checkedRound: String?, nudgeRound: String?, counts: Counts, paused: Bool = false) -> Bool {
+        if paused { return counts.total == 0 }
+        return checkedRound != nil && checkedRound == nudgeRound && counts.total == 0
     }
 
     static func pendingReplyCount(messages: [CollabMessage], localNames: Set<String>, now: Date, maxAge: TimeInterval = pendingReplyLifetime) -> Int {

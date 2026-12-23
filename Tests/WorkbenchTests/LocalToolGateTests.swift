@@ -354,7 +354,9 @@ final class LocalToolGateTests: XCTestCase {
         try writeSettings(settings, [
             "hooks": ["PreToolUse": [[
                 "matcher": "Bash",
-                "hooks": [["type": "command", "command": slowHook.path, "timeout": 0.4]],
+                // 用 /bin/sh 讀腳本，不直接執行：macOS 第一次執行新檔案要先掃描，實測中位 0.26 秒、偶爾超過 0.5 秒，
+                // 會把 0.4 秒的逾時用光，孫程序還沒生出來就被殺，等於什麼都沒驗到
+                "hooks": [["type": "command", "command": "/bin/sh '\(slowHook.path)'", "timeout": 0.4]],
             ]]],
         ])
 
@@ -1349,6 +1351,97 @@ final class LocalToolGateTests: XCTestCase {
         sendUserMessage(bridge2, text: "外部 auto 跑 Bash")
         wait(for: [stillPromptExp], timeout: 5)
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "hook allow 不得繞過 codenv 自己的權限詢問")
+    }
+
+    /// 看不準會不會跑到禁止指令：「全部不問」也要跳卡並說明原因，確認前不執行
+    func testDoubtfulBashForcesCardWithReasonUnderBypass() throws {
+        let dir = try makeTempDir("bridge-doubt")
+        let settings = dir.appendingPathComponent("user-settings.json")
+        try writeSettings(settings, ["permissions": ["deny": ["Bash(forbidden-tool:*)"]]])
+        let marker = dir.appendingPathComponent("ran.marker")
+        let args = try encodeArgs(["command": "touch \"\(marker.path)\"; timeout 5 forbidden-tool x"])
+        let bridge = makeBridge(dir: dir, mode: "bypassPermissions", userSettingsPath: settings.path)
+        defer { bridge.close() }
+        bridge.sseFactory = { _, _, onEvent, onDone in
+            onEvent(["choices": [["delta": ["tool_calls": [["index": 0, "id": "call_doubt", "type": "function",
+                                                            "function": ["name": "Bash", "arguments": args]]]],
+                                  "finish_reason": "tool_calls"]]])
+            onDone(nil)
+            return nil
+        }
+        let asked = expectation(description: "跳出確認卡")
+        var note: String?
+        bridge.emit = { event in
+            guard event["type"] as? String == "control_request" else { return }
+            note = (event["request"] as? [String: Any])?["codenv_note"] as? String
+            asked.fulfill()
+        }
+        sendUserMessage(bridge, text: "跑")
+        wait(for: [asked], timeout: 5)
+        XCTAssertTrue(note?.contains("forbidden-tool") == true, "卡片要說明為什麼問：\(note ?? "nil")")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "確認前不得執行")
+    }
+
+    /// 強制詢問沒人回答：無人看管時到期當成拒絕、結果寫明原因；人在時一直等；中途回來會重新計時
+    func testForcedApprovalExpiresOnlyWhileUnattended() throws {
+        let dir = try makeTempDir("bridge-expire")
+        let settings = dir.appendingPathComponent("user-settings.json")
+        try writeSettings(settings, ["permissions": ["deny": ["Bash(forbidden-tool:*)"]]])
+        let marker = dir.appendingPathComponent("ran.marker")
+        let args = try encodeArgs(["command": "touch \"\(marker.path)\"; timeout 5 forbidden-tool x"])
+
+        func start(unattended: @escaping () -> Bool, events: @escaping ([String: Any]) -> Void) -> LocalBridge {
+            let bridge = makeBridge(dir: dir, mode: "bypassPermissions", userSettingsPath: settings.path)
+            bridge.unattendedApprovalLimit = 0.5
+            bridge.approvalPollInterval = 0.05
+            bridge.isUnattended = unattended
+            bridge.sseFactory = { _, _, onEvent, onDone in
+                onEvent(["choices": [["delta": ["tool_calls": [["index": 0, "id": "call_x", "type": "function",
+                                                                "function": ["name": "Bash", "arguments": args]]]],
+                                      "finish_reason": "tool_calls"]]])
+                onDone(nil)
+                return nil
+            }
+            bridge.emit = events
+            sendUserMessage(bridge, text: "跑")
+            return bridge
+        }
+        func wait(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+
+        // 1. 無人看管：到期收掉卡片，這一輪以錯誤結束，原因在 result（派工者的完成通知讀這一欄）
+        var events: [[String: Any]] = []
+        let ended = expectation(description: "到期結束")
+        let first = start(unattended: { true }) { e in
+            events.append(e)
+            if e["type"] as? String == "result" { ended.fulfill() }
+        }
+        self.wait(for: [ended], timeout: 8)
+        let asked = events.first { $0["type"] as? String == "control_request" }?["request_id"] as? String
+        XCTAssertNotNil(asked, "要先真的問過")
+        XCTAssertEqual(events.first { $0["type"] as? String == "control_cancel_request" }?["request_id"] as? String, asked)
+        let result = try XCTUnwrap(events.last { $0["type"] as? String == "result" })
+        XCTAssertEqual(result["is_error"] as? Bool, true)
+        XCTAssertTrue((result["result"] as? String)?.contains("沒有人回答，已當成拒絕") == true, "\(result)")
+        // 到期後才來的允許沒有作用
+        first.outgoing(["type": "control_response", "response": ["request_id": asked ?? "", "response": ["behavior": "allow"]]])
+        wait(0.3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        first.close()
+
+        // 2. 人在：超過同樣的時間仍在等，之後切到無人看管才開始算
+        events.removeAll()
+        var away = false
+        let second = start(unattended: { away }) { events.append($0) }
+        defer { second.close() }
+        let deadline = Date().addingTimeInterval(5)
+        while !events.contains(where: { $0["type"] as? String == "control_request" }), Date() < deadline { wait(0.05) }
+        wait(1.2)
+        XCTAssertTrue(events.contains { $0["type"] as? String == "control_request" })
+        XCTAssertFalse(events.contains { $0["type"] as? String == "result" }, "人在時不設期限")
+        away = true
+        wait(1.5)
+        XCTAssertTrue(events.contains { ($0["result"] as? String)?.contains("已當成拒絕") == true })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
     }
 
     func testContinueFalseStopsWholeTurnAndSkipsRemainingTools() throws {

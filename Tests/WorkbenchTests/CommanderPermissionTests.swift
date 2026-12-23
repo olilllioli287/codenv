@@ -136,7 +136,7 @@ final class CommanderPermissionTests: XCTestCase {
             // (4) 跟一般新聊天室一樣（nil）：吃 generalDefault
             let rFollowAuto = resolveNewChatPermission(engine: engine, predecessor: nil, engineDefault: nil, generalDefault: "auto")
             XCTAssertEqual(rFollowAuto.mode, "auto")
-            XCTAssertEqual(rFollowAuto.source, "預設（跟一般新聊天室）")
+            XCTAssertEqual(rFollowAuto.source, engine == .copilot ? "預設（跟「Claude 動檔案、跑指令前」）" : "預設（跟一般新聊天室）")
 
             let rFollowDefault = resolveNewChatPermission(engine: engine, predecessor: nil, engineDefault: nil, generalDefault: "default")
             XCTAssertEqual(rFollowDefault.mode, "default")
@@ -178,10 +178,10 @@ final class CommanderPermissionTests: XCTestCase {
                 XCTAssertEqual(rStrict.source, "沿用舊格（手動切換）")
             }
 
-            // (9) 同引擎沿用：舊格 nil（舊資料）→ 先轉有效值（吃 generalDefault）再明確寫入
+            // (9) 同引擎沿用：舊格 nil（舊資料）→ 先轉有效值再明確寫入（吃 generalDefault；Copilot 沒選過就是每次都問）
             let oldNil = PermissionPredecessor(title: "歷史格", modelCategory: engine.rawValue, permissionMode: nil)
             let rOldNilAuto = resolveNewChatPermission(engine: engine, predecessor: oldNil, engineDefault: "bypassPermissions", generalDefault: "auto")
-            XCTAssertEqual(rOldNilAuto.mode, "auto")
+            XCTAssertEqual(rOldNilAuto.mode, engine == .copilot ? "default" : "auto")
             XCTAssertTrue(rOldNilAuto.source.contains("沿用舊格"))
             XCTAssertTrue(rOldNilAuto.source.contains("歷史格"))
 
@@ -224,7 +224,7 @@ final class CommanderPermissionTests: XCTestCase {
                     for genDef in allGenerals {
                         let pred = PermissionPredecessor(title: "審查", modelCategory: engine.rawValue, permissionMode: oldMode)
                         let resolved = resolveNewChatPermission(engine: engine, predecessor: pred, engineDefault: engDef, generalDefault: genDef)
-                        let effectiveOld = PermissionMode.effectiveMode(stored: oldMode, generalDefault: genDef)
+                        let effectiveOld = PermissionMode.effectiveMode(category: engine.rawValue, stored: oldMode, generalDefault: genDef)
                         let newRank = try! XCTUnwrap(PermissionMode.rank(engine: engine, mode: resolved.mode))
                         let oldRank = try! XCTUnwrap(PermissionMode.rank(engine: engine, mode: effectiveOld))
                         XCTAssertLessThanOrEqual(

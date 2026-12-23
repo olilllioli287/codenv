@@ -103,7 +103,7 @@ final class Health0922BrowserTests: XCTestCase {
         guard let rawDir = ProcessInfo.processInfo.environment["HEALTH0922_PID_PROBE_DIR"],
               let rawMarker = ProcessInfo.processInfo.environment["HEALTH0922_PID_PROBE_MARKER"] else { return }
         let dir = URL(fileURLWithPath: rawDir, isDirectory: true)
-        let now = Date()
+        let now = AwakeTime.now
         let targetID = UUID()
         let watchID = "health0922-overflow"
         let watches = WatchTokenStore()

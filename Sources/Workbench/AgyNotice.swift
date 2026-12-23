@@ -14,7 +14,7 @@ struct AgyNoticeCard: View {
             Text(L("codenv 偵測到這台電腦裝了 Google 的 agy，預設會用它來做這些事："))
                 .font(.system(size: 12)).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(L("・Gemini 聊天室，以及用 codenv-todo 開的 agy 聊天室"))
+                Text(L("・agy 聊天室（包括用 codenv-todo 開的）"))
                 Text(L("・輸入框的灰字下一句建議"))
                 Text(L("・用量查詢（輸入框下方 agy 的額度）"))
                 Text(L("・看板上讓 Claude 自動派工作給 agy"))

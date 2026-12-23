@@ -131,6 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.store.objectWillChange.send()
         }
         main = MainWindowController(store: store, workspace: workspace)
+        RemoteService.applyTestArguments(args)
+        RemoteService.attachIfEnabled(main)      // 手機版：預設關，關著時連 RemoteService 都不建
         main.setupActivationFocus()
         main.dailyHandoff.start()
         DispatchQueue.main.async { [weak self] in self?.main.restoreDetachedWindows() }   // 上次獨立出去的 Window 照原位置開回來
@@ -211,18 +213,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// ⌘ Q 前存程式碼區時用：存的期間再按 ⌘ Q 不重複存；使用者選了「不存，直接結束」就跳過檢查
     private var quitSaving = false
 
+    /// 從計時器收掉正在跑的 modal。不用 abortModal：它靠丟 Objective-C 例外跳出迴圈，穿過 Swift 的 closure 沒有保證安全。
+    /// stopModal 只設旗標，迴圈要處理到下一個事件才會看，所以補一筆空事件叫醒它。
+    /// stopModal 停的是最上層那張：上面疊了別的視窗（例如存檔衝突）時不動它，回 false 讓計時器稍後再試
+    static func stopModalFromTimer(_ window: NSWindow, current: NSWindow? = NSApp.modalWindow) -> Bool {
+        guard current === window else { return false }
+        NSApp.stopModal(withCode: .abort)
+        if let wake = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+            NSApp.postEvent(wake, atStart: true)
+        }
+        return true
+    }
+
+    /// 登出、關機也會走結束流程：視窗開著沒人按，系統就一直卡在那裡。逾時就收掉視窗、當成取消結束，並留紀錄（改動還在，沒有丟）。
+    /// abort 回 false＝現在收不掉（不是最上層），每 retry 秒再試
+    static func modalResponse(timeout: TimeInterval, retry: TimeInterval = 1, abort: @escaping () -> Bool, run: () -> NSApplication.ModalResponse) -> NSApplication.ModalResponse {
+        let timer = Timer(fire: Date().addingTimeInterval(timeout), interval: retry, repeats: true) { timer in
+            guard abort() else { return }
+            timer.invalidate()
+            EventLog.log("結束", "結束前的存檔提醒 \(Int(timeout)) 秒沒有回應，已取消結束；改動還沒存進磁碟，codenv 繼續開著")
+        }
+        for mode in [RunLoop.Mode.common, .modalPanel] { RunLoop.main.add(timer, forMode: mode) }
+        defer { timer.invalidate() }
+        return run()
+    }
+
+    /// 結束前存草稿，回傳沒存好的聊天室名稱。先讓每一間都開始寫，再一起等：全部合計最多 budget 秒
+    static func unsavedDrafts(_ panes: [(title: String, pane: ChatPane)], budget: TimeInterval = 2) -> [String] {
+        let deadline = Date().addingTimeInterval(budget)
+        return panes.map { ($0.title, $0.pane.beginDraftSaveBeforeQuit(deadline: deadline)) }.compactMap { $1() ? nil : $0 }
+    }
+
+    /// 結束前再存一次；還是存不進去（磁碟滿、沒權限）、或這次本來就不能存（設定檔讀不懂），回傳要給使用者看的說明，nil＝可以結束。
+    /// 全部寫在同一個視窗裡。測試實例／背景不問
+    static func quitWarning(store: Store, lostDrafts: @autoclosure () -> [String], arguments: [String]) -> String? {
+        guard !arguments.contains("--background"), !arguments.contains("--state-dir") else { return nil }
+        let protected = store.isSaveProtected
+        let unsaved = protected ? (state: [], vocab: []) : store.unsavedAfterRetry()
+        var lost = unsaved.state
+        let drafts = lostDrafts()
+        if !drafts.isEmpty { lost.append(L("沒送出的草稿：\(Store.titleList(drafts))")) }
+        let list = lost.map { "• " + $0 }.joined(separator: "\n")
+        if protected {
+            return L("設定檔 state.json 這次讀不懂，為了不蓋掉它，這次執行沒有存檔；現在結束，剛才的改動就沒了。") + (list.isEmpty ? "" : "\n\n" + list)
+        }
+        var parts: [String] = []
+        if !lost.isEmpty {
+            parts.append(L("codenv 剛剛又試了一次，還是存不進去（可能是磁碟滿了或沒有權限）。現在結束，下面這些會不見：") + "\n\n"
+                + list + "\n\n" + L("建議先取消，清出磁碟空間後再結束。"))
+        }
+        if !unsaved.vocab.isEmpty {
+            // 原因不同，重試也沒用：不能叫人去清空間
+            parts.append(L("單字區設定檔 vocab-state.json 損壞，目前受保護，這次執行不會寫入。現在結束，單字區的這些改動會不見：") + "\n\n"
+                + unsaved.vocab.map { "• " + $0 }.joined(separator: "\n") + "\n\n" + L("要留的先另外記下來；修復或還原這個檔案、重開 codenv 之後才能再改。"))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+    }
+
     // 還有東西在跑：先問一聲，不要直接把正在工作的程式關掉
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // 設定檔讀不懂、這次一直沒存：結束前再提醒一次（改動關掉就沒了）。測試實例／背景不問
-        if store.isSaveProtected, !CommandLine.arguments.contains("--background"), !CommandLine.arguments.contains("--state-dir") {
+        let lostDrafts = { Self.unsavedDrafts(self.workspace.panes.compactMap { id, pane in
+            (pane as? ChatPane).map { (self.store.conversation(id)?.title ?? L("聊天室"), $0) }
+        }) }
+        if let warning = Self.quitWarning(store: store, lostDrafts: lostDrafts(), arguments: CommandLine.arguments) {
+            main.dismissSaveProblemSheet()       // 先前跳的「設定還沒存好」還開著就收掉，只留這一張
             let a = NSAlert(); a.alertStyle = .warning
-            a.messageText = L("這次的改動不會存")
-            a.informativeText = L("設定檔 state.json 這次讀不懂，為了不蓋掉它，這次執行沒有存檔；現在結束，剛才的改動就沒了。")
-            let cancel = a.addButton(withTitle: L("取消"))
-            cancel.keyEquivalent = "\u{1b}"
-            let quit = a.addButton(withTitle: L("直接結束"))
+            a.messageText = store.isSaveProtected ? L("這次的改動不會存") : L("還有東西沒存好")
+            a.informativeText = warning
+            a.addButton(withTitle: L("取消")).keyEquivalent = "\u{1b}"
+            let quit = a.addButton(withTitle: L("不存，直接結束"))
             quit.keyEquivalent = ""
-            if a.runModal() != .alertSecondButtonReturn { return .terminateCancel }
+            quit.hasDestructiveAction = true
+            let answer = Self.modalResponse(timeout: 60, abort: { Self.stopModalFromTimer(a.window) }) { a.runModal() }
+            a.window.orderOut(nil)
+            if answer == .abort { store.remindSaveProblemAgain() }
+            if answer != .alertSecondButtonReturn { return .terminateCancel }
         }
         // 程式碼區改了沒存（沒有自動存檔）：先存好再結束，不然 ⌘ Q 會直接丟掉修改（Astra 11/5 審查抓到）
         let unsaved = workspace.panes.values.compactMap { ($0 as? ChatPane)?.codeLab }.filter { $0.hasUnsaved }
@@ -310,7 +375,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 p.terminate()
             }
         }
+        Handoff.stopAllForQuit()      // 寫到一半的交接、封存摘要
         UnattendedModeController.shared.shutdown()
+        RemoteService.quit()
         main.floatingTerminal.terminate()
         flushScreenChangeLog()
         EventLog.log(L("結束"), L("codenv 結束"))

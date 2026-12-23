@@ -100,6 +100,37 @@ final class ExternalServerLauncher {
         }
     }
 
+    /// 這次啟動開出來的所有子孫程序。引擎會自成 session，中間那層（strata launch）結束後父程序就變成 launchd，
+    /// 等到要收的時候才查子孫已經找不到它；所以等待期間每輪都記一次。用「號碼＋開始時間」認人，號碼被別的程序拿去用就不會誤殺。
+    /// 補不到的情況：中間那層在兩次記錄之間（0.25 秒）開了自成 session 的引擎就結束。strata launch 會等模型載入完才結束，不屬於這種。
+    private final class SpawnTracker {
+        private var seen: [pid_t: ProcessIdentity] = [:]
+        private let root: pid_t
+
+        init(root: pid_t) { self.root = root; if let id = ProcessIdentity(root) { seen[root] = id } }
+
+        func scan() {
+            for id in alive() {
+                for d in RunPanel.descendants(of: id.pid) where d > 1 && d != getpid() && seen[d]?.isAlive != true {
+                    if let found = ProcessIdentity(d) { seen[d] = found }
+                }
+            }
+        }
+
+        /// 對整批送訊號。最外層那一組也送一次（剛開出來、還沒記到的）；它的號碼要是被別人用走了就不送
+        func signal(_ sig: Int32) {
+            let targets = alive()
+            if targets.contains(where: { $0.pid == root }) || (kill(root, 0) != 0 && errno == ESRCH) { _ = killpg(root, sig) }
+            for id in targets where id.pid != root { id.signal(sig) }
+        }
+
+        /// 記下的都結束了，最外層那一組也沒有剩下沒記到的
+        var isGone: Bool { alive().isEmpty && !(kill(root, 0) != 0 && errno == ESRCH && killpg(root, 0) == 0) }
+
+        /// 還活著、而且還是當初那一個的
+        func alive() -> [ProcessIdentity] { seen.values.filter(\.isAlive) }
+    }
+
     private let baseURLProvider: () -> String
     private let executableProvider: (() -> String?)?
     private let environmentProvider: () -> [String: String]
@@ -299,9 +330,12 @@ final class ExternalServerLauncher {
             return
         }
 
+        let tracker = SpawnTracker(root: child.pid)
         let startTime = now()
         while true {
+            tracker.scan()
             if let code = child.exitCode, code != 0 {
+                stopLeftovers(tracker)
                 let tail = child.outputTail(waitForEOF: 0.2)
                 let msg = Self.formatExitError(code: code, tail: tail)
                 logHandler("外部模型", msg)
@@ -310,7 +344,7 @@ final class ExternalServerLauncher {
             }
 
             if now().timeIntervalSince(startTime) >= timeoutSeconds {
-                terminateProcessGroup(pgid: child.pid)
+                if child.exitCode == nil { stopLeftovers(tracker) }      // 結束碼 0：qwenlocal 說伺服器在跑，之後由它的看門狗負責
                 let tail = child.outputTail(waitForEOF: 0.2)
                 let msg = Self.formatTimeoutError(seconds: timeoutSeconds, tail: tail)
                 logHandler("外部模型", msg)
@@ -318,9 +352,10 @@ final class ExternalServerLauncher {
                 return
             }
 
-            sleep(pollInterval)
+            waitTracking(tracker)
 
             if let code = child.exitCode, code != 0 {
+                stopLeftovers(tracker)
                 let tail = child.outputTail(waitForEOF: 0.2)
                 let msg = Self.formatExitError(code: code, tail: tail)
                 logHandler("外部模型", msg)
@@ -328,7 +363,7 @@ final class ExternalServerLauncher {
                 return
             }
 
-            if probe(validatedURL) {
+            if probeTracking(validatedURL, tracker) {
                 logHandler("外部模型", "外部伺服器自動啟動成功")
                 onStarted()
                 finish(error: nil, recordCooldown: false)
@@ -336,7 +371,7 @@ final class ExternalServerLauncher {
             }
 
             if now().timeIntervalSince(startTime) >= timeoutSeconds {
-                terminateProcessGroup(pgid: child.pid)
+                if child.exitCode == nil { stopLeftovers(tracker) }      // 結束碼 0：qwenlocal 說伺服器在跑，之後由它的看門狗負責
                 let tail = child.outputTail(waitForEOF: 0.2)
                 let msg = Self.formatTimeoutError(seconds: timeoutSeconds, tail: tail)
                 logHandler("外部模型", msg)
@@ -439,35 +474,38 @@ final class ExternalServerLauncher {
         return .success(SpawnedProcess(pid: pid, readFD: outPipe[0]))
     }
 
-    private func terminateProcessGroup(pgid: pid_t) {
-        let me = getpid()
-        let myGroup = getpgrp()
-        guard pgid > 1, pgid != me, pgid != myGroup else { return }
-
-        let initialDescendants = RunPanel.descendants(of: pgid).filter { $0 > 1 && $0 != me }
-        _ = kill(-pgid, SIGTERM)
-        for d in initialDescendants {
-            _ = kill(d, SIGTERM)
+    /// 等一輪。中途也記子孫程序：中間那層可能在兩次探測之間開了引擎就結束
+    private func waitTracking(_ tracker: SpawnTracker) {
+        let slice = min(0.25, pollInterval)
+        var left = pollInterval
+        while left > 0 {
+            sleep(min(slice, left))
+            left -= slice
+            tracker.scan()
         }
+    }
 
-        let grace = max(0, killGraceSeconds)
-        if grace > 0 {
-            let deadline = Date().addingTimeInterval(grace)
-            while Date() < deadline {
-                let groupAlive = (kill(-pgid, 0) == 0)
-                let anyDescAlive = initialDescendants.contains { kill($0, 0) == 0 }
-                if !groupAlive && !anyDescAlive {
-                    return
-                }
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-        }
+    /// 探測最久要等 2.5 秒，這段時間照樣記子孫程序（tracker 只在這條執行緒用）
+    private func probeTracking(_ url: URL, _ tracker: SpawnTracker) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        var ok = false
+        DispatchQueue.global(qos: .userInitiated).async { [probe] in ok = probe(url); done.signal() }
+        while done.wait(timeout: .now() + 0.25) == .timedOut { tracker.scan() }
+        return ok
+    }
 
-        let remainingDescendants = Set(initialDescendants + RunPanel.descendants(of: pgid)).filter { $0 > 1 && $0 != me }
-        _ = kill(-pgid, SIGKILL)
-        for d in remainingDescendants {
-            _ = kill(d, SIGKILL)
+    /// 啟動沒成功：把這次開出來的程序全部收掉（SIGTERM，寬限後 SIGKILL），不然引擎會一直占著記憶體。只動 tracker 記下的，使用者自己開的不會被碰到
+    private func stopLeftovers(_ tracker: SpawnTracker) {
+        tracker.scan()
+        tracker.signal(SIGTERM)
+        let deadline = Date().addingTimeInterval(max(0, killGraceSeconds))
+        while Date() < deadline {
+            tracker.scan()
+            if tracker.isGone { return }
+            Thread.sleep(forTimeInterval: 0.05)
         }
+        tracker.scan()
+        tracker.signal(SIGKILL)
     }
 
     private static func formatExitError(code: Int32, tail: String) -> String {

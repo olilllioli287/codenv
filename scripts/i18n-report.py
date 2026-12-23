@@ -69,7 +69,7 @@ def unescape(s):
 
 def scan():
     wrapped, bare = {}, {}
-    for fn in sorted(os.listdir(SRC)):
+    for fn in sorted(os.listdir(SRC)) + ["Remote/" + f for f in sorted(os.listdir(os.path.join(SRC, "Remote")))]:
         if not fn.endswith(".swift"): continue
         text = open(os.path.join(SRC, fn), encoding="utf-8").read()
         for a, b, s, multi in literals(text):
@@ -83,9 +83,14 @@ def scan():
 
 
 def js_keys():
-    """Resources/chat/chat.js 裡的 L('…')、L("…")、L`…${x}…` 的 key（插值換成 %@，跟執行時一樣）"""
-    text = open(os.path.join(ROOT, "Resources/chat/chat.js"), encoding="utf-8").read()
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)                  # 註解裡的 L('…') 不算
+    return set().union(*(js_file_keys(f) for f in ("chat/chat.js", "remote/boot.js", "remote/app.js", "remote/md.js")
+                         if f.startswith("chat/") or os.path.isdir(os.path.join(ROOT, "Resources/remote"))))      # 公版沒有手機版
+
+
+def js_file_keys(name):
+    """網頁檔裡的 L('…')、L("…")、L`…${x}…` 的 key（插值換成 %@，跟執行時一樣）"""
+    text = open(os.path.join(ROOT, "Resources", name), encoding="utf-8").read()
+    text = re.sub(r"(?<![\w\"'])/\*.*?\*/", "", text, flags=re.S)                  # 註解裡的 L('…') 不算
     text = re.sub(r"(?m)(^|[\s;{}(),])//.*$", r"\1", text)
     keys = set()
     for m in re.finditer(r"(?<![A-Za-z0-9_$.])L\(\s*('((?:[^'\\\n]|\\.)*)'|\"((?:[^\"\\\n]|\\.)*)\")\s*\)", text):

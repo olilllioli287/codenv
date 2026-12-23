@@ -7,7 +7,7 @@
 set -euo pipefail
 NOTES_FILE=""
 if [ "${1:-}" = --tag ]; then
-    [ -s "${2:-}" ] || { echo "用法：./release-public.sh --tag <說明檔.md>（檔案不能是空的）"; exit 1; }
+    if [ $# -ne 2 ] || [ ! -f "$2" ] || [ ! -s "$2" ]; then echo "用法：./release-public.sh --tag <說明檔.md>（只能給一個檔案，不能是空的）"; exit 1; fi
     NOTES_FILE="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 elif [ $# -gt 0 ]; then
     echo "用法：./release-public.sh --tag <說明檔.md>（出版），或不加參數（只做本機測試用的 dmg）"; exit 1
@@ -19,10 +19,18 @@ TAG="v$VER"
 if [ -n "$NOTES_FILE" ]; then
     [[ "$TAG" =~ ^v[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]] || { echo "版本格式要是 00.00.00：$VER"; exit 1; }
     if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then echo "$TAG 已經有了；同一個版本不能重打，要改內容請升版號"; exit 1; fi
+    # 標籤推上去就不能改也不能刪：GitHub 那邊會擋下的情況，先在這裡擋
+    python3 -I scripts/notarize/check_version.py Info.plist "$TAG" || { echo "兩個版本欄位要一致，沒有打標籤"; exit 1; }
+    [ "$(git symbolic-ref -q --short HEAD)" = main ] || { echo "現在不在 main，沒有打標籤"; exit 1; }
+    REMOTE="$(git ls-remote origin refs/heads/main "refs/tags/$TAG")" || REMOTE=""
+    MAIN="$(awk '$2 == "refs/heads/main" {print $1}' <<<"$REMOTE")"
+    [ -n "$MAIN" ] || { echo "查不到 GitHub 上的 main，沒有打標籤"; exit 1; }
+    [[ "$REMOTE" != *"refs/tags/$TAG"* ]] || { echo "GitHub 上已經有 $TAG 了，沒有打標籤。同一個版本不能重打，要改內容請升版號"; exit 1; }
+    [ "$MAIN" = "$(git rev-parse HEAD)" ] || { echo "這裡跟 GitHub 上的 main 不同，沒有打標籤。先推 main、等 CI 過了再來"; exit 1; }
     git tag -a "$TAG" --cleanup=whitespace -F "$NOTES_FILE"
     echo "已在本機打好 ${TAG}（$(git rev-parse --short HEAD)）。確認後自己推，推了就會送出簽章請求："
     echo
-    echo "  git push origin main \"$TAG\""
+    echo "  git push origin \"refs/tags/$TAG\""
     exit 0
 fi
 

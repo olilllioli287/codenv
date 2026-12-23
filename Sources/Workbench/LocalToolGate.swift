@@ -7,7 +7,12 @@ import Foundation
 // 2. 再依序執行使用者層 ~/.claude/settings.json 裡 matcher 符合工具名稱的 PreToolUse command hooks（不執行專案層 hooks，避免不可信 repo 或模型寫檔提權）。
 // 3. fail-closed 設計：設定檔非 ENOENT 錯誤、JSON／schema／regex／規則解析異常、未支援 hook type、非 0 exit（含 1、126、127 等非 2 結束碼，刻意比 Claude Code 更嚴）、
 //    exit 0 但 `{` 開頭非合法 JSON、逾時、啟動失敗一律擋下。
-// 4. 靜態 Bash deny 規則無法涵蓋 eval、zsh -c 或透過 Bash 重導向修改受保護檔案等動態繞過，該類情境須仰賴 PreToolUse hooks 防護。
+// 4. Bash 指令的判定分三級（有 Bash deny 規則時才分）：
+//    擋＝還原後（剝 shell 保留字、nohup／env 這類前綴、完整路徑、引號、sh -c 的固定字串）確定命中 deny。
+//    放行＝整串都看得懂（inspectBash），而且字面上湊不出任何 deny 規則（mentionsRule）。
+//    其餘一律強制詢問（.ask）並寫明原因；不求把 shell 解析完整，看不懂就問。
+// 5. 仍擋不到的：另外寫成腳本再執行、python -c／awk／osascript 之類其他語言自己組出來的指令、硬碟上早就存在的 git 別名與 repo 設定、
+//    透過 Bash 重導向修改受保護檔案；須仰賴 PreToolUse hooks。
 
 enum LocalToolGate {
 
@@ -175,6 +180,13 @@ enum LocalToolGate {
         return false
     }
 
+    /// 「接受修改」不能自動放行的寫入目標：`.claude`（權限與 hook 設定）與 `.git`
+    /// （config 的 core.fsmonitor／sshCommand、hooks/ 會讓之後任何一次 git 執行裡面寫的指令；worktree 的 `.git` 檔可改指到別的 gitdir）。
+    /// 各橋接共用，新增保護項目只改這裡。
+    static func isProtectedFromAutoWrite(_ path: String) -> Bool {
+        pathContainsDotClaude(path) || (path as NSString).pathComponents.contains { $0.lowercased() == ".git" }
+    }
+
     /// 依 v2 #2 準備送給 hook 的 tool_input：Read／Write／Edit 的 file_path 一律先經 LocalBridge.path 展開成絕對路徑，
     /// 再經 LocalBridge.kernelResolvedPath 解析（避免 ~、../../ 或 symlink 繞過 hook 的字串前綴檢查）。
     static func prepareHookToolInput(toolName: String, toolInput: [String: Any], cwd: String) -> [String: Any] {
@@ -257,6 +269,10 @@ enum LocalToolGate {
         let raw: String
         let sourceLabel: String
         let kind: Kind
+        /// Bash 規則去掉結尾的 `:*`／` *` 之後的本體（`git add -A:*` → `git add -A`）
+        var bashBody = ""
+        /// 規則的關鍵字（`git`、`add`、`-A`），各自可在字串任何地方找到就算。folded：拿 foldedCase 過的字串比
+        var bashKeywords: [(regex: NSRegularExpression, folded: Bool)] = []
     }
 
     private static let managedTools: Set<String> = ["Read", "Write", "Edit", "Bash"]
@@ -323,7 +339,8 @@ enum LocalToolGate {
         if leadingToken == "Bash" {
             switch compileBashDenyPattern(inner, rawRule: rawRule, sourceLabel: sourceLabel) {
             case .success(let regex):
-                return .success(ParsedDenyRule(raw: rawRule, sourceLabel: sourceLabel, kind: .bashRegex(regex)))
+                let hints = bashRuleHints(inner)
+                return .success(ParsedDenyRule(raw: rawRule, sourceLabel: sourceLabel, kind: .bashRegex(regex), bashBody: hints.body, bashKeywords: hints.keywords))
             case .failure(let err):
                 return .failure(err)
             }
@@ -380,6 +397,20 @@ enum LocalToolGate {
         return out
     }
 
+    /// macOS 的磁碟預設不分大小寫：`/bin/ECHO`、`KILLALL` 跑的是同一個執行檔（連 `K` 這種看起來一樣的字母也是）
+    static func foldedCase(_ s: String) -> String { s.folding(options: .caseInsensitive, locale: nil) }
+
+    /// 規則或指令的第幾個字要不分大小寫：指令名稱（第一個）與像路徑的字。選項與子指令照舊區分（`pkill -F` 跟 `-f` 不同）
+    private static func ignoresCase(_ word: some StringProtocol, at index: Int) -> Bool {
+        index == 0 || (!word.hasPrefix("-") && word.contains { $0 == "/" || $0 == "." })
+    }
+
+    private static func bashRuleRegexBody(_ rule: String) -> String {
+        rule.split(separator: " ", omittingEmptySubsequences: false).enumerated().map { i, word in
+            ignoresCase(word, at: i) ? "(?i:" + wildcardToRegexBody(String(word)) + ")" : wildcardToRegexBody(String(word))
+        }.joined(separator: " ")
+    }
+
     /// 編譯 Bash(...) 規則（v2 #3）：
     /// - `prefix:*`：詞邊界＝結尾或空白
     /// - `prefix *`：詞邊界＝結尾或空白
@@ -401,22 +432,22 @@ enum LocalToolGate {
             guard !prefix.isEmpty else {
                 return .failure(.message("Bash deny 規則前綴為空「\(rawRule)」（來源：\(sourceLabel)）"))
             }
-            pattern = "^" + wildcardToRegexBody(prefix) + "(?:\\s.*)?$"
+            pattern = "^" + bashRuleRegexBody(prefix) + "(?:\\s.*)?$"
         } else if normalizedLine.hasSuffix(" *") || normalizedLine.hasSuffix("\t*") {
             let prefixRaw = String(normalizedLine.dropLast(2))
             let prefix = collapseHorizontalWhitespace(prefixRaw).trimmingCharacters(in: .whitespaces)
             if prefix.isEmpty {
                 // 例如 `Bash( *)`
-                pattern = "^" + wildcardToRegexBody(collapseHorizontalWhitespace(normalizedLine)) + "$"
+                pattern = "^" + bashRuleRegexBody(collapseHorizontalWhitespace(normalizedLine)) + "$"
             } else {
-                pattern = "^" + wildcardToRegexBody(prefix) + "(?:\\s.*)?$"
+                pattern = "^" + bashRuleRegexBody(prefix) + "(?:\\s.*)?$"
             }
         } else {
             let collapsed = collapseHorizontalWhitespace(normalizedLine).trimmingCharacters(in: .whitespaces)
             guard !collapsed.isEmpty else {
                 return .failure(.message("Bash deny 規則為空「\(rawRule)」（來源：\(sourceLabel)）"))
             }
-            pattern = "^" + wildcardToRegexBody(collapsed) + "$"
+            pattern = "^" + bashRuleRegexBody(collapsed) + "$"
         }
 
         do {
@@ -425,6 +456,25 @@ enum LocalToolGate {
         } catch {
             return .failure(.message("Bash deny 規則編譯失敗「\(rawRule)」（來源：\(sourceLabel)）：\(error.localizedDescription)"))
         }
+    }
+
+    private static func bashRuleHints(_ inner: String) -> (body: String, keywords: [(regex: NSRegularExpression, folded: Bool)]) {
+        var body = collapseHorizontalWhitespace(joinBashLineContinuations(inner)).trimmingCharacters(in: .whitespaces)
+        if body.hasSuffix(":*") || body.hasSuffix(" *") { body = String(body.dropLast(2)) }
+        let keywords: [(regex: NSRegularExpression, folded: Bool)] = withoutQuoting(body).split(separator: " ").enumerated().compactMap { i, word in
+            let folded = ignoresCase(word, at: i)
+            let core = (folded ? foldedCase(String(word)) : String(word)).trimmingCharacters(in: CharacterSet(charactersIn: "*"))
+            guard !core.isEmpty else { return nil }
+            // 頭尾要斷在字的邊界（fix-killall-2 不算提到 killall）；規則自己寫了 * 的那一側不用
+            let regex = try? NSRegularExpression(pattern: (word.hasPrefix("*") ? "" : "(?<![A-Za-z0-9_.-])") + wildcardToRegexBody(core) +
+                                                (word.hasSuffix("*") ? "" : #"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"#), options: [.dotMatchesLineSeparators])
+            return regex.map { ($0, folded) }
+        }
+        return (body, keywords)
+    }
+
+    private static func withoutQuoting(_ s: String, backslash: String = "") -> String {
+        s.replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "\\", with: backslash)
     }
 
     /// 統一換行並合併反斜線續行（僅在前面是奇數個反斜線時才合併，避免 `\\`＋換行被誤併）。
@@ -464,7 +514,13 @@ enum LocalToolGate {
     /// 產出所有要比對的 Bash 候選字串（整串＋各切段＋剝除包裝後＋抽出 `$(...)` 與反引號內容）。
     /// 若巢狀深度超過上限則回 `.failure`（fail-closed）。
     static func extractBashCandidates(_ command: String) -> Result<[String], GateError> {
+        analyzeBash(command).map(\.candidates)
+    }
+
+    /// 同上，另外帶出「看不準、要問使用者」的部分（見 BashAnalysis）。
+    static func analyzeBash(_ command: String) -> Result<BashAnalysis, GateError> {
         var result: [String] = []
+        var analysis = BashAnalysis()
         var seen: Set<String> = []
         func add(_ raw: String) {
             let s = collapseHorizontalWhitespace(raw).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -480,13 +536,18 @@ enum LocalToolGate {
         let lineJoined = joinBashLineContinuations(command)
         switch collectBashCandidates(from: lineJoined, depth: 0, add: add) {
         case .success:
-            return .success(result)
+            analysis.candidates = result
+            analysis.plain = [withoutQuoting(lineJoined), withoutQuoting(lineJoined, backslash: " ")]
+            inspectBash(lineJoined, depth: 0, into: &analysis)
+            return .success(analysis)
         case .failure(let err):
             return .failure(err)
         }
     }
 
     private static let maxBashExtractDepth = 8
+    /// 自己產生的詢問理由（不是 hook 給的文字）：確認卡上可以直接顯示
+    static let bashDoubtPrefix = "〔codenv〕"
 
     private static func collectBashCandidates(
         from text: String,
@@ -499,7 +560,6 @@ enum LocalToolGate {
         let trimmedWhole = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedWhole.isEmpty else { return .success(()) }
         add(trimmedWhole)
-
         // 1. 抽出 $(...) 與反引號 `...` 內容遞迴拆解
         for sub in extractCommandSubstitutions(trimmedWhole) {
             if case .failure(let err) = collectBashCandidates(from: sub, depth: depth + 1, add: add) {
@@ -521,6 +581,14 @@ enum LocalToolGate {
             if head.contains(where: { "$`\\\"'<>*?[".contains($0) }) ||
                 (head.contains("=") && body.count > head.count) {
                 return .failure(.message("無法安全判讀 Bash 命令前綴"))
+            }
+        }
+        // 還原每段真正會跑的指令；sh -c／eval 的固定字串再拆一次。拆不開的由 inspectBash 判斷要不要問，這裡不擋。
+        for segment in verified {
+            var nested: [String] = []
+            for command in bashSegmentCommands(segment) { resolveBashCommand(command, add: add, nested: &nested) }
+            for script in nested {
+                _ = collectBashCandidates(from: joinBashLineContinuations(script), depth: depth + 1, add: add)
             }
         }
         for seg in verified + splitBashSegments(trimmedWhole) {
@@ -600,7 +668,8 @@ enum LocalToolGate {
         checkedSegments(command) ?? [command]
     }
 
-    private static func checkedSegments(_ command: String) -> [String]? {
+    /// allowVariables：`$X` 之類照樣切段（給 sh -c 的內容用），預設遇到就回 nil
+    private static func checkedSegments(_ command: String, allowVariables: Bool = false) -> [String]? {
         let chars = Array(command)
         var segments: [String] = []
         var current = ""
@@ -630,6 +699,11 @@ enum LocalToolGate {
                 current.append(ch)
                 if ch == "'" { inAnsiSingle = false }
                 i += 1
+                continue
+            }
+            if allowVariables, let end = scanVariableEnd(chars, from: i) {
+                current.append(contentsOf: chars[i..<end])
+                i = end
                 continue
             }
             // 只接受掃描器可完整消耗的替換。單引號內的字面值已在上方處理。
@@ -1074,6 +1148,567 @@ enum LocalToolGate {
             i += 1
         }
         return extracted
+    }
+
+    // MARK: - 還原指令本體、判斷能不能放行
+
+    // 為什麼有這一段：規則是「從頭比對」（`^killall…`），但切出來的段常常前面還有東西——
+    // `then killall X`、`nohup killall X`、`/usr/bin/killall X`、`pkill "-f" x`——就比不到。
+    //   1. collectBashCandidates → resolveBashCommand：還原得出來的，命中 deny 直接擋。
+    //   2. inspectBash：反過來檢查「整串是不是都看得懂」。shell 不可能解析到完整，所以不找壞寫法，只認得簡單的寫法；
+    //      認不得的（看不透的前綴、git 臨時設定、從標準輸入讀指令的 shell…）就記原因，改成要問。
+    //   3. mentionsRule：不靠解析的底線。整串去掉引號與反斜線後，規則的關鍵字都出現就要問。
+    // 新寫法漏列只會多問一次，不會變成放行。
+
+    /// 字的樣子（shape）裡，代表「執行時才知道」的部分
+    private static let anyText: Character = "\0"          // $(…)、變數：可以是任何字串、任何幾個字
+    private static let anyInWord: Character = "\u{1}"     // 萬用字元、大括號展開：不含空白
+
+    struct BashWord: Equatable {
+        var text = ""
+        /// 跟 text 一樣，但執行時才知道的部分換成 anyText／anyInWord
+        var shape = ""
+        var quoted = false
+        var dynamic: Bool { shape.contains(LocalToolGate.anyText) || shape.contains(LocalToolGate.anyInWord) }
+    }
+
+    struct BashAnalysis {
+        /// 確定會當成指令執行的字串：命中 deny 就擋
+        var candidates: [String] = []
+        /// 整串去掉引號與反斜線（反斜線一份直接拿掉、一份換成空白）
+        var plain: [String] = []
+        /// 看得懂的各個指令（每個字的 shape，第 0 個是指令名）：動態的部分若可能湊出 deny，要問。
+        /// anywhere：不認得的程式，指令可能從中間任何一個字開始
+        var shapes: [(words: [String], anywhere: Bool)] = []
+        /// 第一個看不懂的地方
+        var doubt: String?
+    }
+
+    /// shell 文法的保留字（固定集合，後面接著的是另一個指令）
+    private static let bashLeadingKeywords: Set<String> = [
+        "if", "then", "elif", "else", "while", "until", "do", "!", "time", "coproc",
+    ]
+    /// 「把後面整串當指令跑」的前綴 → 看得懂的選項（value＝後面還要吃一個字）；帶了別的選項就看不透，要問
+    private static let bashTransparentPrefixes: [String: (flags: Set<String>, value: Set<String>)] = [
+        "command": ([], []), "builtin": ([], []), "exec": ([], []), "env": (["-i"], []), "nohup": ([], []), "nice": ([], []),
+        "noglob": ([], []), "nocorrect": ([], []), "time": (["-p", "-l"], []), "sudo": (["-n", "-E", "-H"], []),
+        "xargs": (["-0", "-r", "-t"], ["-n", "-P", "-L", "-I"]), "caffeinate": (["-d", "-i", "-m", "-s", "-u"], []),
+    ]
+    /// 也會執行後面的指令，但參數格式不解析：一律問
+    private static let bashOpaqueLaunchers: Set<String> = [
+        "timeout", "gtimeout", "stdbuf", "gstdbuf", "setsid", "script", "doas", "su", "chroot", "arch", "watch", "parallel", "flock",
+        "unbuffer", "alias", "enable", "hash",
+    ]
+    /// 後面的字是文字、檔名或自己的子指令，不會拿去當指令跑。漏列只會多問一次。
+    private static let bashTextCommands: Set<String> = [
+        "echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "which", "whence", "type", "man", "whatis", "whereis", "apropos",
+        "ls", "cat", "head", "tail", "wc", "file", "stat", "open", "touch", "mkdir", "test", "[", "[[", "docker", "podman", "brew",
+    ]
+    private static let bashShells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh"]
+
+    /// 把一段指令拆成字：去引號與跳脫、拿掉重導向與註解；`(`、`)` 各自成一個字。
+    static func bashWords(_ segment: String) -> [BashWord] {
+        let chars = Array(segment)
+        var words: [BashWord] = []
+        var cur = BashWord()
+        var has = false
+        var dropNext = false      // 重導向的目標（檔名、heredoc 記號）不算指令的字
+        var i = 0
+        func flush() {
+            if has {
+                if ["[", "[[", "{"].contains(cur.text) { cur.shape = cur.text }
+                if dropNext { dropNext = false } else { words.append(cur) }
+            }
+            cur = BashWord(); has = false
+        }
+        func literal(_ ch: Character) { cur.text.append(ch); cur.shape.append(ch); has = true }
+        /// `$(…)`、反引號、變數：整段留在 text，shape 只記「不知道是什麼」
+        func takeDynamic() -> Bool {
+            var end: Int?
+            if chars[i] == "`" { end = scanBacktickEnd(chars, from: i) }
+            if chars[i] == "$" { end = scanCommandSubstitutionEnd(chars, from: i) ?? scanVariableEnd(chars, from: i) }
+            guard let end else { return false }
+            cur.text += String(chars[i..<end]); cur.shape.append(anyText); has = true; i = end
+            return true
+        }
+        while i < chars.count {
+            let ch = chars[i]
+            let next: Character? = i + 1 < chars.count ? chars[i + 1] : nil
+            if ch == " " || ch == "\t" || ch == "\n" { flush(); i += 1; continue }
+            if ch == "#", !has { break }
+            if ch == "\\", let n = next { literal(n); cur.quoted = true; i += 2; continue }
+            if ch == "$", next == "'" {
+                has = true; cur.quoted = true; i += 2
+                while i < chars.count, chars[i] != "'" {
+                    if chars[i] == "\\", i + 1 < chars.count {      // \x2d 之類要解碼才知道是什麼字
+                        cur.text += String(chars[i...(i + 1)]); cur.shape.append(anyText); i += 2; continue
+                    }
+                    literal(chars[i]); i += 1
+                }
+                i += 1; continue
+            }
+            if takeDynamic() { continue }
+            if ch == "'" {
+                has = true; cur.quoted = true; i += 1
+                while i < chars.count, chars[i] != "'" { literal(chars[i]); i += 1 }
+                i += 1; continue
+            }
+            if ch == "\"" {
+                has = true; cur.quoted = true; i += 1
+                while i < chars.count, chars[i] != "\"" {
+                    if chars[i] == "\\", i + 1 < chars.count {
+                        // 雙引號裡只有 $ ` " \ 會被跳脫，其他反斜線照留
+                        if !"$`\"\\".contains(chars[i + 1]) { literal("\\") }
+                        literal(chars[i + 1]); i += 2; continue
+                    }
+                    if takeDynamic() { continue }
+                    literal(chars[i]); i += 1
+                }
+                i += 1; continue
+            }
+            if ch == "<" || ch == ">" || (ch == "&" && next == ">") {
+                if has, !cur.quoted, cur.text.allSatisfy({ $0.isASCII && $0.isNumber }) { cur = BashWord(); has = false }
+                flush()
+                while i < chars.count, "<>&|!".contains(chars[i]) { i += 1 }
+                dropNext = true
+                continue
+            }
+            if ch == "(" || ch == ")" { flush(); words.append(BashWord(text: String(ch), shape: String(ch))); i += 1; continue }
+            if ch == "[" || ch == "{" {
+                // 收尾在同一個字裡的 [ab]、{a,b}：整組換掉；沒有收尾就是普通字元
+                let close: Character = ch == "[" ? "]" : "}"
+                var j = i + 1, depth = 1
+                while j < chars.count, chars[j] != " ", chars[j] != "\t", chars[j] != "\n" {
+                    if chars[j] == ch { depth += 1 } else if chars[j] == close { depth -= 1; if depth == 0 { break } }
+                    j += 1
+                }
+                if j < chars.count, chars[j] == close {
+                    cur.text += String(chars[i...j]); cur.shape.append(anyInWord); has = true; i = j + 1
+                    continue
+                }
+            }
+            if ch == "*" || ch == "?" || (ch == "=" && !has) {
+                cur.text.append(ch); cur.shape.append(anyInWord); has = true; i += 1
+                continue
+            }
+            literal(ch); i += 1
+        }
+        flush()
+        return words
+    }
+
+    /// `$X`、`${X…}`、`$1`、`$?`：回傳結尾後一個索引（`$(`、單獨的 `$` 不算）
+    private static func scanVariableEnd(_ chars: [Character], from start: Int) -> Int? {
+        guard start + 1 < chars.count, chars[start] == "$" else { return nil }
+        var j = start + 1
+        if isBashIdentStart(chars[j]) {
+            while j < chars.count, isBashIdentContinue(chars[j]) { j += 1 }
+            return j
+        }
+        if chars[j] == "{" {
+            // 裡面又有引號、展開的不猜
+            guard let end = chars[j...].firstIndex(of: "}"), !chars[(j + 1)..<end].contains(where: { "'\"`${\\".contains($0) }) else { return nil }
+            return end + 1
+        }
+        return (chars[j].isASCII && chars[j].isNumber) || "?!#@*$-".contains(chars[j]) ? j + 1 : nil
+    }
+
+    /// 第一個「多出來的 `)`」：case 的 `樣式) 指令`、子 shell 結尾後面還有重導向，都長這樣。
+    private static func splitAtUnbalancedParen(_ s: String) -> (before: String, after: String)? {
+        let chars = Array(s)
+        var depth = 0
+        var i = 0
+        var quote: Character?
+        while i < chars.count {
+            let ch = chars[i]
+            if let q = quote {
+                if ch == "\\", q != "'" { i += 2; continue }
+                if ch == q { quote = nil }
+                i += 1; continue
+            }
+            if ch == "\\" { i += 2; continue }
+            if ch == "'" || ch == "\"" { quote = ch; i += 1; continue }
+            if ch == "`", let end = scanBacktickEnd(chars, from: i) { i = end; continue }
+            if ch == "$", i + 1 < chars.count, chars[i + 1] == "(", let end = scanCommandSubstitutionEnd(chars, from: i) { i = end; continue }
+            if ch == "(" { depth += 1 }
+            if ch == ")" {
+                if depth == 0 { return (String(chars[..<i]), String(chars[(i + 1)...])) }
+                depth -= 1
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// `名字() …`、`function 名字 …`：函式定義的開頭，後面才是本體
+    private static func stripFunctionHeader(_ s: String) -> String? {
+        for pattern in [#"^(?:function\s+)?[^\s(){}'"$;<>=]+\s*\(\s*\)\s*"#, #"^function\s+[^\s(){}'"$;<>=]+\s+(?=\{)"#] {
+            if let r = s.range(of: pattern, options: .regularExpression) { return String(s[r.upperBound...]) }
+        }
+        return nil
+    }
+
+    /// 系統與 Homebrew 的指令資料夾裡的完整路徑 → 只留指令名（其他路徑的同名檔不算同一個指令，不直接擋，由 mentionsRule 問）
+    private static func systemCommandName(_ raw: String) -> String {
+        let word = foldedCase(raw)
+        guard word.hasPrefix("/") else { return word }
+        let dir = (word as NSString).deletingLastPathComponent
+        let system: Set<String> = ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"]
+        return system.contains(dir) ? (word as NSString).lastPathComponent : word
+    }
+
+    private static func isBashAssignment(_ w: String) -> Bool {
+        w.range(of: #"^[A-Za-z_][A-Za-z0-9_]*\+?="#, options: .regularExpression) != nil
+    }
+
+    /// 剝掉括號、變數賦值、函式開頭、保留字，剩下真正的指令（case 的樣式會多出一段）
+    private static func bashSegmentCommands(_ segment: String) -> [String] {
+        var found: [String] = []
+        var s = segment
+        while true {
+            s = stripLeadingBashWrappers(s)
+            if s.isEmpty { return found }
+            if let body = stripFunctionHeader(s) { s = body; continue }
+            if let (before, after) = splitAtUnbalancedParen(s) {
+                found += bashSegmentCommands(before)
+                s = after
+                continue
+            }
+            guard let first = bashWords(s).first, !first.quoted, bashLeadingKeywords.contains(first.text), s.hasPrefix(first.text) else { return found + [s] }
+            s = String(s.dropFirst(first.text.count))
+        }
+    }
+
+    /// 還原一個指令：每剝一層前綴就是一個比對對象；`nested` 收到 sh -c 的固定字串／eval 的內容，由呼叫端再拆一次。
+    private static func resolveBashCommand(_ command: String, add: (String) -> Void, nested: inout [String]) {
+        var words = bashWords(command)
+        while let first = words.first, !first.dynamic {
+            let name = systemCommandName(first.text)
+            for head in Set([first.text, name]) { add(([head] + words.dropFirst().map(\.text)).joined(separator: " ")) }
+            var rest = Array(words.dropFirst())
+            if bashTransparentPrefixes[name] != nil {
+                if name == "command", let opt = rest.first?.text, opt == "-v" || opt == "-V" { return }      // 只是查有沒有這個指令
+                while let w = rest.first?.text, w.hasPrefix("-") || isBashAssignment(w) { rest.removeFirst() }
+                words = rest
+                continue
+            }
+            if name == "git" {
+                while let opt = rest.first?.text, opt.hasPrefix("-") {
+                    rest.removeFirst()
+                    if ["-C", "-c", "--git-dir", "--work-tree", "--namespace"].contains(opt), !rest.isEmpty { rest.removeFirst() }
+                }
+                add((["git"] + rest.map(\.text)).joined(separator: " "))
+            }
+            if name == "eval" { nested.append(rest.map(\.text).joined(separator: " ")) }
+            if bashShells.contains(name),
+               let c = rest.firstIndex(where: { $0.text.range(of: #"^-[A-Za-z]*c[A-Za-z]*$"#, options: .regularExpression) != nil }), c + 1 < rest.count {
+                nested.append(rest[c + 1].text)
+            }
+            return
+        }
+    }
+
+    // MARK: 看得懂才放行
+
+    private static func inspectBash(_ script: String, depth: Int, into a: inout BashAnalysis) {
+        guard a.doubt == nil else { return }
+        guard depth <= maxBashExtractDepth else { a.doubt = L("一層包一層，包太多層"); return }
+        for sub in extractCommandSubstitutions(script) { inspectBash(sub, depth: depth + 1, into: &a) }
+        guard let segments = checkedSegments(withoutHeredocBodies(script), allowVariables: true) else {
+            a.doubt = a.doubt ?? L("引號、括號或展開的寫法太複雜")
+            return
+        }
+        for segment in segments {
+            for w in bashWords(segment) where isBashAssignment(w.text) && w.shape.contains(where: { "$`".contains($0) }) {
+                a.doubt = a.doubt ?? L("變數裡放了另一段指令")
+            }
+            for command in bashSegmentCommands(segment) { inspectCommand(bashWords(command), depth: depth, into: &a) }
+        }
+    }
+
+    /// heredoc 的內文是資料，不當成指令看（擋的那一關與 mentionsRule 仍會看到）。shell 從 heredoc 讀指令時沒有腳本檔，會因此要問。
+    private static func withoutHeredocBodies(_ script: String) -> String {
+        guard script.contains("<<") else { return script }
+        var lines = script.components(separatedBy: "\n")
+        var i = 0
+        while i < lines.count {
+            // 引號或註解裡的 << 不算；這一行自己的引號沒收完也不猜
+            let words = heredocDelimiters(lines[i])
+            i += 1
+            for d in words {
+                guard let end = lines[i...].firstIndex(where: { (d.stripTabs ? String($0.drop { $0 == "\t" }) : $0) == d.word }) else { return script }
+                lines.removeSubrange(i...end)
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func heredocDelimiters(_ line: String) -> [(word: String, stripTabs: Bool)] {
+        let chars = Array(line)
+        var found: [(String, Bool)] = []
+        var i = 0
+        var quote: Character?
+        while i < chars.count {
+            let ch = chars[i]
+            if let q = quote {
+                if ch == "\\", q == "\"" { i += 2; continue }
+                if ch == q { quote = nil }
+                i += 1; continue
+            }
+            if ch == "\\" { i += 2; continue }
+            if ch == "'" || ch == "\"" { quote = ch; i += 1; continue }
+            if ch == "#", i == 0 || " \t;|&(".contains(chars[i - 1]) { break }
+            if ch == "<", i + 1 < chars.count, chars[i + 1] == "<" {
+                if i + 2 < chars.count, chars[i + 2] == "<" { i += 3; continue }      // <<< 是一個字串，不是 heredoc
+                i += 2
+                let strip = i < chars.count && chars[i] == "-"
+                if strip { i += 1 }
+                let rest = String(chars[i...])
+                guard let r = rest.range(of: #"^[ \t]*(?:'[A-Za-z0-9_]+'|"[A-Za-z0-9_]+"|\\?[A-Za-z0-9_]+)(?=[\s;|&<>)]|$)"#, options: .regularExpression) else { return [] }
+                found.append((rest[r].trimmingCharacters(in: CharacterSet(charactersIn: " \t'\"\\")), strip))
+                i += rest.distance(from: rest.startIndex, to: r.upperBound)
+                continue
+            }
+            i += 1
+        }
+        return quote == nil ? found : []
+    }
+
+    /// 一個指令（已拆成字）。appended：前面有 xargs，後面還會接上看不到的參數
+    private static func inspectCommand(_ words: [BashWord], depth: Int, appended: Bool = false, into a: inout BashAnalysis) {
+        guard a.doubt == nil else { return }
+        guard depth <= maxBashExtractDepth else { a.doubt = L("一層包一層，包太多層"); return }
+        let tail = appended ? [String(anyText)] : []
+        guard let head = words.first else {
+            if appended { a.doubt = L("要跑的指令從別的地方讀進來") }
+            return
+        }
+        guard !head.dynamic else { a.doubt = L("指令名稱要執行時才知道"); return }
+        guard !words.contains(where: { !$0.quoted && ($0.text == "(" || $0.text == ")") }) else { a.doubt = L("引號、括號或展開的寫法太複雜"); return }
+        let name = foldedCase((head.text as NSString).lastPathComponent)
+        let rest = Array(words.dropFirst())
+        a.shapes.append(([name] + rest.map(\.shape) + tail, false))
+        if bashTextCommands.contains(name) { return }
+
+        if let known = bashTransparentPrefixes[name] {
+            if name == "command", let opt = rest.first?.text, opt == "-v" || opt == "-V" { return }
+            var i = 0
+            var placeholder: String?
+            while i < rest.count {
+                let w = rest[i].text
+                if name == "env" || name == "sudo", isBashAssignment(w) { i += 1; continue }
+                guard w.hasPrefix("-") || rest[i].shape.first == anyText else { break }
+                if known.flags.contains(w) { i += 1; continue }
+                if known.value.contains(String(w.prefix(2))), w.count > 2 {      // -n1、-I{} 寫在一起
+                    if w.hasPrefix("-I") { placeholder = String(w.dropFirst(2)) }
+                    i += 1
+                    continue
+                }
+                guard known.value.contains(w), i + 1 < rest.count, !rest[i + 1].dynamic || w == "-I" else {
+                    a.doubt = L("看不出「\(name) \(w.prefix(60))」後面真正要跑的指令")
+                    return
+                }
+                if w == "-I" { placeholder = rest[i + 1].text }
+                i += 2
+            }
+            var inner = Array(rest[i...])
+            if let p = placeholder, !p.isEmpty {
+                for k in inner.indices where inner[k].text.contains(p) { inner[k].shape = inner[k].text.replacingOccurrences(of: p, with: String(anyText)) }
+            }
+            // 單獨的 env、xargs 沒有要跑別的指令
+            if inner.isEmpty, name == "xargs" || !appended { return }
+            return inspectCommand(inner, depth: depth + 1, appended: appended || name == "xargs", into: &a)
+        }
+        if bashOpaqueLaunchers.contains(name) { a.doubt = L("看不出「\(name)」後面真正要跑的指令"); return }
+        if bashShells.contains(name) { return inspectShell(name, rest, appended: appended, depth: depth, into: &a) }
+
+        switch name {
+        case "eval":
+            if rest.count == 1, ["$(brew shellenv)", "$(/opt/homebrew/bin/brew shellenv)", "$(/usr/local/bin/brew shellenv)"].contains(rest[0].text),
+               !a.plain.contains(where: { $0.range(of: #"\bbrew\s*\(|\bfunction\b|\balias\b"#, options: .regularExpression) != nil }) { return }
+            guard !appended, !rest.contains(where: \.dynamic) else { a.doubt = L("「\(name)」的內容要執行時才知道"); return }
+            inspectBash(rest.map(\.text).joined(separator: " "), depth: depth + 1, into: &a)
+        case "trap":
+            guard !appended, let body = rest.first, !body.dynamic, !body.text.hasPrefix("-") else { a.doubt = L("「\(name)」的內容要執行時才知道"); return }
+            inspectBash(body.text, depth: depth + 1, into: &a)
+        case "source", ".":
+            guard !appended, let file = rest.first, !file.dynamic, !file.text.hasPrefix("/dev/") else { a.doubt = L("「\(name)」的內容要執行時才知道"); return }
+        case "export", "declare", "typeset", "readonly", "local":
+            for w in rest where !(w.shape.prefix { $0 != "=" }).allSatisfy({ $0 != anyText && $0 != anyInWord }) { a.doubt = L("變數名稱要執行時才知道"); break }
+        case "git":
+            inspectGit(rest, tail: tail, into: &a)
+        case "find":
+            var i = 0
+            while i < rest.count {
+                defer { i += 1 }
+                guard ["-exec", "-execdir", "-ok", "-okdir"].contains(rest[i].text) else { continue }
+                let inner = Array(rest[(i + 1)...].prefix { $0.text != ";" && $0.text != "+" })
+                inspectCommand(inner, depth: depth + 1, appended: rest[(i + 1)...].dropFirst(inner.count).first?.text == "+", into: &a)
+                i += inner.count
+            }
+        default:
+            // 不認得的程式：參數可能是另一個指令（heavy-lock --label x -- git …），從每個字開始各看一次
+            a.shapes.append((rest.map(\.shape) + tail, true))
+            for (i, w) in rest.enumerated() {
+                let base = foldedCase((w.text as NSString).lastPathComponent)
+                if base == "git" || base == "eval" || bashShells.contains(base) || (i > 0 && rest[i - 1].text == "--") {
+                    return inspectCommand(Array(rest[i...]), depth: depth + 1, appended: appended, into: &a)
+                }
+            }
+        }
+    }
+
+    /// 只認 `sh -c '固定內容'`（選項併在同一個字，如 -lc）與 `sh [單純選項] 腳本檔`
+    private static func inspectShell(_ name: String, _ rest: [BashWord], appended: Bool, depth: Int, into a: inout BashAnalysis) {
+        if rest.count == 1, rest[0].text == "--version" || rest[0].text == "--help" { return }
+        if let first = rest.first, first.text.range(of: #"^-[lieuxvnf]*c$"#, options: .regularExpression) != nil {
+            guard !appended, rest.count > 1, !rest[1].dynamic, !rest[1].text.hasPrefix("-"), !rest[1].text.hasPrefix("+") else {
+                a.doubt = L("看不出「\(name) \(first.text)」要跑哪一段內容")
+                return
+            }
+            return inspectBash(joinBashLineContinuations(rest[1].text), depth: depth + 1, into: &a)
+        }
+        let file = rest.first { $0.text.range(of: #"^-[lieuxvnf]+$"#, options: .regularExpression) == nil }
+        guard let file, !file.dynamic, !file.text.hasPrefix("-"), !file.text.hasPrefix("+"), !file.text.hasPrefix("/dev/") else {
+            a.doubt = L("看不出「\(name)」要跑哪一段內容")
+            return
+        }
+    }
+
+    /// 只影響顯示、身分、合併方式的 git 設定；其他鍵可能讓 git 去執行別的程式（別名、core.pager、diff.external…），一律問
+    private static func isSafeGitConfigKey(_ key: String) -> Bool {
+        let k = key.lowercased()
+        return ["color.", "advice."].contains { k.hasPrefix($0) } || [
+            "user.name", "user.email", "user.signingkey", "commit.gpgsign", "tag.gpgsign", "init.defaultbranch", "pull.rebase", "pull.ff", "push.default",
+            "push.autosetupremote", "fetch.prune", "merge.ff", "merge.conflictstyle", "rebase.autostash", "rebase.autosquash", "rerere.enabled",
+            "diff.algorithm", "diff.renames", "diff.noprefix", "log.date", "log.decorate", "core.quotepath", "core.autocrlf", "core.eol", "core.ignorecase",
+            "core.filemode", "core.longpaths", "core.precomposeunicode", "core.abbrev", "protocol.version",
+        ].contains(k)
+    }
+
+    private static func inspectGit(_ arguments: [BashWord], tail: [String], into a: inout BashAnalysis) {
+        var rest = arguments[...]
+        func unsafe(_ setting: String) { a.doubt = a.doubt ?? L("git 設定「\(setting.prefix { $0 != "=" }.prefix(60))」可能讓 git 執行別的指令") }
+        func key(_ w: BashWord) -> String { String(w.shape.prefix { $0 != "=" }) }
+
+        while let opt = rest.first, opt.shape.first == "-" {
+            rest.removeFirst()
+            if ["--no-pager", "-P", "-p", "--paginate", "--bare", "--no-optional-locks", "--literal-pathspecs", "--version", "--help", "--exec-path"].contains(opt.text) { continue }
+            if opt.shape.hasPrefix("--git-dir=") || opt.shape.hasPrefix("--work-tree="), opt.quoted || !opt.dynamic { continue }
+            guard ["-C", "-c", "--git-dir", "--work-tree"].contains(opt.text), let value = rest.popFirst(), value.quoted || !value.shape.contains(anyText) else {
+                a.doubt = L("看不出「git \(opt.text.prefix(60))」後面真正要跑的指令")
+                return
+            }
+            if opt.text == "-c", !isSafeGitConfigKey(key(value)) { return unsafe(value.text) }
+        }
+        guard let sub = rest.popFirst() else {
+            if !tail.isEmpty { a.doubt = L("要跑的指令從別的地方讀進來") }
+            return
+        }
+        guard !sub.dynamic else { a.doubt = L("指令名稱要執行時才知道"); return }
+        a.shapes.append((["git", sub.shape] + rest.map(\.shape) + tail, false))
+
+        // 這些子指令或選項會把參數拿去當指令跑
+        if ["bisect", "filter-branch", "difftool", "mergetool", "for-each-repo"].contains(sub.text) || (sub.text == "submodule" && rest.contains { $0.text == "foreach" }) ||
+            rest.contains(where: { w in ["--exec", "--upload-pack", "--receive-pack", "--extcmd", "--open-files-in-pager"].contains { w.text.hasPrefix($0) } }) ||
+            (sub.text == "rebase" && rest.contains { $0.shape.hasPrefix("-x") }) || (sub.text == "grep" && rest.contains { $0.shape.hasPrefix("-O") }) ||
+            (sub.text == "clone" && rest.contains { $0.shape.hasPrefix("-u") }) {
+            a.doubt = L("看不出「git \(sub.text)」後面真正要跑的指令")
+            return
+        }
+        if sub.text == "clone" {
+            for (i, w) in rest.enumerated() where w.shape.hasPrefix("-c") || w.shape.hasPrefix("--config") {
+                let words = Array(rest)
+                guard w.text == "-c" || w.text == "--config", i + 1 < words.count, isSafeGitConfigKey(key(words[i + 1])) else { return unsafe(w.text) }
+            }
+        }
+        guard sub.text == "config" else { return }
+        // 只有「看」與「改白名單裡的鍵」不用問
+        var reading = false
+        var positional: [BashWord] = []
+        for w in rest {
+            if !positional.isEmpty || w.shape.first != "-" { positional.append(w); continue }
+            if ["--list", "-l", "--get", "--get-all", "--get-regexp"].contains(w.text) { reading = true; continue }
+            guard ["--global", "--local", "--system", "--worktree", "--show-origin", "--show-scope", "--name-only", "--add", "--replace-all", "--unset", "--unset-all",
+                   "--bool", "--int", "--path", "-z", "--null"].contains(w.text) || (w.text.hasPrefix("--type=") && !w.dynamic) else { return unsafe(w.text) }
+            if ["--add", "--replace-all", "--unset", "--unset-all"].contains(w.text) { positional = [] }
+        }
+        if ["get", "list"].contains(positional.first?.shape ?? "") { reading = true }
+        if ["set", "unset"].contains(positional.first?.shape ?? "") {
+            positional.removeFirst()
+            guard positional.first?.shape.first != "-" else { return unsafe(positional[0].text) }
+        }
+        if reading || positional.isEmpty || (positional.count == 1 && tail.isEmpty) { return }
+        if !isSafeGitConfigKey(key(positional[0])) { unsafe(positional[0].text) }
+    }
+
+    /// 不能自動放行的原因（nil＝可以）。只看有沒有 Bash 規則，沒有規則就沒有要保護的東西。
+    static func bashDoubtReason(_ a: BashAnalysis, rules: [ParsedDenyRule]) -> String? {
+        let rules = rules.filter { if case .bashRegex = $0.kind { return true } else { return false } }
+        guard !rules.isEmpty else { return nil }
+        if let rule = rules.first(where: { mentionsRule($0, a.plain) }) {
+            return L("指令裡出現了禁止規則「\(rule.raw)」的內容，codenv 不能確定它會不會執行，請你決定。")
+        }
+        if a.plain.contains(where: { $0.contains("GIT_CONFIG") }) {
+            return L("codenv 看不懂這個指令實際會做什麼（\(L("臨時改 git 設定可能讓 git 執行別的指令"))），請你決定。")
+        }
+        if let doubt = a.doubt { return L("codenv 看不懂這個指令實際會做什麼（\(doubt)），請你決定。") }
+        if let rule = rules.first(where: { mayMatch($0, a.shapes) }) {
+            return L("這個指令有一部分要執行時才知道，可能變成禁止規則「\(rule.raw)」擋的內容，請你決定。")
+        }
+        return nil
+    }
+
+    /// 底線：不管順序、不管在哪裡，規則的關鍵字全都出現就算提到
+    private static func mentionsRule(_ rule: ParsedDenyRule, _ plain: [String]) -> Bool {
+        !rule.bashKeywords.isEmpty && plain.contains { text in
+            let lower = foldedCase(text)
+            return rule.bashKeywords.allSatisfy { regex, folded in
+                let t = folded ? lower : text
+                return regex.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil
+            }
+        }
+    }
+
+    /// 動態的部分代入某個值之後，會不會變成規則擋的指令。規則以 * 開頭的（任何地方出現都算）只靠 mentionsRule。
+    private static func mayMatch(_ rule: ParsedDenyRule, _ shapes: [(words: [String], anywhere: Bool)]) -> Bool {
+        func fold(_ words: [String]) -> [Character] {
+            Array(words.enumerated().map { i, w in
+                // 有一部分還不知道的字也當成可能是路徑
+                ignoresCase(w, at: i) || (!w.hasPrefix("-") && w.contains { $0 == anyText || $0 == anyInWord }) ? foldedCase(w) : w
+            }.joined(separator: " "))
+        }
+        let body = fold(rule.bashBody.replacingOccurrences(of: "*", with: String(anyText)).components(separatedBy: " "))
+        guard let first = body.first, first != anyText else { return false }
+        let ruleHead = Array(body.prefix { $0 != " " })
+        for (words, anywhere) in shapes {
+            for i in words.indices where i == 0 || anywhere {
+                let base = (words[i] as NSString).lastPathComponent
+                let head = Array(foldedCase(base))
+                // 整個字都不知道是什麼（kill $(pgrep x) 的參數）不當成指令名
+                guard head.contains(where: { $0 != anyText && $0 != anyInWord }), canBeEqual(ruleHead, head) else { continue }
+                let command = fold([base] + words[(i + 1)...])
+                if canBeEqual(body, command) || canBeEqual(body + [" ", anyText], command) { return true }
+            }
+        }
+        return false
+    }
+
+    /// 兩個帶萬用部分的字串，有沒有可能是同一個字串
+    private static func canBeEqual(_ a: [Character], _ b: [Character]) -> Bool {
+        func absorbs(_ wild: Character, _ ch: Character) -> Bool { wild == anyText || (wild == anyInWord && ch != " ") }
+        var below = [Bool](repeating: false, count: b.count + 1)
+        for i in stride(from: a.count, through: 0, by: -1) {
+            var row = [Bool](repeating: false, count: b.count + 1)
+            for j in stride(from: b.count, through: 0, by: -1) {
+                if i == a.count, j == b.count { row[j] = true; continue }
+                if i < a.count, j < b.count, a[i] == b[j], below[j + 1] { row[j] = true; continue }
+                if i < a.count, a[i] == anyText || a[i] == anyInWord, below[j] || (j < b.count && absorbs(a[i], b[j]) && row[j + 1]) { row[j] = true; continue }
+                if j < b.count, b[j] == anyText || b[j] == anyInWord, row[j + 1] || (i < a.count && absorbs(b[j], a[i]) && below[j]) { row[j] = true }
+            }
+            below = row
+        }
+        return below[0]
     }
 
     // MARK: - 路徑規則編譯與比對（v2 #2）
@@ -2872,21 +3507,19 @@ enum LocalToolGate {
         if cancellation?.isCancelled == true { return .cancelled }
 
         // 1. 第一關：permissions.deny（命中即擋，不執行 hook）
-        let bashCandidates: [String]
+        var bash = BashAnalysis()
         if toolName == "Bash" {
             guard let cmd = toolInput["command"] as? String else {
                 let reason = "缺少有效的 Bash 指令"
                 return .block(reason: reason, stopTurn: false, logDetail: reason)
             }
-            switch extractBashCandidates(cmd) {
-            case .success(let cands):
-                bashCandidates = cands
+            switch analyzeBash(cmd) {
+            case .success(let parsed):
+                bash = parsed
             case .failure(let err):
                 let reason = "Bash 指令解析失敗（fail-closed）：\(err.text)"
                 return .block(reason: reason, stopTurn: false, logDetail: reason)
             }
-        } else {
-            bashCandidates = []
         }
 
         var filePathCandidates: [String] = []
@@ -2906,11 +3539,14 @@ enum LocalToolGate {
         }
 
         for rule in settings.denyRules {
-            if denyRuleMatches(rule, toolName: toolName, bashCandidates: bashCandidates, filePathCandidates: filePathCandidates) {
+            if denyRuleMatches(rule, toolName: toolName, bashCandidates: bash.candidates, filePathCandidates: filePathCandidates) {
                 let reason = "命中 permissions.deny 規則「\(rule.raw)」（來源：\(rule.sourceLabel)）"
                 return .block(reason: reason, stopTurn: false, logDetail: reason)
             }
         }
+
+        // 不能證明碰不到 deny：hook 照跑（可能直接擋），都沒擋就強制問使用者
+        let bashDoubt: Decision? = toolName == "Bash" ? bashDoubtReason(bash, rules: settings.denyRules).map { .ask(reason: bashDoubtPrefix + $0) } : nil
 
         // 2. 第二關：使用者層 PreToolUse hooks（依序執行，任一擋下即停）
         let matchingEntries = settings.preToolUseEntries.filter { $0.matcher.matches(toolName) }
@@ -2928,7 +3564,7 @@ enum LocalToolGate {
             return .allow
         }
         guard !matchingEntries.isEmpty else {
-            return .allow
+            return bashDoubt ?? .allow
         }
 
         let payload = buildHookStdinPayload(
@@ -2997,9 +3633,9 @@ enum LocalToolGate {
             }
         }
 
-        if forceAsk {
+        if forceAsk, bashDoubt == nil {
             return .ask(reason: firstAskReason)
         }
-        return .allow
+        return bashDoubt ?? .allow
     }
 }

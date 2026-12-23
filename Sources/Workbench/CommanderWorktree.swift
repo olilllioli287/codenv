@@ -50,12 +50,16 @@ enum CommanderWorktree {
     }
 
     /// 建立新聊天室可用任何引擎；既有聊天室僅允許非 Claude 引擎，避免變更既有 Claude transcript 路徑。
-    static func assign(repoDirectory: String, branch: String, engine: String, isNewChat: Bool) throws -> Assignment {
+    static func assign(repoDirectory: String, branch: String, engine: String, isNewChat: Bool, within root: String? = nil) throws -> Assignment {
         try validate(engine: engine, isNewChat: isNewChat)
-        return try ensure(repoDirectory: repoDirectory, branch: branch)
+        return try ensure(repoDirectory: repoDirectory, branch: branch, within: root)
     }
 
-    static func ensure(repoDirectory: String, branch: String) throws -> Assignment {
+    /// within：worktree 只能落在這個資料夾裡（呼叫者在沙盒裡時）；在建立任何東西之前就檢查
+    static func ensure(repoDirectory: String, branch: String, within root: String? = nil) throws -> Assignment {
+        func confine(_ path: String) throws {
+            if let root, !LocalBridge.isInside(path, root: root) { throw Failure.worktreeMismatch(L("沙盒聊天室的 worktree 只能放在自己的資料夾裡：\(path)")) }
+        }
         let branch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !branch.isEmpty else { throw Failure.invalidBranch(branch) }
         let repoPath = canonicalPath(try gitPath(["rev-parse", "--show-toplevel"], cwd: repoDirectory))
@@ -75,6 +79,7 @@ enum CommanderWorktree {
 
         let entries = try worktrees(repoPath: repoPath)
         if let registered = entries.first(where: { $0.branch == branch }) {
+            try confine(registered.path)
             guard FileManager.default.fileExists(atPath: registered.path) else {
                 throw Failure.worktreeMismatch("分支「\(branch)」的 worktree 目錄不存在：\(registered.path)")
             }
@@ -95,6 +100,7 @@ enum CommanderWorktree {
             return Assignment(branch: branch, path: canonicalPath(registered.path), reused: true)
         }
 
+        try confine(expectedPath)
         guard !FileManager.default.fileExists(atPath: expectedPath) else {
             throw Failure.worktreeMismatch("worktree 路徑已存在但 Git 沒有登記：\(expectedPath)")
         }

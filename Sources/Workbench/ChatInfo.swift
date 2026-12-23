@@ -159,7 +159,8 @@ final class ChatInfoCard {
         rows.append((L("模型"), c.model ?? Prefs.shared.defaultModel ?? L("預設")))
         rows.append((L("狀態"), state.label))
         if let engine = PermissionMode.engine(category: c.modelCategory) {
-            rows.append((L("權限"), PermissionMode.displayName(engine: engine, mode: c.permissionMode ?? Prefs.shared.permissionMode ?? "default")))
+            rows.append((L("權限"), PermissionMode.displayName(engine: engine, mode: PermissionMode.effectiveMode(
+                category: c.modelCategory, stored: c.permissionMode, generalDefault: Prefs.shared.permissionMode))))
         }
         let path = store.workingDirectory(for: c)
         rows.append((L("工作資料夾"), (path as NSString).abbreviatingWithTildeInPath))

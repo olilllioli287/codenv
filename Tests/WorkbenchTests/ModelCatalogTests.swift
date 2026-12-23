@@ -731,4 +731,49 @@ final class ModelCatalogTests: XCTestCase {
         // 若預設模型不在清單內，fallback 第一項同樣取正規化後的 high
         XCTAssertEqual(catalog.resolvedDefaultModelID(for: .agy, preferred: "gemini-4-hydrogen-high"), "gemini-4-neon-high")
     }
+
+    /// 模型清單還沒抓到（剛裝好、離線）時，內建清單也要有這兩個，不然會退回清單第一個
+    func testCommanderDefaultsAreInBuiltinLists() {
+        XCTAssertTrue(CodexBridge.builtinLevels(for: CommanderEngineDefaults.codexModel).contains(CommanderEngineDefaults.codexEffort))
+        XCTAssertEqual(CodexBridge.builtinModels.first?.id, CommanderEngineDefaults.codexModel)
+        XCTAssertEqual(AgyBridge.builtinModels.first?.id, CommanderEngineDefaults.agyModel)
+    }
+
+    // MARK: - 12/22 第二輪審查 6 區第 7 條：new --engine 沒寫 --model
+
+    func testCommanderCreateDefaultsFollowDispatchRules() throws {
+        let codexJSON = #"{"models":[{"slug":"gpt-6-luna","display_name":"GPT-6 Luna","visibility":"list","priority":1,"default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"medium"}]},{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra","visibility":"list","priority":2,"default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}]}"#
+        let agyText = "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-neon-high\tGemini 4 Neon (High)\n"
+        let catalog = ModelCatalog(
+            defaults: try makeDefaults("commander-default"),
+            runner: { exe, _, _ in .success(exe.contains("codex") ? codexJSON : agyText) },
+            codexExecutable: { "/fake/codex" }, agyExecutable: { "/fake/agy" }, log: { _, _ in }, notify: {}
+        )
+        catalog.refreshSync(isLaunch: true, now: Date(timeIntervalSince1970: 1_800_000_000))
+        let catalogWas = ModelCatalog.shared
+        ModelCatalog.shared = catalog
+        defer { ModelCatalog.shared = catalogWas }
+        let agyWas = Prefs.shared.agyEnabled
+        Prefs.shared.agyEnabled = true
+        defer { Prefs.shared.agyEnabled = agyWas }
+
+        let dir = try makeTempDir("commander-default")
+        let store = Store(directory: dir)
+        let group = ConvGroup(name: "組"), project = Project(name: "p", path: dir.path, groupID: group.id)
+        var chief = Conversation(projectID: project.id, title: "總指揮"); chief.groupID = group.id
+        store.groups = [group]; store.projects = [project]; store.conversations = [chief]
+        store.sessions = [SessionLayout(name: "組", windows: [], groups: [group.id], chief: chief.id)]
+        func create(_ engine: String, model: String? = nil, effort: String? = nil) -> Conversation? {
+            let r = store.commanderCreateEngine(caller: chief.id.uuidString, name: "新\(UUID().uuidString.prefix(4))", engine: engine, dir: dir.path, project: nil, model: model, effort: effort, mcp: nil, topic: nil)
+            XCTAssertEqual(r.reply["ok"] as? Bool, true, "\(r.reply)")
+            return r.conversation
+        }
+        XCTAssertEqual(create("agy")?.model, "agy:gemini-4-neon-high")
+        try XCTSkipUnless(CodexBridge.installed, "這台沒裝 codex")
+        let c = create("codex")
+        XCTAssertEqual(c?.model, "codex:gpt-6.3-astra")
+        XCTAssertEqual(c?.effort, "low")
+        XCTAssertEqual(create("codex", effort: "high")?.effort, "high", "有寫的照寫的")
+        XCTAssertNil(create("codex", model: "gpt-6.3-astra")?.effort, "有指定模型的照原本：強度跟模型清單的預設")
+    }
 }

@@ -3777,8 +3777,8 @@
   },
   {
     "id": "C419",
-    "name": "G1：大附件掃描不中斷主執行緒",
-    "description": "執行時呼叫 keyguard-async-fixtures.py 產生 20 MiB 單行合成 HTML（多個 meta／hex／高熵／非 ASCII／無效 UTF-8）與 5 MiB 假 PDF。綠燈：mainRunLoop 最大無回應 <500 ms、掃描完成 ≤10,000 ms；不得跳過大檔或只掃前段後照常送。紅燈：未修改 07.11 同路徑預期主執行緒卡住（規格預期至少數秒）。TestHarness 掛鉤 TODO：等 result-e74b99-codex.md 對齊參數／輸出；目前 pending，不算通過。",
+    "name": "G1：大附件直接送出",
+    "description": "20 MiB 單行 HTML 與 5 MiB 假 PDF 同步送出一次，不跳警告。主執行緒停頓低於 500 ms，送出耗時不超過 10 秒。",
     "runner": "native.sh",
     "timeout": 300000,
     "files": [
@@ -3793,8 +3793,8 @@
   },
   {
     "id": "C420",
-    "name": "G2：大檔前 8 MiB 金鑰命中與結果對拍",
-    "description": "執行時產生 20 MiB 單行合成 HTML，於前 8 MiB 內依序含 sk-＋40 位英數、key 前文＋hex 弱候選、高熵候選，前置非 ASCII。綠燈：攔截範圍與 kind 不變，對未修改 07.11 同一份固定輸入的完整 findings 欄位逐筆相同；同時 mainRunLoop 最大無回應 <500 ms、掃描 ≤10,000 ms。紅燈：未修改版走同步掃描，預期大輸入造成 ≥500 ms 卡頓；range/kind 對拍失敗也必紅。假憑證每次執行隨機產生且不印出。掛鉤 TODO；pending，不算通過。",
+    "name": "G2：文字規則對拍與大附件直送",
+    "description": "同一份合成資料作為文字時保留 KeyScan 基線對拍，作為附件時不詢問、同步送出一次。",
     "runner": "native.sh",
     "timeout": 300000,
     "files": [
@@ -3809,8 +3809,8 @@
   },
   {
     "id": "C421",
-    "name": "G3：8 MiB 後金鑰、雙確認順序與送出決策",
-    "description": "G3 分兩類合成附件：只有 8 MiB 後假強金鑰時，僅出現 askBigFiles；取消不送且附件保留，選「照樣送出」才送。另一份同檔在前 8 MiB 與 8 MiB 後各有隨機假強金鑰，依序出現 askFiles(truncated=true)、askBigFiles；分開覆蓋取消／照樣送出分支。前 8 MiB 放密集合成 meta／hex 以保留未修改版紅燈：舊同步掃描同一附件時 mainRunLoop 預期卡頓 ≥500 ms；綠燈所有路徑 <500 ms 且未掃部分不得默默放行。掛鉤 TODO；pending，不算通過。",
+    "name": "G3：大小門檻前後的假金鑰不影響附件送出",
+    "description": "五種警告預設決策下，檔案前段或尾端有假金鑰都不觸發確認，直接送出。",
     "runner": "native.sh",
     "timeout": 300000,
     "files": [
@@ -3873,8 +3873,8 @@
   },
   {
     "id": "C425",
-    "name": "G7：附件未掃到時專用確認與使用者決策",
-    "description": "執行時建立 chmod 000 檔、目錄、.app／.rtfd 套件、symlink、FIFO。綠燈：每種未掃到都出專用「這個附件沒有檢查金鑰」確認，不可重用「只檢查了前 8 MB」；取消不送且保留附件，確認照樣送出才送。FIFO 不得阻塞。紅燈：未修改版對讀不到檔／目錄等會靜默回 nil 放行，缺少專用確認。Hook TODO；pending，不算通過。",
+    "name": "G7：特殊附件直接送出",
+    "description": "無讀取權限檔、目錄、兩種套件、符號連結和 FIFO 都不詢問，兩種預設決策下都直接送出。",
     "runner": "native.sh",
     "timeout": 300000,
     "files": [
@@ -3921,8 +3921,8 @@
   },
   {
     "id": "C428",
-    "name": "G10：確認視窗內內容變更於送出前作廢",
-    "description": "在 askFiles 與「附件沒有檢查金鑰」視窗各開啟期間模擬回呼更改內容，另在真實檔案確認 modal 開啟時切換聊天室並選照樣送出。綠燈：前兩種回呼在返回後作廢；切室情境返回後不送、原草稿保留。紅燈：只在背景掃描結束時檢查版本或切室世代的舊流程會在 modal 期間變更後仍送出。",
+    "name": "G10：引用確認時內容變更與切室",
+    "description": "引用確認時變更內容或切室使送出作廢。符號連結附件不觸發未檢查警告或其回呼。",
     "runner": "native.sh",
     "timeout": 300000,
     "files": [
@@ -3937,8 +3937,8 @@
   },
   {
     "id": "C429",
-    "name": "G11：背景檔案掃描對無權限、symlink、FIFO fail-closed",
-    "description": "執行時建立 chmod 000、symlink、FIFO；由背景掃描核心處理。綠燈：三者均回明確 unscanned（不是 clean），並進入專用確認；FIFO 只做不阻塞的型態判斷，不開啟讀取。紅燈：未修改版把讀檔失敗／symlink／特殊檔案當作 nil 乾淨結果，直接放行。Hook TODO；pending，不算通過。",
+    "name": "G11：特殊附件不阻塞",
+    "description": "無讀取權限檔、符號連結和 FIFO 均不跳警告，直接送出且耗時低於 10 秒。",
     "runner": "native.sh",
     "timeout": 300000,
     "files": [
@@ -5507,8 +5507,8 @@
   },
   {
     "id": "C611",
-    "name": "codenv-todo pick 低於門檻自動跳池、resetAt 過期算 100% 與全池枯竭 exit 3（純邏輯）",
-    "description": "純邏輯隔離考卷：驗證第一順位剩 4%（< 5%）自動跳至第二順位並附跳過原因；驗證 resetAt < now 算 100% 不誤跳；驗證全池低於門檻時不硬推且回 exit 3。",
+    "name": "codenv-todo pick 低於門檻自動跳池、resetAt 過期算未知 與全池枯竭 exit 3（純邏輯）",
+    "description": "純邏輯隔離考卷：驗證第一順位剩 4%（< 5%）自動跳至第二順位並附跳過原因；驗證 resetAt < now 算未知、先推查得到的池；驗證全池低於門檻時不硬推且回 exit 3。",
     "runner": "quota-pick-probe.py",
     "timeout": 60000,
     "files": [

@@ -45,6 +45,14 @@ final class ClaudeAccountManager: ObservableObject {
         generations[id, default: 0] += 1
     }
 
+    /// 備援帳號現在為什麼不能用；nil＝可用，或還在確認（剛開 App 都是「待確認」，當成不可用會讓有效的備援失效）。
+    func fallbackUnavailable(_ id: UUID) -> String? {
+        let matches = store.claudeAccounts.filter { $0.id == id }
+        guard let account = matches.first else { return "帳號已移除" }
+        if account.disabled || matches.count > 1 { return "帳號已停用" }
+        return states[id]?.0 == "未登入" ? "帳號需要重新登入" : nil
+    }
+
     /// 手動切換時查到未登入或查詢失敗；需要停用的失敗和探測走同一套。
     func loginCheckFailed(_ id: UUID, error: Error?) {
         forget(id)
@@ -313,7 +321,8 @@ final class ClaudeAccountManager: ObservableObject {
 
     func cancelLogin() { loginPane?.terminate() }
 
-    func selectionBlockReason(conversationID id: UUID, allowTransfer: Bool = false) -> String? {
+    /// leaving＝要離開目前這個帳號、切回預設：目前帳號已停用也要能走，只是讀對話檔時仍核對目錄身分。
+    func selectionBlockReason(conversationID id: UUID, allowTransfer: Bool = false, leaving: Bool = false) -> String? {
         guard let c = store.conversation(id), let workspace else { return "找不到聊天室" }
         if !allowTransfer && c.claudeAccountID != nil && c.claudeHistoryExpected == true {
             return "此格已有獨立對話紀錄，不能切回預設帳號覆蓋原紀錄。請另開預設帳號聊天室。"
@@ -336,7 +345,7 @@ final class ClaudeAccountManager: ObservableObject {
                   !chat.inputBar.busy, !chat.isBangRunning, chat.codeLab?.isProgramRunning != true,
                   !chat.session.hasPendingHeldPeerMessage, chat.session.forkFrom == nil else { return "聊天室仍在使用中" }
         }
-        guard let transcript = try? store.accountTranscript(c) else { return "帳號或歷史目錄無法驗證" }
+        guard let transcript = try? store.accountTranscript(c, leaving: leaving) else { return "帳號或歷史目錄無法驗證" }
         var metadata = stat()
         let exists = lstat(transcript.path, &metadata) == 0
         if allowTransfer && exists {

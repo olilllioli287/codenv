@@ -30,7 +30,7 @@ final class AutoWatchTokenTests: XCTestCase {
         let assigner = UUID()
         let other = UUID()
         let target = UUID()
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let now = AwakeTime(uptime: 1_000)
 
         let entry1 = try XCTUnwrap(store.issue(
             assignerID: assigner,
@@ -473,6 +473,7 @@ final class AutoWatchTokenTests: XCTestCase {
         stuckAfterNoWatch.tick(now: t0.addingTimeInterval(base * 2 + 5))
         XCTAssertEqual(stuckAfterNoWatch.stageProbeResult(for: worker.id).compactMap { $0["stage"] as? String }, ["interrupt"])
 
+        let a0 = AwakeTime(uptime: 1_000)
         // (d) 監看程序已退出清檔但撤銷失敗（殘留權杖＋watch-pids 缺檔超 15 秒或指向已死 PID）→ hasActiveWatch 自動清理並回 false
         let pidsDir = dir.appendingPathComponent("watch-pids", isDirectory: true)
         try FileManager.default.createDirectory(at: pidsDir, withIntermediateDirectories: true)
@@ -484,13 +485,13 @@ final class AutoWatchTokenTests: XCTestCase {
             grace: 90,
             startGrace: 0,
             interval: 15,
-            now: t0
+            now: a0
         ))
         // 剛建 2 秒內還在啟動視窗 → 視為活躍；逾 15 秒仍無 PID 檔 → 視為失效並清理
-        XCTAssertTrue(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: pidsDir, now: t0.addingTimeInterval(2)))
-        XCTAssertFalse(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: pidsDir, now: t0.addingTimeInterval(20)),
+        XCTAssertTrue(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: pidsDir, now: a0.addingTimeInterval(2)))
+        XCTAssertFalse(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: pidsDir, now: a0.addingTimeInterval(20)),
                        "watch-task 退出清檔後即使撤銷失敗，逾啟動視窗必自動清理殘留權杖")
-        XCTAssertNil(tokens.entry(watchID: staleEntry.watchID, now: t0.addingTimeInterval(20)))
+        XCTAssertNil(tokens.entry(watchID: staleEntry.watchID, now: a0.addingTimeInterval(20)))
 
         // PID 檔指向已死 PID → 立即清理並回 false
         let deadEntry = try XCTUnwrap(tokens.issue(
@@ -501,11 +502,11 @@ final class AutoWatchTokenTests: XCTestCase {
             grace: 90,
             startGrace: 0,
             interval: 15,
-            now: t0
+            now: a0
         ))
         let deadPidFile = pidsDir.appendingPathComponent("\(deadEntry.watchID).pid.json")
         try #"{"state":"running","pid":999999}"#.write(to: deadPidFile, atomically: true, encoding: .utf8)
-        XCTAssertFalse(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: pidsDir, now: t0.addingTimeInterval(1)),
+        XCTAssertFalse(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: pidsDir, now: a0.addingTimeInterval(1)),
                        "PID 檔指向已不存在的程序時應立即識別失效")
 
         // (e) watch-pids 目錄根本不存在：啟動寬限內（2s）仍視為活躍；逾啟動寬限（20s）必自動清理並回 false，讓 CommanderStuck 走第 2 階段 interrupt
@@ -518,18 +519,18 @@ final class AutoWatchTokenTests: XCTestCase {
             grace: 90,
             startGrace: 0,
             interval: 15,
-            now: t0
+            now: a0
         ))
-        XCTAssertTrue(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: missingPidsDir, now: t0.addingTimeInterval(2)),
+        XCTAssertTrue(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: missingPidsDir, now: a0.addingTimeInterval(2)),
                       "啟動寬限內尚未建好 watch-pids 目錄時不應誤判失效")
-        XCTAssertFalse(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: missingPidsDir, now: t0.addingTimeInterval(20)),
+        XCTAssertFalse(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: missingPidsDir, now: a0.addingTimeInterval(20)),
                        "watch-pids 目錄不存在且逾啟動寬限（15s）時，hasActiveWatch 必回 false 並清理權杖")
-        XCTAssertNil(tokens.entry(watchID: missingDirEntry.watchID, now: t0.addingTimeInterval(20)),
+        XCTAssertNil(tokens.entry(watchID: missingDirEntry.watchID, now: a0.addingTimeInterval(20)),
                      "目錄缺失逾寬限後應已移除失效權杖")
         let stuckMissingDir = CommanderStuck.makeForTest(
             store: st,
             baseMinutes: 5,
-            autoWatchCheck: { tokens.hasActiveWatch(targetID: $0, watchPidsDir: missingPidsDir, now: t0.addingTimeInterval(20)) }
+            autoWatchCheck: { tokens.hasActiveWatch(targetID: $0, watchPidsDir: missingPidsDir, now: a0.addingTimeInterval(20)) }
         ) { _, _ in
             XCTFail("watch-pids 目錄不存在逾寬限後應走第 2 階段 interrupt，不應誤走活躍監看直接通知")
         }
@@ -547,24 +548,30 @@ final class AutoWatchTokenTests: XCTestCase {
             grace: 90,
             startGrace: 0,
             interval: 15,
-            now: t0
+            now: a0
         ))
         let reusedPidFile = pidsDir.appendingPathComponent("\(reusedEntry.watchID).pid.json")
         try #"{"state":"running","pid":\#(getpid()),"lstart":"Mon Jan  1 00:00:00 2020"}"#.write(to: reusedPidFile, atomically: true, encoding: .utf8)
-        XCTAssertFalse(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: pidsDir, now: t0.addingTimeInterval(1)),
+        XCTAssertFalse(tokens.hasActiveWatch(targetID: worker.id, watchPidsDir: pidsDir, now: a0.addingTimeInterval(1)),
                        "PID 被其他程序重用（lstart／命令列不符）時，hasActiveWatch 不得只靠 kill(pid,0) 誤判為活躍")
-        XCTAssertNil(tokens.entry(watchID: reusedEntry.watchID, now: t0.addingTimeInterval(1)))
+        XCTAssertNil(tokens.entry(watchID: reusedEntry.watchID, now: a0.addingTimeInterval(1)))
 
         // (g) 空 lstart 且啟動時間落在 [-5, +30]s 視窗內的不同目標 watch-task → 命令列核對必須精準比對 targetID（不得認成活躍）
         let otherTarget = UUID()
         let fakeProc = Process()
         fakeProc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        fakeProc.arguments = ["-c", "sleep 15", "watch-task", "--target-id", otherTarget.uuidString.lowercased()]
+        // 不能用 sh -c "sleep 15"：只有一個指令時 sh 會直接變成 sleep，幾毫秒後命令列就沒有 --target-id 了。
+        // read 是 sh 自己做的，命令列不變；等它印出 ready 才核對。
+        fakeProc.arguments = ["-c", "echo ready; read _", "watch-task", "--target-id", otherTarget.uuidString.lowercased()]
+        let ready = Pipe()
+        fakeProc.standardInput = Pipe()
+        fakeProc.standardOutput = ready
         try fakeProc.run()
         defer {
             if fakeProc.isRunning { fakeProc.terminate() }
         }
-        let nowReal = Date()
+        XCTAssertEqual(ready.fileHandleForReading.readData(ofLength: 6), Data("ready\n".utf8))
+        let nowReal = AwakeTime.now
         let wrongTargetEntry = try XCTUnwrap(tokens.issue(
             assignerID: chief.id,
             targetID: worker.id,
@@ -596,5 +603,86 @@ final class AutoWatchTokenTests: XCTestCase {
         try #"{"state":"running","pid":\#(fakeProc.processIdentifier)}"#.write(to: rightTargetPidFile, atomically: true, encoding: .utf8)
         XCTAssertTrue(tokens.hasActiveWatch(targetID: otherTarget, watchPidsDir: pidsDir, now: nowReal),
                       "啟動時間與 --target-id <UUID> 皆匹配時應正確判定為活躍")
+    }
+
+    // MARK: - 12/22 第二輪審查 6 區第 5 條：期限不算睡眠
+
+    func testDeadlineClockStopsDuringSleep() {
+        // 睡 8 小時：systemUptime 只多了醒著的 10 秒，30 秒的權杖還有效
+        let store = WatchTokenStore(), assigner = UUID()
+        let e = store.issue(assignerID: assigner, targetID: UUID(), targetTitle: "施工", ttl: 10, grace: 10, startGrace: 0, interval: 5, tokenTTL: 30, now: AwakeTime(uptime: 1_000))!
+        guard case .accepted = store.consume(token: e.token, callerID: assigner, event: "stalled", now: AwakeTime(uptime: 1_010)) else { return XCTFail() }
+        XCTAssertLessThan(abs(AwakeTime.now.uptime - ProcessInfo.processInfo.systemUptime), 1)
+    }
+
+    func testExpiredTokenStaysDistinguishableFromRevoked() throws {
+        let store = WatchTokenStore(), assigner = UUID(), t = AwakeTime(uptime: 1_000)
+        func issue() throws -> WatchTokenStore.Entry {
+            try XCTUnwrap(store.issue(assignerID: assigner, targetID: UUID(), targetTitle: "施工", ttl: 10, grace: 10, startGrace: 0, interval: 5, tokenTTL: 30, now: t))
+        }
+        let old = try issue(), revoked = try issue()
+        XCTAssertNotNil(store.revoke(token: revoked.token, now: t))
+        let later = t.addingTimeInterval(31)
+        XCTAssertTrue(store.activeEntries(now: later).isEmpty)      // 別的查詢先把過期的清掉
+        XCTAssertEqual(store.consume(token: old.token, callerID: assigner, event: "stalled", now: later), .expired)
+        XCTAssertEqual(store.consume(token: revoked.token, callerID: assigner, event: "stalled", now: later), .invalidToken, "被撤銷的不能當成過期重掛")
+    }
+
+    /// 過期之後才被取消的，也算被取消：監看程式不能自己又掛回來
+    func testRevokingAnExpiredTokenAlsoForgetsIt() throws {
+        let store = WatchTokenStore(), assigner = UUID(), target = UUID(), t = AwakeTime(uptime: 1_000), later = AwakeTime(uptime: 1_031)
+        func issue() throws -> WatchTokenStore.Entry {
+            try XCTUnwrap(store.issue(assignerID: assigner, targetID: target, targetTitle: "施工", ttl: 10, grace: 10, startGrace: 0, interval: 5, tokenTTL: 30, now: t))
+        }
+        let a = try issue(), b = try issue(), c = try issue()
+        XCTAssertNotNil(store.revoke(watchID: a.watchID, now: later))
+        XCTAssertNil(store.revoke(token: b.token, expectedWatchID: "別的", now: later))
+        XCTAssertNotNil(store.revoke(token: b.token, expectedWatchID: b.watchID, now: later))
+        XCTAssertEqual(store.revokeAll(forTarget: target, now: later).map(\.watchID), [c.watchID])
+        for e in [a, b, c] {
+            XCTAssertEqual(store.consume(token: e.token, callerID: assigner, event: "stalled", now: later), .invalidToken)
+        }
+    }
+
+    /// 從指令入口取消已經過期的監看（用名稱、用編號、用 watch_revoke）：之後拿舊權杖來只會得到「無效」，不會自己掛回來
+    func testExpiredWatchCanBeCancelledThroughTheCommand() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("watch-expired-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let st = Store(directory: dir)
+        let group = ConvGroup(name: "組"), other = ConvGroup(name: "別組"), project = Project(name: "p", path: dir.path, groupID: group.id)
+        var chief = Conversation(projectID: project.id, title: "總指揮"); chief.groupID = group.id
+        var worker = Conversation(projectID: project.id, title: "施工"); worker.groupID = group.id; worker.model = "codex:gpt-6.3-astra"
+        var stranger = Conversation(projectID: project.id, title: "別的總指揮"); stranger.groupID = other.id
+        st.groups = [group, other]; st.projects = [project]; st.conversations = [chief, worker, stranger]
+        st.sessions = [SessionLayout(name: "組", windows: [], groups: [group.id], chief: chief.id), SessionLayout(name: "別組", windows: [], groups: [other.id], chief: stranger.id)]
+        let tokens = WatchTokenStore(), t = AwakeTime(uptime: 1_000), later = AwakeTime(uptime: 1_031)
+        func issue(ttl: TimeInterval = 30) throws -> WatchTokenStore.Entry {
+            try XCTUnwrap(tokens.issue(assignerID: chief.id, targetID: worker.id, targetTitle: "施工", ttl: 10, grace: 10, startGrace: 0, interval: 5, tokenTTL: ttl, now: t))
+        }
+        func use(_ e: WatchTokenStore.Entry) -> WatchTokenStore.ConsumeResult { tokens.consume(token: e.token, callerID: chief.id, event: "stalled", now: later) }
+        func cancel(_ key: String, by c: Conversation? = nil) -> Bool? {
+            st.executeWatchCancel(caller: (c ?? chief).id.uuidString, idOrTarget: key, tokens: tokens, now: later)["ok"] as? Bool
+        }
+        let a = try issue()
+        XCTAssertEqual(use(a), .expired)
+        XCTAssertEqual(cancel(a.watchID, by: stranger), false, "別組不能取消")
+        XCTAssertEqual(use(a), .expired)
+        XCTAssertEqual(cancel(a.watchID), true)
+        XCTAssertEqual(use(a), .invalidToken)
+
+        // 用名稱：同一個對象的一份有效、兩份過期，一次全部取消
+        let b = try issue(), c = try issue(), live = try issue(ttl: 500)
+        XCTAssertEqual(cancel("施工"), true)
+        for e in [b, c, live] { XCTAssertEqual(use(e), .invalidToken) }
+        let d = try issue(), e = try issue()
+        XCTAssertEqual(cancel("施工"), true, "全都過期也一樣")
+        for x in [d, e] { XCTAssertEqual(use(x), .invalidToken) }
+
+        let f = try issue()
+        XCTAssertEqual(st.executeWatchRevoke(caller: stranger.id.uuidString, watchID: f.watchID, watchToken: nil, tokens: tokens, now: later)["ok"] as? Bool, false)
+        XCTAssertEqual(st.executeWatchRevoke(caller: chief.id.uuidString, watchID: f.watchID, watchToken: nil, tokens: tokens, now: later)["ok"] as? Bool, true)
+        XCTAssertEqual(use(f), .invalidToken)
+        XCTAssertEqual(cancel("施工"), false, "沒有監看了")
     }
 }

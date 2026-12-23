@@ -5,11 +5,15 @@ enum ImageCache {
     private static var cleaned = Set<String>()
     private static let lock = NSLock()
 
+    /// 只算位置，不建立、不改權限、不清舊檔
+    static func path(_ name: String, base: URL? = nil) -> URL {
+        (base ?? ClaudeTestRoots.unitRoot?.appendingPathComponent("Caches")
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("codenv")).appendingPathComponent(name)
+    }
+
     static func directory(_ name: String, base: URL? = nil, maxAge: TimeInterval = 7 * 86400) -> URL {
         let fm = FileManager.default
-        let root = base ?? ClaudeTestRoots.unitRoot?.appendingPathComponent("Caches")
-            ?? fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("codenv")
-        let dir = root.appendingPathComponent(name)
+        let dir = path(name, base: base)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)      // 以前建的（0755）也收緊
         lock.lock()

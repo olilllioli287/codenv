@@ -33,7 +33,7 @@
 </style>
 </head>
 <body>
-<div id="recovery" hidden role="status"><span></span><button type="button"></button><button type="button"></button></div>
+<div id="recovery" hidden role="status"><span></span></div>
 <div id="workspace">
   <div id="ref-pane" hidden>
     <div id="ref-header"><span id="ref-title"></span><button id="ref-close" type="button" title="關閉對照（F7）" aria-label="關閉對照">×</button></div>
@@ -707,11 +707,12 @@
     let token = '';                // Swift 每次載入給新識別碼，拒收舊檔／舊網頁排著的訊息
     let recoveryTimer = null;
     const recovery = document.getElementById('recovery');
+    let recoveryBlocks = false;    // 正在問的是這格自己的副本：先選完才能改（一打字就會把那份蓋掉）
     const maxRecoveryBytes = 2 * 1024 * 1024;
     function scheduleRecovery() {
       clearTimeout(recoveryTimer);
       recoveryTimer = setTimeout(() => {
-        if (!path || !recovery.hidden) return;
+        if (!path || recoveryBlocks) return;
         // 先用不複製內容的長度擋大檔，再檢查 UTF-8（中文不只一個 byte）。
         if (model.getValueLength() > maxRecoveryBytes) {
           post({ type: 'recoveryTooLarge', path, token }); return;
@@ -723,15 +724,12 @@
         post({ type: 'recovery', path, token, text });
       }, 2000);
     }
-    recovery.querySelectorAll('button').forEach((button, i) => {
-      button.onclick = () => post({ type: 'recoveryChoice', path, token, restore: i === 0 });
-    });
 
     const cl = window.cl = {
       // 打開一個檔案（語言：cpp／python／plaintext）
       open(p, text, lang, id) {
         clearTimeout(recoveryTimer);
-        recovery.hidden = true;
+        recovery.hidden = true; recoveryBlocks = false;
         token = id;
         path = p;
         suppress = true;
@@ -746,13 +744,24 @@
         if (refActive) applyDiffNow();
       },
       text() { return { path, text: model.getValue(), token }; },
-      offerRecovery(message, restore, discard) {
-        clearTimeout(recoveryTimer);
-        recovery.querySelector('span').textContent = message;
-        const buttons = recovery.querySelectorAll('button');
-        buttons[0].textContent = restore; buttons[1].textContent = discard;
+      // choices：[[代號, 按鈕文字]]。blocks＝false（別的聊天室留下的）不鎖編輯器，也不停這一格自己的備份
+      offerRecovery(message, choices, blocks) {
+        recoveryBlocks = blocks;
+        if (blocks) { clearTimeout(recoveryTimer); ed.updateOptions({ readOnly: true }); }
+        const span = recovery.querySelector('span');
+        span.textContent = message;
+        recovery.replaceChildren(span, ...choices.map(([id, label]) => {
+          const b = document.createElement('button');
+          b.type = 'button'; b.textContent = label;
+          b.onclick = () => post({ type: 'recoveryChoice', path, token, choice: id });
+          return b;
+        }));
         recovery.hidden = false;
-        ed.updateOptions({ readOnly: true });
+        ed.layout();
+        if (refActive) refEd.layout();
+      },
+      hideRecovery() {
+        recovery.hidden = true; recoveryBlocks = false;
         ed.layout();
         if (refActive) refEd.layout();
       },

@@ -100,6 +100,7 @@ final class VocabCoreTests: XCTestCase {
         try ("#!/bin/sh\n[ \"$1\" = sync ] && [ \"$2\" = --cache ] && [ -d \"$3\" ] || exit 3\n" + body)
             .write(to: file, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        try warmUpScript(file.path, [])      // 沒給 sync 就在第一行結束，不會執行 body
     }
 
     private func payload(_ name: String = "fake", audio: String = "ok.mp3") -> String {
@@ -162,7 +163,9 @@ final class VocabCoreTests: XCTestCase {
     }
 
     @MainActor func testFailures() async throws {
-        let store = try VocabStore(root: root, adapterTimeout: 0.5)
+        // 只有逾時那題用 0.5 秒；其他題驗的是結果，逾時太短會在機器忙時先逾時（新腳本第一次執行要先掃描）
+        let store = try VocabStore(root: root, adapterTimeout: 20)
+        let quick = try VocabStore(root: root, adapterTimeout: 0.5)
         let url = root.appendingPathComponent("decks.json")
         let original = try Data(contentsOf: url)
         let cache = root.appendingPathComponent("cache/fake")
@@ -176,13 +179,14 @@ final class VocabCoreTests: XCTestCase {
         ]
         for (body, expected) in cases {
             try install(body)
-            do { try await store.sync(name: "fake"); XCTFail() }
+            do { try await (expected == .timeout ? quick : store).sync(name: "fake"); XCTFail() }
             catch {
                 XCTAssertEqual(error as? VocabError, expected)
                 XCTAssertFalse(error.localizedDescription.contains("private"))
             }
             XCTAssertEqual(try Data(contentsOf: url), original)
             XCTAssertEqual(store.decks, [VocabMock.deck])
+            XCTAssertEqual(quick.decks, [VocabMock.deck])
         }
         for name in ["", "../fake", "a.b", "mock", "fake\n"] {
             do { try await store.sync(name: name); XCTFail() }
@@ -191,14 +195,16 @@ final class VocabCoreTests: XCTestCase {
     }
 
     func testInheritedOutput() async throws {
-        let adapter = ExternalVocabAdapter(name: "fake", root: root, timeout: 0.5)
+        // 孫行程睡得比逾時久：若誤等它放開輸出，一定會變成逾時而失敗，不靠短逾時分辨
+        let adapter = ExternalVocabAdapter(name: "fake", root: root, timeout: 20)
         // 寫端先關閉時，仍須等主行程退出才能判定結果。
         try install("exec 1>&-\nexec /bin/sh -c 'exit 77'")
         do { _ = try await adapter.sync(); XCTFail() }
         catch { XCTAssertEqual(error as? VocabError, .credentials) }
 
         for code in [0, 77] {
-            try install("/bin/sleep 5 &\necho $! > \"$3/pid\"\n" + payload() + "\nexit \(code)")
+            try? fm.removeItem(at: childFile("fake"))     // 不讀到上一輪的
+            try install("/bin/sleep 60 &\n" + recordChild + payload() + "\nexit \(code)")
             do {
                 let decks = try await adapter.sync()
                 XCTAssertEqual(code, 0)
@@ -211,11 +217,45 @@ final class VocabCoreTests: XCTestCase {
         }
     }
 
+    /// 腳本生出孫行程後記下「行程組 PID」；先寫暫存檔再改名，不會讀到寫一半的。
+    private let recordChild = "echo \"$$ $!\" > \"$3/pid.tmp\"\n/bin/mv \"$3/pid.tmp\" \"$3/pid\"\n"
+    private func childFile(_ name: String) -> URL { root.appendingPathComponent("cache/\(name)/pid") }
+
+    private func child(_ name: String) -> (group: pid_t, pid: pid_t)? {
+        guard let text = try? String(contentsOf: childFile(name), encoding: .utf8), text.hasSuffix("\n") else { return nil }
+        let ids = text.split(whereSeparator: \.isWhitespace).compactMap { pid_t($0) }
+        return ids.count == 2 && ids.allSatisfy { $0 > 1 } ? (ids[0], ids[1]) : nil
+    }
+
+    /// 收掉漏殺的孫行程。只有它還在我們那支腳本的行程組裡才送訊號；編號被別人重用、或確認不了就不送。
+    @discardableResult private func killLeftover(_ child: (group: pid_t, pid: pid_t)) -> Bool {
+        guard child.pid > 1, child.group > 1, child.group != getpgrp(), getpgid(child.pid) == child.group else { return false }
+        return kill(child.pid, SIGKILL) == 0
+    }
+
+    func testLeftoverCleanupOnlyTouchesOwnGroup() throws {
+        let other = Process()
+        other.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        other.arguments = ["30"]
+        try other.run()
+        defer { if other.isRunning { other.terminate() } }
+        let pid = other.processIdentifier, group = getpgid(pid)
+        XCTAssertFalse(killLeftover((group + 1, pid)), "不是那個行程組就不送")
+        XCTAssertFalse(killLeftover((getpgrp(), getpid())), "不碰測試自己")
+        XCTAssertTrue(other.isRunning)
+        XCTAssertTrue(killLeftover((group, pid)))
+        other.waitUntilExit()
+        XCTAssertEqual(other.terminationStatus, SIGKILL)
+        XCTAssertFalse(killLeftover((group, pid)), "已經結束就不送")
+    }
+
+    /// 確認孫行程已結束就不再送訊號；等不到才收掉並算失敗。
     private func checkChildGone(_ name: String = "fake") async throws {
-        let file = root.appendingPathComponent("cache/\(name)/pid")
-        let pid = try XCTUnwrap(pid_t(String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        let child = try XCTUnwrap(self.child(name))
+        var gone = false
+        defer { if !gone { killLeftover(child) } }
         for _ in 0..<50 {
-            if kill(pid, 0) == -1 && errno == ESRCH { return }
+            if kill(child.pid, 0) == -1 && errno == ESRCH { gone = true; return }
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTFail("孫行程仍在執行")
@@ -223,23 +263,30 @@ final class VocabCoreTests: XCTestCase {
 
     func testAbortGroup() async throws {
         for mode in ["timeout", "cancel", "limit"] {
-            let adapter = ExternalVocabAdapter(name: mode, root: root, timeout: mode == "timeout" ? 0.5 : 20)
-            let file = root.appendingPathComponent("cache/\(mode)/pid")
-            try install("/bin/sleep 30 &\necho $! > \"$3/pid\"\n" +
+            try install("/bin/sleep 30 &\n" + recordChild +
                 (mode == "limit" ? "/bin/dd if=/dev/zero bs=1000000 count=51\n" : "") + "wait", name: mode)
-            let task = Task { try await adapter.sync() }
-            if mode == "cancel" {
-                for _ in 0..<100 where !fm.fileExists(atPath: file.path) {
-                    try await Task.sleep(for: .milliseconds(10))
+            var checked = false
+            // 逾時前孫行程要先生出來才驗得到「整組殺掉」；機器忙到來不及，就放寬後重跑一次
+            for limit in mode == "timeout" ? [0.5, 2, 8] : [20] {
+                try? fm.removeItem(at: childFile(mode))
+                let adapter = ExternalVocabAdapter(name: mode, root: root, timeout: limit)
+                let task = Task { try await adapter.sync() }
+                if mode == "cancel" {
+                    for _ in 0..<1000 where child(mode) == nil { try await Task.sleep(for: .milliseconds(10)) }
+                    task.cancel()
                 }
-                task.cancel()
+                do { _ = try await task.value; XCTFail() }
+                catch {
+                    if mode == "cancel" { XCTAssertTrue(error is CancellationError) }
+                    else { XCTAssertEqual(error as? VocabError, mode == "timeout" ? .timeout : .tooLarge) }
+                }
+                if child(mode) != nil {
+                    try await checkChildGone(mode)
+                    checked = true
+                    break
+                }
             }
-            do { _ = try await task.value; XCTFail() }
-            catch {
-                if mode == "cancel" { XCTAssertTrue(error is CancellationError) }
-                else { XCTAssertEqual(error as? VocabError, mode == "timeout" ? .timeout : .tooLarge) }
-            }
-            try await checkChildGone(mode)
+            XCTAssertTrue(checked, "\(mode)：孫行程沒有生出來，等於沒驗到")
         }
     }
 

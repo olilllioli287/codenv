@@ -22,7 +22,7 @@ enum ClaudeEnvs {
             let root = Edition.projectsRoot.path
             return root == home ? [home] : [home, root]     // 私人版跟 zsh 那邊第一次的預設一樣；公版只有家目錄
         }
-        return s.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        return s.textLines(omittingEmpty: true).map(String.init)
     }
 
     /// 檔案在、但讀不了（權限、編碼壞掉）：load() 這時給的是預設清單，不是使用者真正的清單，這時不能存回去蓋掉它

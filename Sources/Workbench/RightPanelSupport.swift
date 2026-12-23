@@ -1,6 +1,27 @@
 import Foundation
 import AppKit
 import Darwin
+import UniformTypeIdentifiers
+
+/// 右欄單擊檔案：平常用預設程式打開；打開就等於執行的（App、會丟給終端機跑的 .command 之類）改成在 Finder 選起來。
+enum FileClick {
+    static func open(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        if runsWhenOpened(url) { NSWorkspace.shared.activateFileViewerSelecting([url]) } else { NSWorkspace.shared.open(url) }
+    }
+
+    /// 不列副檔名，直接問系統「誰會打開它」：自己就是 App，或打開的程式跟 .command 是同一個（終端機）。
+    /// 查不到（開啟程式或終端機）就當成會執行：只是改成在 Finder 選起來，不會少了什麼。
+    static func runsWhenOpened(
+        _ url: URL,
+        opener: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) },
+        commandOpener: () -> URL? = { UTType(filenameExtension: "command").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) } }
+    ) -> Bool {
+        let real = URL(fileURLWithPath: LocalBridge.kernelResolvedPath(url.path))
+        guard let app = opener(real), let terminal = commandOpener() else { return true }
+        return LocalBridge.kernelResolvedPath(app.path) == real.path || app.standardizedFileURL == terminal.standardizedFileURL
+    }
+}
 
 /// 右欄聊天室列表共用欄寬（以 1x UI 點數為準，由各 View 乘上 uiScale）。
 enum RightPanelLayout {
@@ -91,9 +112,13 @@ enum RPShell {
         return Result(out: String(decoding: data, as: UTF8.self), status: p.terminationStatus, timedOut: timedOut)
     }
 
+    /// 測試用：每跑一次 git 就通知（數次數用）；正式執行時為 nil
+    static var onGitForTest: ((_ args: [String], _ cwd: String) -> Void)?
+
     static func git(_ args: [String], cwd: String, timeout: TimeInterval = 8, maxBytes: Int = 600_000) -> Result {
+        onGitForTest?(args, cwd)
         // 專案資料夾裡的 .git/config、.gitattributes 可能是被注入的 Claude 寫的：背景自動跑的 git 不執行 fsmonitor、外部 diff、textconv 指定的指令
-        run("/usr/bin/git", ["-c", "core.quotepath=false"] + GitProcess.safeOptions + args, cwd: cwd, timeout: timeout, maxBytes: maxBytes)
+        return run("/usr/bin/git", ["-c", "core.quotepath=false"] + GitProcess.safeOptions + args, cwd: cwd, timeout: timeout, maxBytes: maxBytes)
     }
 }
 
@@ -303,7 +328,7 @@ final class FileSearchModel: ObservableObject {
                             cwd: root, timeout: 10, maxBytes: 400_000)
         }
         var out: [Hit] = []
-        for line in r.out.split(separator: "\n") {
+        for line in r.out.textLines(omittingEmpty: true) {
             if cancel.isCancelled { return ([], "") }
             // 路徑:行號:內容
             let parts = line.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
@@ -415,7 +440,6 @@ final class GitPanelModel: ObservableObject {
         }
         loading = true
         loaded = false
-        let sel = selected
         let discoverRelated = focusedRelatedRepoPath == nil && commanderRoot
         let extras = extraRepoPaths
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -454,8 +478,11 @@ final class GitPanelModel: ObservableObject {
                 self.changes = changes
                 self.worktrees = trees
                 self.loading = false; self.loaded = true
-                if let sel, let again = changes.first(where: { $0.id == sel.id }) { self.selected = again; self.loadDiff(again) }
-                else if sel != nil { self.selected = nil; self.diff = ""; self.diffNote = "" }
+                // 用「現在」選的去比對，不用刷新開始時抄下的：git 跑的這段時間使用者可能點了別的檔或按 ✕ 關掉
+                if let current = self.selected {
+                    if let again = changes.first(where: { $0.id == current.id }) { self.selected = again; self.loadDiff(again) }
+                    else { self.selected = nil; self.diff = ""; self.diffNote = "" }
+                }
             }
         }
     }
@@ -521,6 +548,11 @@ final class GitPanelModel: ObservableObject {
         }
     }
 
+    /// 右欄 Git 差異逐行上色用
+    static func diffLines(_ diff: String) -> [Substring] {
+        diff.textLines()
+    }
+
     static func parseStatus(_ text: String) -> (String, [Change]) {
         var branch = ""
         var out: [Change] = []
@@ -569,7 +601,7 @@ final class GitPanelModel: ObservableObject {
         return out
     }
 
-    private static func discoverRelatedRepos(root: String, extras: [String]) -> [RelatedRepo] {
+    static func discoverRelatedRepos(root: String, extras: [String]) -> [RelatedRepo] {
         let fm = FileManager.default
         var candidates = Set<String>()
         func visit(_ directory: String, depth: Int) {
@@ -600,8 +632,9 @@ final class GitPanelModel: ObservableObject {
         var byCommonPath: [String: RelatedRepo] = [:]
         let extraSet = Set(extras.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
         for candidate in candidates.sorted() {
-            guard let snapshot = readRelatedRepo(candidate) else { continue }
-            var existing = byCommonPath[snapshot.commonPath] ?? snapshot
+            guard let (top, commonPath) = locateRelatedRepo(candidate) else { continue }
+            // 同一個 repo 的 worktree 只查第一次：readRelatedRepo 已經把所有 worktree 都看過
+            var existing = byCommonPath[commonPath] ?? readRelatedRepo(top: top, commonPath: commonPath)
             let normalizedCandidate = URL(fileURLWithPath: candidate).standardizedFileURL.path
             if extraSet.contains(normalizedCandidate), !existing.extraPaths.contains(normalizedCandidate) {
                 existing = RelatedRepo(path: existing.path, commonPath: existing.commonPath, name: existing.name,
@@ -609,7 +642,7 @@ final class GitPanelModel: ObservableObject {
                                        latestCommit: existing.latestCommit, worktrees: existing.worktrees,
                                        extraPaths: existing.extraPaths + [normalizedCandidate])
             }
-            byCommonPath[snapshot.commonPath] = existing
+            byCommonPath[commonPath] = existing
         }
         return byCommonPath.values.sorted {
             let order = $0.name.localizedStandardCompare($1.name)
@@ -617,7 +650,8 @@ final class GitPanelModel: ObservableObject {
         }
     }
 
-    private static func readRelatedRepo(_ candidate: String) -> RelatedRepo? {
+    /// 這個資料夾屬於哪個 repo（只跑兩次很快的 rev-parse）
+    private static func locateRelatedRepo(_ candidate: String) -> (top: String, commonPath: String)? {
         let topResult = RPShell.git(["rev-parse", "--show-toplevel"], cwd: candidate, timeout: 5)
         let top = topResult.out.trimmingCharacters(in: .whitespacesAndNewlines)
         guard topResult.status == 0, !top.isEmpty else { return nil }
@@ -626,7 +660,10 @@ final class GitPanelModel: ObservableObject {
         let commonURL = commonRaw.hasPrefix("/")
             ? URL(fileURLWithPath: commonRaw)
             : URL(fileURLWithPath: top).appendingPathComponent(commonRaw)
-        let commonPath = commonURL.standardizedFileURL.path
+        return (top, commonURL.standardizedFileURL.path)
+    }
+
+    private static func readRelatedRepo(top: String, commonPath: String) -> RelatedRepo {
         let worktreeResult = RPShell.git(["worktree", "list", "--porcelain"], cwd: top, timeout: 5)
         var worktrees = Self.parseWorktrees(worktreeResult.out, current: top)
         if worktrees.isEmpty {

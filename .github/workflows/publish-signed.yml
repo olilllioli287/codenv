@@ -91,10 +91,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          SOURCE_URL: https://github.com/olilllioli287/codenv.git
           TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.commit_sha }}
           DMG_SHA: ${{ inputs.dmg_sha256 }}
           NOTARIZE_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           test -n "$NOTARIZE_PRERELEASE"
+          # 這個 job 可能排隊很久或隔天才重跑，發布前再確認一次標籤還是指著簽章的那個 commit
+          scripts/notarize/check_request.sh "$TAG" "$SHA" "$RUNNER_TEMP/source.git"
           scripts/notarize/publish_release.sh "$TAG" "$RUNNER_TEMP/out/codenv-${TAG#v}.dmg" "$DMG_SHA" "$RUNNER_TEMP/out/notes.md"
           echo "已發布：https://github.com/$GH_REPO/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"

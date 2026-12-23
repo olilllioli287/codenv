@@ -69,19 +69,65 @@ extension Store {
 
     static let commanderMigrationDoneKey = "commandersManaged.1"
 
-    /// 只移除這個總指揮（Session）：聊天室、分組、資料夾都不動，回到一般樹狀照樣看得到
-    /// 刪掉一個總指揮後，沒人涵蓋的分組歸誰：有涵蓋「其他」的總指揮就歸它，沒有就歸第一個總指揮（Groups.commanderSessionID 的兜底）。回名字給刪除確認對話框
-    func commanderFallbackName(excluding id: UUID?) -> String {
-        let other = groups.first { $0.name == Store.otherGroupName && $0.parentID == nil }?.id
-        let rest = sessions.filter { $0.area == nil && $0.groups != nil && $0.id != id }
-        let pick = rest.first { s in other != nil && (s.groups ?? []).contains(other!) } ?? rest.first
-        return pick?.name ?? L("（沒有其他總指揮）")
+    /// 刪掉這個總指揮之後，它涵蓋的分組實際會歸給誰（上層另有總指揮就歸上層，沒有才歸兜底的那個）；不同分組可能歸不同人
+    func commanderSuccessorNames(of s: SessionLayout) -> [String] {
+        let mine = groups.filter { commanderSessionID(forGroup: $0.id) == s.id }.map(\.id)
+        var names: [String] = []
+        for g in mine {
+            guard let id = commanderSessionID(forGroup: g, excluding: s.id), let next = sessions.first(where: { $0.id == id }) else { continue }
+            if !names.contains(next.name) { names.append(next.name) }
+        }
+        return names.isEmpty ? [L("（沒有其他總指揮）")] : names
     }
 
+    /// 只移除這個總指揮（Session）：聊天室、分組、資料夾都不動，回到一般樹狀照樣看得到
     func deleteCommander(_ id: UUID) {
-        guard sessions.contains(where: { $0.id == id && $0.area == nil && $0.groups != nil }) else { return }
+        guard let i = sessions.firstIndex(where: { $0.id == id && $0.isCommander }) else { return }
         appDefaults.set(true, forKey: Store.commanderMigrationDoneKey)
+        Store.closed.append(.commander(sessions[i], index: i))
         deleteSession(id)
+    }
+
+    /// ⌘ ⇧ T：把剛刪的總指揮放回原位（名稱、分組、總指揮聊天室、關聯圖版面和分頁）。
+    /// 這段期間已經刪掉的分組與聊天室、被別的總指揮接走的分組、已經擺在別處的聊天室不搶回來
+    func restoreCommander(_ deleted: SessionLayout, at index: Int) -> Bool {
+        guard !sessions.contains(where: { $0.id == deleted.id }) else { return false }
+        var s = deleted
+        s.groups = (deleted.groups ?? []).filter { g in groups.contains { $0.id == g } && commanderDirectlyCovering(g) == nil }
+        let alive = Set(conversations.map(\.id)).union(Store.emptySlots)
+        s.windows = deleted.windows.compactMap { old in
+            guard old.root != nil else { return old }
+            var w = old
+            w.detached = false        // 獨立視窗已經跟著關了：放回分頁列
+            for id in old.root?.leaves ?? [] where !alive.contains(id) || locate(id) != nil { w.root = w.root?.removing(id) }
+            guard let root = w.root else { return nil }
+            if let f = w.focused, !root.contains(f) { w.focused = root.leaves.first }
+            return w
+        }
+        if s.windows.isEmpty { s.windows = [WindowLayout(name: "1")] }
+        if !s.windows.contains(where: { $0.id == s.current }) { s.current = s.windows.first?.id }
+        let at = min(index, sessions.count)
+        sessions.insert(s, at: at)
+        // 指定的總指揮聊天室已經刪掉、或這段期間歸別的總指揮管：清掉讓使用者重新指定（跟 setCommanderGroup 同一個規則），不然它掛著名卻沒有權限
+        if let c = s.chief, conversation(c).map({ belongsToCommander($0, session: s) }) != true { sessions[at].chief = nil }
+        selectSession(s.id)
+        return true
+    }
+
+    /// 移除一個 Session 之前要問的話：總指揮跟一般版面差很多，三個入口（側欄、Session 面板、視窗整理）都用這裡的說法
+    func sessionRemovalPrompt(_ s: SessionLayout) -> (title: String, info: String, button: String) {
+        guard s.isCommander else {
+            return (L("關掉 Session「\(s.name)」？"), L("裡面的對話都會留在側欄。"), L("關掉"))
+        }
+        return (L("刪除總指揮「\(s.name)」？"),
+                L("只會移除「\(s.name)」這個總指揮。底下的聊天室和分組都不會刪，切回原本的樹狀清單照樣看得到；它涵蓋的分組之後歸到「\(commanderSuccessorNames(of: s).joined(separator: "」、「"))」總指揮。")
+                    + "\n\n" + L("一起移除的有：它的名稱、涵蓋哪些分組、指定的總指揮聊天室、關聯圖版面，還有 \(s.windows.count) 個分頁的排法。codenv 關掉之前可以按 ⌘ ⇧ T 復原；之後又關過別的分頁，就多按幾次。"),
+                L("刪除總指揮"))
+    }
+
+    /// 移除一個 Session：總指揮走 deleteCommander（可以復原），一般版面照舊
+    func removeSession(_ id: UUID) {
+        if sessions.contains(where: { $0.id == id && $0.isCommander }) { deleteCommander(id) } else { deleteSession(id) }
     }
 }
 

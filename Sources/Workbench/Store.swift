@@ -68,6 +68,8 @@ struct CommanderDispatch: Codable, Hashable {
     var parentMessageID: String? = nil
     var resumeMessageID: String? = nil
     var preResumeState: CommanderDispatchState? = nil
+    /// 那一輪結束了，但沒有對這件的回答（同一輪後面又收到別則）。state 記成 cancelled：不新增狀態，舊版才讀得懂
+    var unanswered: Bool? = nil
 
     /// 舊存檔無 `state` 時依 `started` 回退為 `.running` 或 `.queued`。
     var effectiveState: CommanderDispatchState {
@@ -226,6 +228,8 @@ struct Conversation: Codable, Identifiable, Hashable {
     var interruptedAt: Date? = nil
     /// 舊模型已下架並自動遷移時，留待使用者首次看到該聊天室時顯示一次的提示文字；顯示後清除並落盤，舊 state 沒有此欄時為 nil。
     var pendingModelMigrationNotice: String? = nil
+    /// 由哪個聊天室交接而來：交接收尾時才寫（舊的已封存、這間接手）；合併預檢靠它認新舊兩間。舊 state 沒有這欄＝沒有交接關係
+    var handoffFrom: UUID? = nil
 }
 
 extension Conversation {
@@ -250,7 +254,10 @@ final class Store: ObservableObject {
     @Published var relatedGitRepos: [String] = []
     lazy var claudeAccountManager = ClaudeAccountManager(store: self)
     @Published var claudeAccounts: [ClaudeAccount] = []
-    @Published var conversations: [Conversation] = []
+    @Published var conversations: [Conversation] = [] { didSet { recordSandboxChats() } }
+    let sandboxRegister: SandboxRegister
+    /// 沙盒名冊寫不進去（MainWindowController 接，跳出來告訴使用者；回傳跳成了沒有）
+    var onSandboxRegisterProblem: ((String) -> Bool)?
     /// 「選取整個 Window」（點上方 Window 分頁、或 ⌘ 數字之後，當成框選目前 Window 的全部格子；此時 F2 改的是 Window 名字）。
     /// 點任一格、換紫框、打字就離開；不存檔
     @Published var windowSelected = false
@@ -390,7 +397,13 @@ final class Store: ObservableObject {
     private(set) var saveFailures = 0
     /// 已經排了 30 秒後重試：不要每次失敗都再排一個
     private var retryPending = false
-    var onSaveProblem: ((String) -> Void)?
+    /// 回傳有沒有真的讓使用者看到（視窗上已經有別的 sheet 時跳不出來，下次失敗再試）
+    var onSaveProblem: ((String) -> Bool)?
+    private var saveProblemShown = false
+    /// vocab-state.json 磁碟上那份有哪些聊天室：剛搬進單字區、那邊還沒寫成的，state.json 不能先拿掉
+    private var vocabIDsOnDisk: Set<UUID> = []
+    /// 最近一次存檔時單字區應該寫進去的內容；受保護時沒有真的寫，結束前拿來跟磁碟比
+    private var latestVocabState: VocabState?
     /// 獨立視窗拿到焦點時指向它那個 Window（Layout.swift 的 sessionIndex／windowIndex 看這個）；不存檔
     var scope: UUID?
     /// 側欄點的對話在獨立視窗裡：把那個獨立視窗叫到最前面（MainWindowController 接）
@@ -486,6 +499,20 @@ final class Store: ObservableObject {
         var projects: [Project]? = nil
         var closedWindows: [ClosedWindow]? = nil
 
+        /// 聊天室以外的內容一不一樣；目前停在哪個 Window、哪一格不算
+        func sameLayout(as other: VocabState) -> Bool {
+            func layout(_ state: VocabState) -> [SessionLayout] {
+                (state.sessions ?? []).map { session in
+                    var s = session
+                    s.current = nil
+                    for i in s.windows.indices { s.windows[i].focused = nil }
+                    return s
+                }
+            }
+            func closed(_ state: VocabState) -> [UUID] { (state.closedWindows ?? []).map(\.window.id) }
+            return layout(self) == layout(other) && group == other.group && Set(projects ?? []) == Set(other.projects ?? []) && closed(self) == closed(other)
+        }
+
         /// 非編碼欄位：紀錄本次解碼失敗的欄位與是否至少解出一個有效欄位。
         var failedFields: [String] = []
         var hasAnyValidField: Bool = false
@@ -531,15 +558,23 @@ final class Store: ObservableObject {
                     return nil
                 }
             }
-            sessions = decodeField([SessionLayout].self, forKey: .sessions)
+            // 清單一筆一筆解：只有一段聊天室壞掉（或是較新版改過型別）時，其他的要留著
+            func decodeList<T: Decodable>(_ type: T.Type, forKey key: CodingKeys) -> [T]? {
+                if let all = decodeField([T].self, forKey: key) { return all }
+                guard failed.last == key.rawValue,
+                      let good = try? c.decode([Lenient<T>].self, forKey: key).compactMap(\.value), !good.isEmpty else { return nil }
+                valid = true
+                return good
+            }
+            sessions = decodeList(SessionLayout.self, forKey: .sessions)
             currentSession = decodeField(UUID.self, forKey: .currentSession)
             selected = decodeField(UUID.self, forKey: .selected)
             groupID = decodeField(UUID.self, forKey: .groupID)
             group = decodeField(ConvGroup.self, forKey: .group)
-            conversationIDs = decodeField([UUID].self, forKey: .conversationIDs)
-            conversations = decodeField([Conversation].self, forKey: .conversations)
-            projects = decodeField([Project].self, forKey: .projects)
-            closedWindows = decodeField([ClosedWindow].self, forKey: .closedWindows)
+            conversationIDs = decodeList(UUID.self, forKey: .conversationIDs)
+            conversations = decodeList(Conversation.self, forKey: .conversations)
+            projects = decodeList(Project.self, forKey: .projects)
+            closedWindows = decodeList(ClosedWindow.self, forKey: .closedWindows)
             failedFields = failed
             hasAnyValidField = valid
         }
@@ -556,6 +591,10 @@ final class Store: ObservableObject {
             try c.encodeIfPresent(projects, forKey: .projects)
             try c.encodeIfPresent(closedWindows, forKey: .closedWindows)
         }
+    }
+    private struct Lenient<T: Decodable>: Decodable {
+        let value: T?
+        init(from decoder: Decoder) throws { value = try? decoder.singleValueContainer().decode(T.self) }
     }
     struct ClosedWindow: Codable { var session: UUID; var index: Int; var window: WindowLayout; var placeholder: UUID? }
 
@@ -585,6 +624,7 @@ final class Store: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         url = dir.appendingPathComponent("state.json")
         vocabURL = dir.appendingPathComponent("vocab-state.json")
+        sandboxRegister = SandboxRegister(directory: dir)
         relatedGitRepos = Self.defaultRelatedGitRepos
         var raw = try? Data(contentsOf: url)
         let bakURL = dir.appendingPathComponent("state.json.bak")
@@ -678,6 +718,7 @@ final class Store: ObservableObject {
             EventLog.log("檔案", "state.json 存在但讀不出來，本次不存檔以保護原檔")
         }
 
+        let restoredFromBackup = startupTitle != nil
         // 獨立讀取單字區設定檔 vocab-state.json：不影響 state.json 載入與存檔。
         var loadedVocab: [SessionLayout] = []
         var loadedVocabCurrentSession: UUID? = nil
@@ -702,6 +743,12 @@ final class Store: ObservableObject {
                                 vocabSaveProtectionMessage = L("單字區設定檔 vocab-state.json 讀不到，已將原檔備份為「\(backupName)」。為避免覆蓋原檔，目前暫時無法建立或搬入單字聊天室；請修復原檔後重開 codenv。")
                             }
                         }
+                        // 只壞一部分、照常存檔時，單字區看起來一切正常，少了什麼使用者不會知道：開 App 時講一次，附副本檔名（進保護的在單字區與側欄已有說明）
+                        if vocabSaveProtectionMessage == nil {
+                            let note = L("單字區設定檔 vocab-state.json 有一部分讀不懂（\(fieldsDesc)），讀得懂的都留著，讀不懂的這次不會出現。原檔另存了一份「\(vocabBackupFilename ?? "")」在 \(dir.path)，請先留著。")
+                            if startupProblem == nil { startupTitle = L("單字區有資料讀不回來") }
+                            startupProblem = [startupProblem, note].compactMap { $0 }.joined(separator: "\n\n")
+                        }
                     }
                     if vs.hasAnyValidField || vs.failedFields.isEmpty {
                         vocabGroupID = vs.groupID ?? vs.group?.id
@@ -716,12 +763,14 @@ final class Store: ObservableObject {
                                 projects.append(p)
                             }
                         }
+                        vocabIDsOnDisk = Set((vs.conversations ?? []).map(\.id))
+                        let homeIDs = Set(conversations.map(\.id))      // 搬動中途斷掉、兩個檔都有的：以 state.json 那份為準，留在首頁
                         if let vcs = vs.conversations {
                             for c in vcs where !conversations.contains(where: { $0.id == c.id }) {
                                 conversations.append(c)
                             }
                         }
-                        vocabConversationIDs = Set(vs.conversationIDs ?? []).union((vs.conversations ?? []).map(\.id))
+                        vocabConversationIDs = Set(vs.conversationIDs ?? []).union((vs.conversations ?? []).map(\.id)).subtracting(homeIDs)
                         lastVocabSelected = vs.selected
                         loadedVocabSelected = vs.selected
                         loadedVocab = (vs.sessions ?? []).map { session -> SessionLayout in
@@ -807,6 +856,12 @@ final class Store: ObservableObject {
         }
         ensureLayout()
         refreshActivity()
+        recordSandboxChats()        // 載入時不會觸發 didSet；舊版開的沙盒聊天室也在這裡補記
+        if let why = sandboxRegister.problem {
+            if startupProblem == nil { startupTitle = L("沙盒名冊有問題") }
+            startupProblem = [startupProblem, why].compactMap { $0 }.joined(separator: "\n\n")
+            sandboxRegister.told = true
+        }
         // 有變動就（稍等一下合併成一次）存檔
         objectWillChange.sink { [weak self] _ in self?.scheduleSave() }.store(in: &bag)
         // Published 在 willSet 發送，排到下一輪再讀完整資料；切回首頁、切模式或首次加入專案都可補做遷移
@@ -826,7 +881,7 @@ final class Store: ObservableObject {
             _ = saveNow()
         }
         // 用備份還原的：馬上寫回 state.json，不要讓硬碟上一直是壞的那份
-        if startupTitle != nil { scheduleSave() }
+        if restoredFromBackup { scheduleSave() }
         readyForSelectionClear = true
     }
 
@@ -962,11 +1017,12 @@ final class Store: ObservableObject {
             projects: savedVocabProjects.isEmpty ? nil : savedVocabProjects,
             closedWindows: vocabClosedWindows.isEmpty ? nil : vocabClosedWindows
         )
+        latestVocabState = vocabState
         guard !protectOriginal else {
             // 保護模式：有改動要存的時候（不是只有啟動那一次）每 10 分鐘提醒一次「這次的改動不會存」，免得使用者忙了半天才發現
             if lastProtectedWarn.map({ Date().timeIntervalSince($0) > 600 }) ?? true {
-                lastProtectedWarn = Date()
-                onSaveProblem?(L("codenv 的設定檔 state.json 這次讀不懂，為了不蓋掉它，這次執行不會存檔。剛才的改動（聊天室、分組、版面）關掉 codenv 就沒了。請先處理設定檔（原檔另存了「讀不到」副本），再重開 codenv。"))
+                let shown = onSaveProblem?(L("codenv 的設定檔 state.json 這次讀不懂，為了不蓋掉它，這次執行不會存檔。剛才的改動（聊天室、分組、版面）關掉 codenv 就沒了。請先處理設定檔（原檔另存了「讀不到」副本），再重開 codenv。"))
+                if shown == true { lastProtectedWarn = Date() }      // 被別的視窗擋住：下次存檔再試
             }
             return false
         }
@@ -987,59 +1043,129 @@ final class Store: ObservableObject {
                 lastBackup = ok ? Date() : Date().addingTimeInterval(-3600 + 60)
             }
         }
-        // 暫存檔名帶程序編號：兩個 codenv 同時存檔不會互相蓋掉對方寫到一半的暫存檔
-        let tmp = url.appendingPathExtension("tmp-\(getpid())")
-        do {
-            try data.write(to: tmp)
-            Store.fsyncFile(tmp.path)      // 改名前先把暫存檔落盤，當機時不會留下改名成功但內容是空的檔
-            if FileManager.default.fileExists(atPath: url.path) { _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp) }
-            else { try FileManager.default.moveItem(at: tmp, to: url) }      // 第一次存、或檔案被刪了：沒有東西可以替換，直接放進去
-        } catch {
-            let ns = error as NSError
-            try? FileManager.default.removeItem(at: tmp)
-            EventLog.log("檔案", "state.json 存檔失敗（\(ns.domain) \(ns.code)）")
-            saveFailures += 1
-            // 只講一次（Astra 11/5：存檔失敗原本只記事件紀錄，使用者不知道改動沒存）；30 秒後自己再試，成功就恢復
-            if saveFailures == 1 { onSaveProblem?(L("codenv 的設定檔 state.json 存不進去（\(ns.localizedDescription)）。剛才的改動（聊天室、分組、版面）還沒存好，先不要關掉 codenv；它會每 30 秒自動再試，磁碟空間或權限恢復後就會存好。")) }
-            if !retryPending {
-                retryPending = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-                    guard let self else { return }
-                    self.retryPending = false
-                    if self.saveFailures > 0 { self.scheduleSave() }
-                }
-            }
-            return false
-        }
-        // 獨立原子寫入 vocab-state.json（受保護時跳過，保留原檔不動）
-        if !protectVocabOriginal && (hasVocabData || FileManager.default.fileExists(atPath: vocabURL.path)) {
-            guard let vocabData = try? JSONEncoder().encode(vocabState) else { return false }
-            let vtmp = vocabURL.appendingPathExtension("tmp-\(getpid())")
+        // 聊天室在兩個檔之間搬的時候，先寫新位置、確認了才從舊位置拿掉：中間失敗或當機寧可兩邊都有（讀的時候以 state.json 為準），不能兩邊都沒有。
+        // 單字區檔案受保護時跳過，保留原檔不動
+        let writesVocab = !protectVocabOriginal && (hasVocabData || FileManager.default.fileExists(atPath: vocabURL.path))
+        let entering = writesVocab && !vocabConvIDSet.isSubset(of: vocabIDsOnDisk)
+        // 同一次存檔裡要搬回首頁的：state.json 還沒寫好之前，單字區那份先留著它們
+        let leaving = legacyConversations.filter { vocabIDsOnDisk.contains($0.id) }
+        if entering {
+            var first = vocabState
+            first.conversations = savedVocabConversations + leaving
+            first.projects = savedVocabProjects + projects.filter { p in !vocabOnlyProjectIDs.contains(p.id) && leaving.contains { $0.projectID == p.id } }
             do {
-                try vocabData.write(to: vtmp)
-                Store.fsyncFile(vtmp.path)
-                if FileManager.default.fileExists(atPath: vocabURL.path) { _ = try FileManager.default.replaceItemAt(vocabURL, withItemAt: vtmp) }
-                else { try FileManager.default.moveItem(at: vtmp, to: vocabURL) }
-            } catch {
-                let ns = error as NSError
-                try? FileManager.default.removeItem(at: vtmp)
-                EventLog.log("檔案", "vocab-state.json 存檔失敗（\(ns.domain) \(ns.code)）")
-                saveFailures += 1
-                if saveFailures == 1 { onSaveProblem?(L("codenv 的單字區設定檔 vocab-state.json 存不進去（\(ns.localizedDescription)）。剛才的改動還沒存好，先不要關掉 codenv；它會每 30 秒自動再試，磁碟空間或權限恢復後就會存好。")) }
-                if !retryPending {
-                    retryPending = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-                        guard let self else { return }
-                        self.retryPending = false
-                        if self.saveFailures > 0 { self.scheduleSave() }
-                    }
-                }
-                return false
-            }
+                let bytes = try JSONEncoder().encode(first)
+                try replaceAtomically(vocabURL, with: bytes)
+                guard try Data(contentsOf: vocabURL) == bytes else { throw CocoaError(.fileWriteUnknown) }
+                vocabIDsOnDisk = vocabConvIDSet.union(leaving.map(\.id))
+            } catch { return vocabSaveFailed(error) }
+        }
+        do { try replaceAtomically(url, with: data) } catch {
+            let reason = (error as NSError).localizedDescription
+            return saveFailed("state.json", error, L("codenv 的設定檔 state.json 存不進去（\(reason)）。剛才的改動（聊天室、分組、版面）還沒存好，先不要關掉 codenv；它會每 30 秒自動再試，磁碟空間或權限恢復後就會存好。"))
+        }
+        if writesVocab, !entering || !leaving.isEmpty {
+            do {
+                try replaceAtomically(vocabURL, with: JSONEncoder().encode(vocabState))
+                vocabIDsOnDisk = vocabConvIDSet
+            } catch { return vocabSaveFailed(error) }
         }
         if saveFailures > 0 { EventLog.log("檔案", "state.json 存檔恢復（之前連續失敗 \(saveFailures) 次）") }
         saveFailures = 0
+        // 單字區受保護時不寫那個檔：有新的單字聊天室兩個檔都沒有，不能回報存好了（重試也沒用，所以不排重試）。
+        // 原本就在檔裡的只是改動沒存，不擋首頁的存檔；結束前 unsavedAfterRetry 會列出來
+        if protectVocabOriginal, !vocabConvIDSet.isSubset(of: vocabIDsOnDisk) {
+            if !saveProblemShown {
+                EventLog.log("檔案", "單字區受保護，有新的單字聊天室沒有存檔")
+                saveProblemShown = onSaveProblem?(vocabSaveProtectionMessage ?? L("單字區處於寫入保護，暫時無法同步。")) ?? false
+            }
+            return false
+        }
+        saveProblemShown = false
         return true
+    }
+
+    /// 先寫暫存檔並落盤（當機時不會留下改名成功但內容是空的檔）再換上去。
+    /// 暫存檔名帶程序編號：兩個 codenv 同時存檔不會互相蓋掉對方寫到一半的暫存檔
+    private func replaceAtomically(_ target: URL, with data: Data) throws {
+        let tmp = target.appendingPathExtension("tmp-\(getpid())")
+        do {
+            try data.write(to: tmp)
+            Store.fsyncFile(tmp.path)
+            if FileManager.default.fileExists(atPath: target.path) { _ = try FileManager.default.replaceItemAt(target, withItemAt: tmp) }
+            else { try FileManager.default.moveItem(at: tmp, to: target) }      // 第一次存、或檔案被刪了：沒有東西可以替換，直接放進去
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+            throw error
+        }
+    }
+
+    private func vocabSaveFailed(_ error: Error) -> Bool {
+        let reason = (error as NSError).localizedDescription
+        return saveFailed("vocab-state.json", error, L("codenv 的單字區設定檔 vocab-state.json 存不進去（\(reason)）。剛才的改動還沒存好，先不要關掉 codenv；它會每 30 秒自動再試，磁碟空間或權限恢復後就會存好。"))
+    }
+
+    /// 存檔失敗：記事件、跟使用者講一次（Astra 11/5：原本只記事件紀錄，使用者不知道改動沒存）、30 秒後自己再試，成功就恢復。一律回 false
+    private func saveFailed(_ file: String, _ error: Error, _ message: String) -> Bool {
+        let ns = error as NSError
+        EventLog.log("檔案", "\(file) 存檔失敗（\(ns.domain) \(ns.code)）")
+        saveFailures += 1
+        if !saveProblemShown { saveProblemShown = onSaveProblem?(message) ?? false }
+        if !retryPending {
+            retryPending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                guard let self else { return }
+                self.retryPending = false
+                if self.saveFailures > 0 { self.scheduleSave() }
+            }
+        }
+        return false
+    }
+
+    /// 再存一次；還是失敗就跟磁碟上那份比，列出現在結束會不見的東西（空的＝存好了）。
+    /// state＝因為 state.json 存不進去；vocab＝單字區設定檔受保護、這次本來就不寫的。
+    /// 比整份會存檔的內容，不逐欄列舉：以後多了欄位也比得到。只是打開看過（最後打開時間、停在哪一格）不算
+    func unsavedAfterRetry() -> (state: [String], vocab: [String]) {
+        // 呼叫端自己會跳結束前的視窗：這次失敗不再疊一張「設定還沒存好」
+        let notify = onSaveProblem
+        onSaveProblem = nil
+        defer { onSaveProblem = notify }
+        let saved = saveNow()
+        // 單字區受保護時，首頁存好了、單字區的改動還是沒寫
+        if saved && !protectVocabOriginal { return ([], []) }
+        let stateSaved = saved || (protectVocabOriginal && saveFailures == 0)
+        if !saved { saveProblemShown = true }
+        let disk = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(State.self, from: $0) }
+        let vocabDisk = (try? Data(contentsOf: vocabURL)).flatMap { try? JSONDecoder().decode(VocabState.self, from: $0) }
+        let onDisk = Dictionary(((disk?.conversations ?? []) + (vocabDisk?.conversations ?? [])).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        func changes(_ chats: [Conversation]) -> [String] {
+            let new = chats.filter { onDisk[$0.id] == nil }.map(\.title)
+            let changed = chats.filter { c in
+                guard var s = onDisk[c.id] else { return false }
+                s.lastOpened = c.lastOpened
+                return s != c
+            }.map(\.title)
+            var lost: [String] = []
+            if !new.isEmpty { lost.append(L("新開的 \(new.count) 間聊天室：\(Self.titleList(new))")) }
+            if !changed.isEmpty { lost.append(L("\(changed.count) 間聊天室的改動（名稱、說明、分組、權限或其他設定）：\(Self.titleList(changed))")) }
+            return lost
+        }
+        let chats = conversations.filter { !$0.isGadget }
+        func isProtected(_ c: Conversation) -> Bool { protectVocabOriginal && wantsVocab(c) }
+        let state = stateSaved ? [] : changes(chats.filter { !isProtected($0) }) + [L("最近調整的分組、版面和視窗位置")]
+        var vocab = changes(chats.filter(isProtected))
+        if protectVocabOriginal, let now = latestVocabState, let vocabDisk, !now.sameLayout(as: vocabDisk) { vocab.append(L("單字區的分組和版面")) }
+        return (state, vocab)
+    }
+
+    /// 結束前的視窗沒有人看到（逾時收掉）：下次存檔失敗再提醒一次
+    func remindSaveProblemAgain() {
+        saveProblemShown = false
+        lastProtectedWarn = nil
+    }
+
+    static func titleList(_ titles: [String]) -> String {
+        titles.prefix(5).map { "「\($0)」" }.joined() + (titles.count > 5 ? L("等 \(titles.count) 間") : "")
     }
 
     // MARK: 專案

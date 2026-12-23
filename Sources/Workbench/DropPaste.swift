@@ -8,8 +8,9 @@ extension TerminalPane {
         [.fileURL, .png, .tiff] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
 
     /// 拖進來的圖片存在這裡（App 每次啟動清一次）
+    static var dropFolderPath: URL { FileManager.default.temporaryDirectory.appendingPathComponent("AI 工作台拖放", isDirectory: true) }      // 只算位置，不建立
     static let dropFolder: URL = {
-        let u = FileManager.default.temporaryDirectory.appendingPathComponent("AI 工作台拖放", isDirectory: true)
+        let u = dropFolderPath
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         return u
     }()

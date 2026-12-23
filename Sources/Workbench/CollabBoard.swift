@@ -822,22 +822,92 @@ final class CollabBoardModel: ObservableObject {
         return st
     }
 
-    /// 覆蓋 collab.json 前依「元素變少不換 .bak」規則輪替備份，並以安全原子寫入更新（edit() 與 addUnattendedDecisionProposal 共用）。
-    private static func rotateBackupIfNotShrunk(prevBytes: Data, prevObject: [String: Any], for collabFile: URL) throws {
-        let bakURL = collabFile.appendingPathExtension("bak")
-        let oldCount = elementCount(prevObject)
-        switch UnattendedModeStore.safeReadRegularFile(bakURL) {
-        case .notFound:
-            break
-        case .data(let bakData):
-            if let bakObj = (try? JSONSerialization.jsonObject(with: bakData)) as? [String: Any],
-               oldCount < elementCount(bakObj) {
-                return
-            }
-        case .failed:
-            return
+    /// 看板裡讀得出來的元素幾個（目標底下的步驟也算）、讀不出來的是哪些（有 id 記 id：內容一直變也還是同一筆；沒有的記整份內容）。標準就是畫面讀看板的標準（loadCollabSnapshot）：
+    /// 空值、缺必要欄位的在畫面上本來就不見了，不能算成「還在」。codenv-todo 的 _board_health 要跟這裡一致
+    static func boardHealth(_ o: [String: Any]) -> (valid: Int, bad: [Data]) {
+        var valid = 0, bad: [Data] = []
+        func broken(_ key: String, _ value: Any) {
+            let id = (value as? [String: Any])?["id"]
+            let identity: Any = id is String || id is NSNumber ? ["id": id] : ["content": value]
+            bad.append((try? JSONSerialization.data(withJSONObject: [key: identity], options: .sortedKeys)) ?? Data(key.utf8))
         }
-        try UnattendedModeStore.atomicWriteBytes(prevBytes, to: bakURL, tmpPrefix: "collab-bak")
+        let decoder = JSONDecoder()
+        func decode<T: Decodable>(_ item: Any, as: T.Type) -> T? {
+            guard JSONSerialization.isValidJSONObject(item), let data = try? JSONSerialization.data(withJSONObject: item) else { return nil }
+            return try? decoder.decode(T.self, from: data)
+        }
+        for (key, value) in o {
+            guard let list = value as? [Any] else {
+                if ["items", "goals", "findings"].contains(key), !(value is NSNull) { broken(key, value) }
+                continue
+            }
+            for item in list {
+                switch key {
+                case "items": if decode(item, as: CollabTodo.self) != nil { valid += 1 } else { broken(key, item) }
+                case "goals": if let g = decode(item, as: CollabGoal.self) { valid += 1 + g.steps.count } else { broken(key, item) }
+                case "findings":
+                    let f = item as? [String: Any]
+                    if f?["id"] is String, f?["text"] is String { valid += 1 } else { broken(key, item) }
+                default: valid += 1
+                }
+            }
+        }
+        return (valid, bad)
+    }
+
+    /// 改寫看板前，現在這份能不能換掉 .bak（backup＝nil：沒有備份或備份內容壞了）。
+    /// 讀得出來的元素比備份少就不換；一樣多但壞掉的比較多也不換。因為有壞掉的元素而沒換時留紀錄
+    static func shouldRotateBackup(current: [String: Any], backup: [String: Any]?) -> Bool {
+        guard let backup else { return true }
+        let now = boardHealth(current), saved = boardHealth(backup)
+        if now.valid > saved.valid || (now.valid == saved.valid && now.bad.count <= saved.bad.count) { return true }
+        if !now.bad.isEmpty {
+            EventLog.log("看板", "collab.json 有 \(now.bad.count) 筆壞掉（讀得出 \(now.valid) 筆，備份有 \(saved.valid) 筆），保留原本的備份 collab.json.bak")
+        }
+        return false
+    }
+
+    /// 換 .bak 之前叫這個，回傳可不可以換。備份在這裡用安全讀取拿（不跟符號連結、只認一般檔案），讀不到就不換。App 內的寫入路共用，codenv-todo 的 _collab_backup_should_rotate 要跟這裡一致。
+    /// 看板有「備份裡還好好的、現在壞掉」的元素時，換掉就救不回來了：先把那份備份另存成 collab.json.bak-complete-<時間>，存不成就不換。
+    /// 同一筆壞的跟著進了 .bak 之後不會再存，所以每次出事只多一份；不會自動清
+    static func prepareBackupRotation(current: [String: Any], for collabFile: URL) -> Bool {
+        let backupBytes: Data
+        switch UnattendedModeStore.safeReadRegularFile(collabFile.appendingPathExtension("bak")) {
+        case .notFound: return true
+        case .failed: return false
+        case .data(let bytes): backupBytes = bytes
+        }
+        guard let backup = (try? JSONSerialization.jsonObject(with: backupBytes)) as? [String: Any] else { return true }
+        guard shouldRotateBackup(current: current, backup: backup) else { return false }
+        var known = boardHealth(backup).bad
+        let newlyBroken = boardHealth(current).bad.filter { item in
+            guard let i = known.firstIndex(of: item) else { return true }
+            known.remove(at: i)
+            return false
+        }
+        guard !newlyBroken.isEmpty else { return true }
+        let folder = collabFile.deletingLastPathComponent(), prefix = collabFile.lastPathComponent + ".bak-complete-"
+        // 上次存了但 .bak 沒換成功：同一份不重複存。連結不算副本：指回 .bak 的話，換掉 .bak 它就跟著變壞版
+        let kept = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter { $0.lastPathComponent.hasPrefix(prefix) }
+        let alreadyKept = kept.contains { file in
+            if case .data(let bytes) = UnattendedModeStore.safeReadRegularFile(file) { return bytes == backupBytes }
+            return false
+        }
+        if alreadyKept { return true }
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyyMMdd-HHmmss"
+        let copy = folder.appendingPathComponent(prefix + f.string(from: Date()) + "-" + UUID().uuidString.prefix(4).lowercased())
+        do { try UnattendedModeStore.atomicWriteBytes(backupBytes, to: copy, tmpPrefix: "collab-complete") } catch {
+            EventLog.log("看板", "collab.json 有 \(newlyBroken.count) 筆新壞掉，完整備份另存失敗，這次不更新 collab.json.bak")
+            return false
+        }
+        EventLog.log("看板", "collab.json 有 \(newlyBroken.count) 筆新壞掉，更新備份前已把完整的那份另存為 \(copy.lastPathComponent)")
+        return true
+    }
+
+    /// 覆蓋 collab.json 前依 prepareBackupRotation 輪替備份，並以安全原子寫入更新（edit() 與 addUnattendedDecisionProposal 共用）。
+    private static func rotateBackupIfNotShrunk(prevBytes: Data, prevObject: [String: Any], for collabFile: URL) throws {
+        guard prepareBackupRotation(current: prevObject, for: collabFile) else { return }
+        try UnattendedModeStore.atomicWriteBytes(prevBytes, to: collabFile.appendingPathExtension("bak"), tmpPrefix: "collab-bak")
     }
 
     /// 改 collab.json：驗證路徑隔離／防符號連結與 FIFO、帶逾時拿鎖、讀最新的、fn 改（回傳 false＝不寫）、輪替 .bak 並原子寫回。跟 codenv-todo 用同一個 .lock，兩邊同時寫不會互蓋
@@ -963,7 +1033,7 @@ final class CollabBoardModel: ObservableObject {
         }
     }
 
-    /// 看板檔裡的元素總數（頂層每個陣列的長度，加上每個目標底下的步驟數）：.bak 輪替用，變少就不換
+    /// 看板檔裡的元素總數（頂層每個陣列的長度，加上每個目標底下的步驟數）：沙盒看板檢查用；.bak 輪替看 boardHealth
     static func elementCount(_ o: [String: Any]) -> Int {
         var n = 0
         for (_, v) in o {
@@ -1005,7 +1075,7 @@ final class CollabBoardModel: ObservableObject {
     func addGoal(title: String, done: String, steps: String) {
         let now = Self.formatISO()
         var g: [String: Any] = ["id": Self.newID(), "title": title, "status": "active", "at": now, "by": Self.user,
-                                "steps": steps.split(separator: "\n").compactMap { Self.parseStep(String($0)) }]
+                                "steps": steps.textLines(omittingEmpty: true).compactMap { Self.parseStep(String($0)) }]
         if !done.isEmpty { g["done"] = done }
         edit { o in
             // goals 裡混了不是字典的元素也照原樣留著（轉型失敗就當空會把整串蓋掉）；goals 根本不是陣列就不寫
@@ -1187,7 +1257,7 @@ final class CollabBoardModel: ObservableObject {
     }
 
     private func clip(_ t: String, _ n: Int = 40) -> String {
-        let one = t.split(separator: "\n").first.map(String.init) ?? t
+        let one = t.textLines(omittingEmpty: true).first.map(String.init) ?? t
         return one.count > n ? String(one.prefix(n)) + "…" : one
     }
 
@@ -1303,7 +1373,7 @@ final class CollabBoardModel: ObservableObject {
             return true
         }
         if let by = g.by, let conv = convByName[by] {
-            let t = st.text.split(separator: "\n").first.map(String.init) ?? st.text
+            let t = st.text.textLines(omittingEmpty: true).first.map(String.init) ?? st.text
             Self.queueNotice(conv: conv, text: "〔codenv 看板〕使用者終止了 \(st.id)「\(t.count > 30 ? String(t.prefix(30)) + "…" : t)」（目標「\(g.title)」）：agy 正在被停掉（幾秒內），已輸出的內容用 codenv-todo result \(st.id) 讀；要重做請用「退回」。")
         }
     }
@@ -1729,7 +1799,7 @@ final class CollabBoardModel: ObservableObject {
         try? JSONEncoder().encode(Array(seen).sorted()).write(to: file, options: .atomic)
         for st in fresh {
             let who = Self.manualTarget[st.owner ?? ""].flatMap { Self.agyNick[$0] } ?? "agy"
-            let t = st.text.split(separator: "\n").first.map(String.init) ?? st.text
+            let t = st.text.textLines(omittingEmpty: true).first.map(String.init) ?? st.text
             let p = Process()
             p.executableURL = URL(fileURLWithPath: tool)
             p.arguments = ["-n", "「\(t.count > 14 ? String(t.prefix(14)) + "…" : t)」等你貼給 \(who)"]   // 不倒數、馬上返回、不移動桌寵

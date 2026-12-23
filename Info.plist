@@ -21,9 +21,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>00.10.07</string>
+	<string>00.10.16</string>
 	<key>CFBundleVersion</key>
-	<string>00.10.07</string>
+	<string>00.10.16</string>
 	<key>CodenvAgyDefault</key>
 	<true/>
 	<key>CodenvAutoApprove</key>
@@ -40,6 +40,8 @@
 	<string>olilllioli287/codenv</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>你在 codenv 裡執行的指令（包括 AI 代你執行的）想要操作其他 App。如果不是你要做的，請按「不允許」。 A command run in codenv (including one run by AI for you) wants to control another app. If you didn’t expect this, choose “Don’t Allow.”</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSSupportsAutomaticTermination</key>

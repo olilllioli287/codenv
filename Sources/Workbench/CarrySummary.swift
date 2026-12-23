@@ -80,6 +80,7 @@ extension ModelCarry {
                         || line.contains("\"partial\"") || line.contains("\"is_error\"") || line.contains("\"isApiErrorMessage\""),
                       let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                       let type = o["type"] as? String, o["isReplay"] as? Bool != true,
+                      o[CodexBridge.cancelledKey] as? Bool != true,
                       o["isCompactSummary"] as? Bool != true else { continue }
                 if o["subtype"] as? String == "permission_denied", let id = o["tool_use_id"] as? String {
                     edits.removeAll { $0.id == id }

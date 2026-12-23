@@ -12,6 +12,7 @@ import PDFKit
 final class AgyBridge {
     /// 內建 fallback 清單（無法執行 agy 或尚無快取時的最後防線）
     static let builtinModels: [(id: String, name: String)] = [
+        ("gemini-4-neon-high", "Gemini 4 Neon"),
         ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen"),
         ("gemini-4-carbon-high", "Gemini 4 Carbon"),
         ("claude-opus-5-5-high", "Claude Opus 5.5"),
@@ -309,7 +310,7 @@ final class AgyBridge {
     let transcriptURL: URL
     /// 送進去還沒被讀的訊息（agy 照順序一則一則讀，讀到就回送一份給畫面，跟 --replay-user-messages 一樣）。
     /// 讀到才寫進紀錄：回覆途中送的那則會排隊，太早記會排在上一輪的回答前面，重開時順序錯亂
-    private struct QueuedUser { let uuid: String?; let msg: [String: Any]; let retryKey: String; let isRetry: Bool }
+    private struct QueuedUser { let uuid: String?; let msg: [String: Any]; let retryKey: String; let isRetry: Bool; var carriesCancelNote = false }
     private var waiting: [QueuedUser] = []
     private var texts: [Int: String] = [:]        // step → 目前累積的文字
     private var before: [Int: String] = [:]       // 改檔前的內容（畫差異用）
@@ -325,6 +326,11 @@ final class AgyBridge {
     /// 只有退出時 waiting.count 未增加（<= 此值）才抑制第二個失敗 result，避免新排入的訊息漏報。
     private var errorReportedWaitingCount = 0
     private var toolIDs: [String: String] = [:]   // 這一輪：agy 的工具名稱 → 最後一張卡片的 id（被拒時標回去）
+    private var toolStarted = false               // 這一輪有工具開始執行過（ACTIVE 就算）：斷線時不能自動重送
+    /// 最後一次有動靜的時間（開機秒數，不含睡眠）：收到 agy 任何輸出，或剛寫進一則（閒置的時間不算在新的一輪裡）；工具跑著的時候本來就可能很久沒輸出
+    private(set) var lastEventAt = ProcessInfo.processInfo.systemUptime
+    var toolRunning: Bool { !runningTools.isEmpty }
+    private var runningTools: Set<Int> = []       // 正在跑的工具的步驟編號：可能同時跑幾個，全部結束才算沒有
     private var deniedIDs: Set<String> = []
     private(set) var requiresRestart = false
     private let model: String
@@ -332,8 +338,29 @@ final class AgyBridge {
     private var retryAttempts: [String: Int] = [:] // 同時排隊時，各訊息分開計次
     private var retryRequest: (key: String, event: [String: Any], attempt: Int, delay: TimeInterval)?
     private(set) var retryAwaitingSend = false
-    /// 上一個 agy 被 ⌃ C／停止 關掉時正在做的那幾則：下一則送出時附一句請它忽略（agy 用 --conversation 接回，取消的那則還在它的歷史裡）
-    var cancelled: [String] = []
+    /// 上一個 agy 被 ⌃ C／停止 關掉時正在做的那幾則：下一則送出時附一句請它忽略（agy 用 --conversation 接回，取消的那則還在它的歷史裡）。
+    /// nil＝agy 還沒讀到就取消的：只說有一則取消了，不附原文（它本來沒看過，附了反而把使用者撤回的內容送出去）。
+    /// 帶著附註的那則被 agy 讀到才清掉；還沒讀到就又被關掉，由 ChatSession 收回去交給下一個 agy
+    var cancelled: [String?] = []
+    private static let cancelledLimit = 5
+    /// 收回、累積的取消紀錄整理一次：同一則只留最近的，附原文的最多 5 則（各自再截到 200 字），附註才不會越來越長
+    static func mergedCancelled(_ list: [String?]) -> [String?] {
+        var out: [String?] = []
+        for item in list.reversed() where !out.contains(item) && (item == nil || out.compactMap({ $0 }).count < cancelledLimit) {
+            out.insert(item, at: 0)
+        }
+        return out
+    }
+    /// 取消紀錄 → 附註裡的那幾句（讀到、做到一半的附原文；沒讀到的不附）
+    private var cancelledNote: String {
+        let read = cancelled.compactMap { $0 }
+        let quoted = read.map { "「" + ($0.count > 200 ? String($0.prefix(200)) + "…" : $0) + "」" }.joined(separator: "、")
+        var note = ""
+        if !read.isEmpty { note += "使用者剛才按了停止，取消了 \(quoted) 這則訊息。那則不用回答、不要接著做，也不要把它的內容當成這次問題的一部分。" }
+        if read.count >= Self.cancelledLimit { note += "更早被取消的也一樣不用處理。" }
+        if cancelled.contains(nil) { note += "上一則已被使用者取消，不用處理。" }
+        return note
+    }
     var steered = false
 
     func recordStop() {
@@ -364,6 +391,11 @@ final class AgyBridge {
     /// 程序在收到本輪完成事件前結束時，轉成聊天裡看得到的失敗結果。
     var hasIncompleteTurn: Bool { current != nil || !waiting.isEmpty }
 
+    /// 可以把下一則寫進管線了：agy 照順序讀管線，寫進去就收不回來，所以這輪做完才寫下一則
+    var canAcceptNext: Bool {
+        !requiresRestart && !retryAwaitingSend && current == nil && (waiting.isEmpty || errorResultEmittedForTurn)
+    }
+
     private func clearAfterExitOrProtocolFailure() {
         errorResultEmittedForTurn = false
         errorReportedWaitingCount = 0
@@ -372,7 +404,7 @@ final class AgyBridge {
         retryAwaitingSend = false
         current = nil
         waiting.removeAll()
-        texts.removeAll(); before.removeAll(); toolIDs.removeAll(); deniedIDs.removeAll()
+        texts.removeAll(); before.removeAll(); toolIDs.removeAll(); deniedIDs.removeAll(); toolStarted = false; runningTools.removeAll()
     }
 
     func processExitFailure(code: Int32, stderr: String) -> [String: Any]? {
@@ -416,32 +448,35 @@ final class AgyBridge {
         let uuid = (obj["uuid"] as? String)?.lowercased()
         let retryKey = (obj["retryKey"] as? String) ?? uuid ?? UUID().uuidString
         waiting.append(QueuedUser(uuid: uuid, msg: msg, retryKey: retryKey, isRetry: isRetry))
+        lastEventAt = ProcessInfo.processInfo.systemUptime
         testSnapshot(isRetry ? "retry_queued" : "queued", extras: ["uuid": uuid ?? "", "text": (msg["content"] as? String) ?? ""])
         var send = msg
         if let blocks = msg["content"] as? [[String: Any]] { send["content"] = blocks.map(Self.textOnly) }
         // /compact 要在開頭 agy 才認得：附註留到下一則一般訊息再附
         let isCompact = text == "/compact" || text.hasPrefix("/compact ")
-        if !isRetry, steered, !isCompact {
+        if !isRetry, !isCompact {
+            var note = ""
+            if !cancelled.isEmpty, !waiting.contains(where: { $0.carriesCancelNote }) {      // 附註跟著的那則還在路上就不重複附
+                waiting[waiting.count - 1].carriesCancelNote = true
+                note = "（codenv 自動附註，不是使用者打的：\(cancelledNote)\(steered ? "這則是插話，請先處理這則。" : "")下面才是使用者這次的訊息。）\n\n"
+            } else if steered {
+                note = "（剛才那輪被插話打斷，先看這則再接著做。）\n\n"
+            }
             steered = false
-            let note = "（剛才那輪被插話打斷，先看這則再接著做。）\n\n"
-            if let t = send["content"] as? String { send["content"] = note + t }
-            else { send["content"] = [["type": "text", "text": note]] + (send["content"] as? [[String: Any]] ?? []) }
-        } else if !isRetry, !cancelled.isEmpty, !isCompact {
-            let quoted = cancelled.map { "「" + ($0.count > 200 ? String($0.prefix(200)) + "…" : $0) + "」" }.joined(separator: "、")
-            let note = "（codenv 自動附註，不是使用者打的：使用者剛才按了停止，取消了 \(quoted) 這則訊息。那則不用回答，也不要把它的內容當成這次問題的一部分。下面才是使用者這次的訊息。）\n\n"
-            cancelled = []
-            if let t = send["content"] as? String { send["content"] = note + t }
-            else { send["content"] = [["type": "text", "text": note]] + (send["content"] as? [[String: Any]] ?? []) }
+            if !note.isEmpty {
+                if let t = send["content"] as? String { send["content"] = note + t }
+                else { send["content"] = [["type": "text", "text": note]] + (send["content"] as? [[String: Any]] ?? []) }
+            }
         }
         return ["event": "user", "message": send]
     }
 
-    /// 被 ⌃ C／停止 中斷時正在做的那則（沒有就是還在排隊、agy 還沒讀的第一則）的文字
-    func interruptedText() -> String? {
-        guard let m = current?.msg ?? waiting.first?.msg else { return nil }
-        if let t = m["content"] as? String { return t }
+    /// 被 ⌃ C／停止 中斷的那則，記給下一個 agy（cancelled）：做到一半的給文字；寫進管線但還沒回報讀到的給 nil；都沒有就是空的
+    func interrupted() -> [String?] {
+        guard let m = current?.msg else { return waiting.isEmpty ? [] : [nil] }
+        if let t = m["content"] as? String { return [t] }
         let t = (m["content"] as? [[String: Any]] ?? []).compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: "\n")
-        return t.isEmpty ? "（一張圖片）" : t
+        return [t.isEmpty ? "（一張圖片）" : t]
     }
 
     /// agy 的串流輸入只收文字區塊（送圖片會整輪報錯）：圖片存成檔，換成一句話請它用 read_file 打開（實測看得到圖）
@@ -461,6 +496,7 @@ final class AgyBridge {
 
     /// agy 的一行事件 → 給畫面的（Claude 格式）
     func incoming(_ o: [String: Any]) -> [[String: Any]] {
+        lastEventAt = ProcessInfo.processInfo.systemUptime
         switch (o["event"] as? String) ?? (o["type"] as? String) {
         case "init":
             if let c = o["conversation_id"] as? String { Self.setConversation(c, for: session) }
@@ -475,9 +511,9 @@ final class AgyBridge {
             errorReportedWaitingCount = 0
             let r = o["result"] as? [String: Any] ?? [:]
             let ok = r["status"] as? String == "SUCCESS"
-            let error = (r["error"] as? String) ?? L("Gemini 回報錯誤")
-            // Agy may already have run external tools before returning an error; do not replay a message with tool side effects.
-            if !ok, toolIDs.isEmpty, let current, let plan = RetryPolicy.plan(error: error, completedRetries: retryAttempts[current.retryKey, default: 0]) {
+            let error = (r["error"] as? String) ?? L("agy 回報錯誤")
+            // 工具一開始跑就可能有副作用（git push、搬檔）；toolIDs 要等 DONE 才有，不能拿來判斷
+            if !ok, !toolStarted, let current, let plan = RetryPolicy.plan(error: error, completedRetries: retryAttempts[current.retryKey, default: 0]) {
                 retryAttempts[current.retryKey] = plan.attempt
                 // 重送已在 UI 顯示過的同一則訊息；agy 的 user_input 回應不會再次建立泡泡或改變 transcript 順序。
                 var retryEvent: [String: Any] = ["type": "user", "agyRetry": true, "retryKey": current.retryKey, "message": current.msg]
@@ -485,21 +521,26 @@ final class AgyBridge {
                 retryRequest = (current.retryKey, retryEvent, plan.attempt, plan.delay)
                 retryAwaitingSend = true
                 testSnapshot("retry_waiting", extras: ["attempt": plan.attempt, "delay": plan.delay, "text": (current.msg["content"] as? String) ?? ""])
-                texts.removeAll(); before.removeAll(); toolIDs.removeAll(); deniedIDs.removeAll()
+                texts.removeAll(); before.removeAll(); toolIDs.removeAll(); deniedIDs.removeAll(); toolStarted = false; runningTools.removeAll()
                 return [RetryPolicy.event(attempt: plan.attempt, delay: plan.delay)]
             }
             if let current { retryAttempts.removeValue(forKey: current.retryKey) }
             current = nil
             var out: [String: Any] = ["type": "result", "subtype": ok ? "success" : "error_during_execution", "is_error": !ok,
                                       "duration_ms": Int(Date().timeIntervalSince(started) * 1000)]   // agy 自己算的會把排隊等待也算進去
-            if !ok { out["result"] = L("Gemini：") + error }
+            if !ok {
+                out["result"] = L("agy：") + error
+                if toolStarted, RetryPolicy.isTransient(error) {
+                    out["result"] = L("agy：") + error + L("（這輪已經開始執行工具，沒有自動重送。請先看上面做到哪裡，再決定要不要重送。）")
+                }
+            }
             // 有時候被拒的工具步驟照樣回「完成」，只在結果裡列出被拒的動作：卡片標回「沒有權限」
             var notes: [[String: Any]] = []
             for a in (r["denied_actions"] as? [[String: Any]] ?? []).compactMap({ $0["action"] as? String }) {
                 guard let id = toolIDs[a] ?? toolIDs[a == "command" ? "run_command" : a], !deniedIDs.contains(id) else { continue }
                 notes += denied(id, a)
             }
-            texts.removeAll(); before.removeAll(); toolIDs.removeAll(); deniedIDs.removeAll()
+            texts.removeAll(); before.removeAll(); toolIDs.removeAll(); deniedIDs.removeAll(); toolStarted = false; runningTools.removeAll()
             if !ok { record(out) }
             testSnapshot(ok ? "turn_success" : "turn_error", extras: ["message": error])
             return notes + [out]
@@ -510,9 +551,11 @@ final class AgyBridge {
             requiresRestart = fatal
             current = nil
             if fatal { waiting.removeAll() }
+            // 還沒讀到就出錯：分不出之後會不會讀，附註當成還沒交代，下一則再帶一次（寧可多講一次，不要漏講）
+            for i in waiting.indices { waiting[i].carriesCancelNote = false }
             errorResultEmittedForTurn = !fatal
             errorReportedWaitingCount = fatal ? 0 : waiting.count
-            texts.removeAll(); before.removeAll(); toolIDs.removeAll(); deniedIDs.removeAll()
+            texts.removeAll(); before.removeAll(); toolIDs.removeAll(); deniedIDs.removeAll(); toolStarted = false; runningTools.removeAll()
             let result: [String: Any] = ["type": "result", "subtype": "error_during_execution", "is_error": true,
                                          "result": L("agy 錯誤：") + raw]
             record(result)
@@ -543,11 +586,14 @@ final class AgyBridge {
             guard state == "DONE", !waiting.isEmpty else { return [] }
             started = Date()
             let w = waiting.removeFirst()
+            if w.carriesCancelNote { cancelled = [] }      // 附註交代到了，之後不再提
             lastStreamError = nil
             errorResultEmittedForTurn = false
             errorReportedWaitingCount = 0
             if !w.isRetry {
-                record(["type": "user", "message": w.msg])
+                var row: [String: Any] = ["type": "user", "message": w.msg]
+                if let u = w.uuid { row["uuid"] = u }
+                record(row)
                 retryAttempts[w.retryKey] = 0
             }
             current = w
@@ -595,6 +641,8 @@ final class AgyBridge {
             record(b)
             return [b]
         case "tool":
+            toolStarted = true
+            if state == "ACTIVE" { runningTools.insert(idx) } else { runningTools.remove(idx) }
             let info = s["tool_info"] as? [String: Any] ?? [:]
             let raw = info["name"] as? String ?? s["tool_name"] as? String ?? "tool"
             let params = info["parameters"] as? [String: Any] ?? [:]

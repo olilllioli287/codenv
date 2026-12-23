@@ -287,7 +287,7 @@ final class BrowserPane: NSView, ConversationPane, WKNavigationDelegate, WKUIDel
             switch r {
             case .success(let o):
                 NSWorkspace.shared.activateFileViewerSelecting([o.folder])
-                guard !o.failed.isEmpty || o.emptyUsers > 0, let w = self.window else { return }
+                guard o.incomplete || !o.failed.isEmpty || o.emptyUsers > 0, let w = self.window else { return }
                 let a = NSAlert()
                 if o.emptyUsers > 0 {
                     a.messageText = L("匯出完成，但有 \(o.emptyUsers) 輪你的訊息沒抓到")
@@ -296,6 +296,12 @@ final class BrowserPane: NSView, ConversationPane, WKNavigationDelegate, WKUIDel
                 } else {
                     a.messageText = L("匯出完成，但有 \(o.failed.count) 張圖沒抓到")
                     a.informativeText = L("對話文字和其他圖片都存好了；沒抓到的圖在 chat.md 裡保留原網址（網址可能過一陣子就失效）。")
+                }
+                if o.incomplete {
+                    // 最要緊的放最前面：使用者可能拿它當備份、接著刪掉網頁上的對話
+                    let others = o.failed.isEmpty && o.emptyUsers == 0 ? "" : "\n\n" + a.messageText + "\n" + a.informativeText
+                    a.messageText = L("匯出的對話可能不完整")
+                    a.informativeText = L("匯出了 \(o.turns) 輪。刪掉網頁上的對話之前請先核對：") + "\n" + o.gaps.joined(separator: "\n") + others
                 }
                 a.beginSheetModal(for: w, completionHandler: nil)
             case .failure(let e):

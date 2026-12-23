@@ -631,7 +631,7 @@ final class HeldPeerMessageAndDefaultPermTests: XCTestCase {
                 creatorMode: "plan"
             )
             XCTAssertEqual(r.mode, "plan")
-            XCTAssertEqual(r.source, "預設（跟一般新聊天室）（不超過建立者上限）")
+            XCTAssertEqual(r.source, (nonClaude == .copilot ? "預設（跟「Claude 動檔案、跑指令前」）" : "預設（跟一般新聊天室）") + "（不超過建立者上限）")
         }
     }
 

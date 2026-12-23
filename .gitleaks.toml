@@ -1,10 +1,9 @@
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Known non-secret fixtures and generated or vendored assets"
 paths = [
-  '''scripts/exam/.*''',
   '''scripts/test-precommit\.sh''',
   '''scripts/exam/fixtures/fake-secrets\.txt''',
   '''Resources/codelab/monaco/.*''',
@@ -17,4 +16,21 @@ paths = [
 # 額度視窗的名稱（不是金鑰）：gitleaks 的 generic-api-key 規則會誤判「…Key = "…"」
 regexes = [
   '''agy\.3p-weekly\.v1''',
+]
+
+# scripts/exam 的測試探針刻意放的假金鑰：整個值完全相符才放過，一個值一行，新增假值時加在這裡。
+# 不要寫 paths：gitleaks 的全域允許清單只要路徑相符就整個檔跳過（condition = "AND" 也一樣，8.30.1 實測），
+# 真的金鑰貼進同一個檔就掃不到了。
+[[allowlists]]
+description = "Exact fake values used by exam probes"
+regexTarget = "secret"
+regexes = [
+  '''^eyJhbGciOiJIUzI1NiJ9\.eyJleGFtIjoiZmFrZSJ9\.ExamFakeSigE+$''',
+  '''^mySecretPass123$''',
+  '''^nvapi-1234567890abcdefghijklmnopqrst$''',
+  '''^nvapi-C150SECRET$''',
+  '''^Abc123SecretXYZ(?:\\n)?$''',
+  '''^AKIAIOSFODNN7UNWRITE$''',
+  '''^ghp_1234567890abcdef1234567890abcd$''',
+  '''^NoPyApiKey345/?$''',
 ]

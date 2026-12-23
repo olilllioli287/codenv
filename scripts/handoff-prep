@@ -59,6 +59,18 @@ def redact_secrets(text):
     return text
 
 
+def refuse_sandbox(conversation_id, transcript):
+    """摘要模型在沙盒外（而且會送出這台電腦）：沙盒聊天室的紀錄不讀、不送。判斷只有一份，在同資料夾的 codenv-todo"""
+    tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), "codenv-todo")
+    try:
+        checked = subprocess.run([sys.executable, tool, "sandbox-check", "--", conversation_id, transcript],
+                                 capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sys.exit("沒辦法確認是不是沙盒聊天室：%s" % exc)
+    if checked.returncode != 0:
+        sys.exit(checked.stderr.strip() or "沒辦法確認是不是沙盒聊天室")
+
+
 def transcript_text(path):
     rows = []
     with open(path, encoding="utf-8", errors="replace") as source:
@@ -128,8 +140,10 @@ def main():
     args = parser.parse_args()
     if not os.path.isfile(args.transcript):
         sys.exit("找不到對話紀錄")
+    source = os.path.realpath(args.transcript)       # 檢查的和送出的要是同一個檔
+    refuse_sandbox(args.conversation_id, source)
 
-    transcript = transcript_text(args.transcript)
+    transcript = transcript_text(source)
     title = os.environ.get("CODENV_HANDOFF_TITLE", "交接聊天室")
     prompt = """不要執行指令、讀檔或上網，只根據以下資料撰寫繁體中文交接 Markdown。
 列出：聊天室負責事項、已完成與進行中（產出未確認需明說）、使用者決定與原話、待辦、真正產出與檔案位置、應避免的坑。

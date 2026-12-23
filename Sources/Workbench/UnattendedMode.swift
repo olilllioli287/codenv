@@ -338,9 +338,14 @@ enum UnattendedModeStore {
             return .failed("無法安全開檔（errno=\(code)）")
         }
         defer { Darwin.close(fd) }
+        return readRegularFile(fd: fd, name: file.lastPathComponent)
+    }
+
+    /// 已經開好的檔：只認一般檔案，讀到結尾（不關 fd）
+    static func readRegularFile(fd: Int32, name: String) -> SafeReadResult {
         var st = stat()
         guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            return .failed("\(file.lastPathComponent) 非一般檔案，已拒絕讀取")
+            return .failed("\(name) 非一般檔案，已拒絕讀取")
         }
         var data = Data()
         var buf = [UInt8](repeating: 0, count: 8192)
@@ -364,7 +369,7 @@ enum UnattendedModeStore {
         let dir = file.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmp = dir.appendingPathComponent(".\(tmpPrefix).\(getpid()).\(UUID().uuidString.prefix(8)).tmp")
-        let fd = Darwin.open(tmp.path, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, 0o600)
+        let fd = Darwin.open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
             throw UnattendedStoreError.ioFailed("無法建立暫存檔（errno=\(errno)）")
         }
@@ -784,8 +789,13 @@ final class UnattendedModeController: ObservableObject {
     var waitingOnYouUnknownProvider: (() -> Bool)?
 
     private var lastLoadedStamp: (sec: Int, nsec: Int, size: Int64, ino: UInt64)?
+    /// 最後一次確定的模式；nil＝這次開 App 到現在都還沒讀成功過
+    private var lastKnownMode: PresenceMode?
 
     var mode: PresenceMode { state.mode }
+    /// 開聊天室上限用的模式。狀態檔讀不了時，畫面與通知退回「人在」（會停下來問，是安全方向），
+    /// 但上限若跟著退回就等於取消，所以沿用上次確定的模式；從沒讀成功過就當成無人看管。
+    var creationLimitMode: PresenceMode { corruptWarning == nil ? state.mode : (lastKnownMode ?? .unattended) }
     var hasPendingSummary: Bool {
         state.mode == .present && (state.pendingSummary != nil || !state.decisions.isEmpty)
     }
@@ -818,6 +828,7 @@ final class UnattendedModeController: ObservableObject {
         switch UnattendedModeStore.load(from: stateFile) {
         case .success(let loaded):
             state = loaded
+            lastKnownMode = loaded.mode
             corruptWarning = nil
             updateStamp()
         case .failure(let err):
@@ -880,6 +891,7 @@ final class UnattendedModeController: ObservableObject {
         switch res {
         case .success(let updated):
             state = updated
+            lastKnownMode = updated.mode
             corruptWarning = nil
             updateStamp()
             syncSleepGuard()

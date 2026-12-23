@@ -125,7 +125,7 @@ final class AppleBridge {
         busy = true
         started = Date()
         // 紀錄寫不進去（磁碟滿了、權限）就不送：不然這段對話看起來正常，重開 App 後卻整段不見
-        guard record(["type": "user", "message": q.msg]) else { fail(L("對話紀錄存不進去（磁碟或權限問題），這則沒有送出。")); return }
+        guard record(["type": "user", "uuid": q.uuid, "message": q.msg]) else { fail(L("對話紀錄存不進去（磁碟或權限問題），這則沒有送出。")); return }
         emit?(["type": "user", "isReplay": true, "uuid": q.uuid, "message": ["role": "user", "content": []]])
         let past = history
         history.append((true, q.text))
@@ -322,18 +322,12 @@ final class AppleBridge {
 
     /// 記一筆進自己的紀錄檔
     @discardableResult
-    private func record(_ obj: [String: Any]) -> Bool {
+    func record(_ obj: [String: Any]) -> Bool {
         var obj = obj
         obj["timestamp"] = obj["timestamp"] ?? Transcripts.stamp()   // 跟 Claude 紀錄同欄位：md 和交接看得到時間
         guard let d = Transcripts.redactedJSON(obj) else { return false }
-        let fm = FileManager.default
         do {
-            try fm.createDirectory(at: transcriptURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if !fm.fileExists(atPath: transcriptURL.path), !fm.createFile(atPath: transcriptURL.path, contents: nil) { return false }
-            let h = try FileHandle(forWritingTo: transcriptURL)
-            defer { try? h.close() }
-            _ = try h.seekToEnd()
-            try h.write(contentsOf: d + Data([0x0a]))
+            try Transcripts.appendLine(d + Data([0x0a]), to: transcriptURL)
             return true
         } catch {
             let ns = error as NSError

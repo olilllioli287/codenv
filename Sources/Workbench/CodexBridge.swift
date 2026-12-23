@@ -10,6 +10,7 @@ import Darwin
 final class CodexBridge {
     /// 內建 fallback 清單（無法執行 codex 或尚無快取時的最後防線）
     static let builtinModels: [(id: String, name: String)] = [
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
         ("gpt-6.1-sol", "GPT-6.1 Sol"),
         ("gpt-6-sol", "GPT-6 Sol"),
         ("gpt-6.1-terra", "GPT-6.1 Terra"),
@@ -25,9 +26,11 @@ final class CodexBridge {
     static let levels = Effort.order
     static let defaultLevel = "medium"
     private static let builtinUltraModels: Set<String> = [
+        "gpt-6.3-astra",
         "gpt-6.1-sol", "gpt-6-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra",
     ]
     private static let builtinLowDefaultModels: Set<String> = [
+        "gpt-6.3-astra",
         "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-5.6-sol",
     ]
     static func builtinLevels(for model: String) -> [String] {
@@ -154,6 +157,14 @@ final class CodexBridge {
     private var started = Date()
     private var resumeRetryCount = 0
     private var providerHandoffPending = false
+    /// 換服務來源的交接文字：跟下一則使用者訊息放在同一個 turn/start 裡送（分開送會付兩次費），那一輪真的開始才清掉
+    private var pendingHandoff: String?
+    /// 交接還沒送到之前不存新 thread：這時重開要能再從舊的走一次交接，不然接到一段空的
+    private var unsavedThread: String?
+    private func handoffDelivered() {
+        pendingHandoff = nil
+        if let t = unsavedThread { unsavedThread = nil; saveThread(t) }
+    }
     private var errorResultEmittedForTurn = false
     private var lastErrorResultTurnID: String?
     private var lastEndedTurnID: String?
@@ -165,6 +176,7 @@ final class CodexBridge {
     /// 已送出的 turn/interrupt 請求 id → 目標 turnID，避免舊輪遲到的錯誤回覆誤殺新輪。
     private var pendingInterrupts: [Int: String] = [:]
     private var startupFailure: String?
+    private var closed = false
     var onStartupFailure: (() -> Void)?
 
     /// 尚有未完成的 turn（供程序意外退出時產生失敗結果；僅排在 queue 的訊息不計入）
@@ -322,6 +334,13 @@ final class CodexBridge {
             pendingStop = true
             return true
         }
+        // 對話還沒開好：排隊的逐則收成「已停止」，不然畫面變待命後 thread 一開好 next() 照樣送出去
+        if threadID == nil, startupFailure == nil, !queue.isEmpty {
+            let cancelled = queue
+            queue.removeAll()
+            for item in cancelled { reportCancelledMessage(item) }
+            return true
+        }
         if let active = turnID { markEndedTurn(active) }
         turnID = nil
         pendingStop = false
@@ -343,9 +362,9 @@ final class CodexBridge {
 
     /// 閒著、有排隊的就開下一輪
     private func next() {
-        guard startupFailure == nil, let t = threadID, turnID == nil, starting == nil, !queue.isEmpty else { return }
+        guard !closed, startupFailure == nil, let t = threadID, turnID == nil, starting == nil, !queue.isEmpty else { return }
         let q = queue.removeFirst()
-        record(["type": "user", "message": q.text])
+        record(["type": "user", "uuid": q.uuid, "message": q.text])
         starting = q.uuid
         pendingStop = false
         errorResultEmittedForTurn = false
@@ -353,7 +372,8 @@ final class CodexBridge {
         lastEndedTurnID = nil
         lastErrorMessage = nil
         let p = Self.policy(mode)
-        var params: [String: Any] = ["threadId": t, "input": q.input, "model": model,
+        let input = (pendingHandoff.map { Self.input(["content": $0]) } ?? []) + q.input
+        var params: [String: Any] = ["threadId": t, "input": input, "model": model,
                                      "approvalPolicy": p.approval, "sandboxPolicy": p.sandboxPolicy, "summary": "auto"]
         if let effort, Self.levels(for: model).contains(effort) { params["effort"] = effort }
         call("turn/start", params)
@@ -388,7 +408,7 @@ final class CodexBridge {
             let interruptedTurn = pendingInterrupts.removeValue(forKey: id)
             if let q = steering.removeValue(forKey: id) {
               if o["error"] == nil {
-                record(["type": "user", "message": q.text])
+                record(["type": "user", "uuid": q.uuid, "message": q.text])
                 emit?(["type": "user", "isReplay": true, "uuid": q.uuid, "message": ["role": "user", "content": []]])
               } else {
                 // 插話沒送進去：不要讓這則無聲消失，放回佇列最前面，這一輪結束後會照一般排隊的送出（那時才寫紀錄）；畫面上提示一下
@@ -443,14 +463,12 @@ final class CodexBridge {
                 return
             }
             threadID = t
-            saveThread(t)
+            if providerHandoffPending { unsavedThread = t } else { saveThread(t) }
             if providerHandoffPending {
                 providerHandoffPending = false
                 emit?(["type": "system", "subtype": "api_retry",
                        "message": L("Codex 換了服務來源，已接到新對話。舊對話編號已備份。")])
-                let text = Self.providerHandoff(directory: directory, transcript: transcriptURL)
-                queue.insert((UUID().uuidString.lowercased(), Self.input(["content": text]),
-                              ["role": "user", "content": text]), at: 0)
+                pendingHandoff = Self.providerHandoff(directory: directory, transcript: transcriptURL)
             }
             emit?(["type": "system", "subtype": "init", "model": model, "cwd": directory, "session_id": session.uuidString.lowercased()])
             next()
@@ -465,6 +483,7 @@ final class CodexBridge {
                 next()
                 return
             }
+            handoffDelivered()
             if let t = Self.nonEmptyString((r?["turn"] as? [String: Any])?["id"]), turnID == nil {
                 markActiveTurn(t)
                 flushPendingStopIfNeeded()
@@ -518,12 +537,11 @@ final class CodexBridge {
         gitEnvironment: [String: String]? = nil,
         branchTimeout: TimeInterval? = nil
     ) -> String {
-        let rows = Self.transcriptTail(transcript)
-            .split(separator: "\n").suffix(12)
-        let context = rows.compactMap { row -> String? in
-            guard let data = String(row).data(using: .utf8),
-                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let message = object["message"] as? [String: Any],
+        let rows = Self.rowsWithoutCancelled(Self.transcriptTail(transcript).split(separator: "\n").compactMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+        }).suffix(12)
+        let context = rows.compactMap { object -> String? in
+            guard let message = object["message"] as? [String: Any],
                   let role = message["role"] as? String else { return nil }
             let content = message["content"] as? String
                 ?? (message["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }.joined(separator: "\n")
@@ -619,10 +637,44 @@ final class CodexBridge {
         _ item: (uuid: String, input: [[String: Any]], text: [String: Any]),
         reason: String
     ) {
-        record(["type": "user", "message": item.text])
+        record(["type": "user", "uuid": item.uuid, "message": item.text])
         emit?(["type": "user", "isReplay": true, "uuid": item.uuid,
                "message": ["role": "user", "content": []]])
         fail(reason, persist: true)
+    }
+
+    /// 紀錄裡「使用者取消、從來沒送給模型」的標記：畫面照樣看得到，交接時不能帶給下一個模型
+    static let cancelledKey = "codenvCancelled"
+
+    /// 交接用：拿掉取消的那幾則。有標記的直接拿掉；沒標記的舊紀錄，使用者訊息後面緊接著「已停止」（中間沒有任何回答或工具）也算。
+    static func rowsWithoutCancelled(_ rows: [[String: Any]]) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        for row in rows where row[cancelledKey] as? Bool != true {
+            if row["type"] as? String == "result", TerminalTurnTracker.isStopped(row),
+               let last = out.last, last["type"] as? String == "user" {
+                let blocks = (last["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+                if !blocks.contains(where: { $0["type"] as? String == "tool_result" }) { out.removeLast() }
+            }
+            out.append(row)
+        }
+        return out
+    }
+
+    private func reportCancelledMessage(_ item: (uuid: String, input: [[String: Any]], text: [String: Any])) {
+        record(["type": "user", "uuid": item.uuid, Self.cancelledKey: true, "message": item.text])
+        emit?(["type": "user", "isReplay": true, "uuid": item.uuid,
+               "message": ["role": "user", "content": []]])
+        let result: [String: Any] = ["type": "result", "subtype": "stopped", "stopped": true, "is_error": false,
+                                     "result": L("已停止"), "duration_ms": 0]
+        record(result.merging([Self.cancelledKey: true]) { $1 })
+        emit?(result)
+    }
+
+    /// 程序被關掉（設定重開、換引擎）：這輪的 result 可能正是關掉的原因，回到這裡之後不能再取件、記錄或回送
+    func close() {
+        closed = true
+        send = nil
+        emit = nil
     }
 
     private func request(_ method: String, _ id: Any, _ p: [String: Any]) {
@@ -675,6 +727,7 @@ final class CodexBridge {
             if let t = Self.nonEmptyString((p["turn"] as? [String: Any])?["id"]) {
                 markActiveTurn(t)
             }
+            handoffDelivered()
             started = Date()
             errorResultEmittedForTurn = false
             lastErrorResultTurnID = nil
@@ -964,14 +1017,27 @@ final class CodexBridge {
             return ("Bash", ["command": cmd])
         case "fileChange":
             let changes = it["changes"] as? [[String: Any]] ?? []
-            guard changes.count == 1, let c = changes.first, let path = c["path"] as? String else {
-                return ("ApplyPatch", ["files": changes.compactMap { $0["path"] as? String }])
+            let moveTo = (changes.first?["kind"] as? [String: Any])?["move_path"] as? String
+            let action = (changes.first?["kind"] as? [String: Any])?["type"] as? String ?? ""
+            guard changes.count == 1, moveTo == nil, ["add", "update", "delete"].contains(action), let c = changes.first, let path = c["path"] as? String else {
+                // 多檔、改名、不認得的動作：每個檔做什麼、改成什麼都帶上，核准卡才看得到（只給檔名的話，刪檔跟改檔長得一樣）
+                return ("ApplyPatch", ["changes": changes.map { c -> [String: Any] in
+                    let kind = c["kind"] as? [String: Any]
+                    var out: [String: Any] = ["path": c["path"] as? String ?? "", "kind": kind?["type"] as? String ?? ""]
+                    out["diff"] = c["diff"] as? String      // 沒給就不帶，不要變成空字串：卡片要分得出「空檔案」跟「沒提供」
+                    if let to = kind?["move_path"] as? String { out["move_to"] = to }
+                    return out
+                }])
             }
-            let diff = c["diff"] as? String ?? ""
-            switch (c["kind"] as? [String: Any])?["type"] as? String {
-            case "add": return ("Write", ["file_path": path, "content": diff])
+            let diff = c["diff"] as? String
+            switch action {
+            case "add":
+                var input: [String: Any] = ["file_path": path]
+                input["content"] = diff
+                return ("Write", input)
             case "delete": return ("Delete", ["file_path": path])
             default:
+                guard let diff, !diff.isEmpty else { return ("Edit", ["file_path": path]) }      // 沒附差異：卡片會寫明，不能允許
                 let (old, new) = Self.sides(diff)
                 return ("Edit", ["file_path": path, "old_string": old, "new_string": new])
             }
@@ -997,8 +1063,10 @@ final class CodexBridge {
     /// unified diff → 改之前／改之後（畫差異用）
     static func sides(_ diff: String) -> (String, String) {
         var old: [Substring] = [], new: [Substring] = []
-        for l in diff.split(separator: "\n", omittingEmptySubsequences: false) {
-            if l.hasPrefix("@@") || l.hasPrefix("---") || l.hasPrefix("+++") { continue }
+        var inHunk = false      // 檔頭的 ---／+++ 只在第一個 @@ 之前；之後的是「刪掉／加上以 -- 或 ++ 開頭的那一行」，不能漏畫
+        for l in diff.textLinesKeepingCR() {
+            if l.hasPrefix("@@") { inHunk = true; continue }
+            if !inHunk, l.hasPrefix("---") || l.hasPrefix("+++") { continue }
             if l.hasPrefix("-") { old.append(l.dropFirst()) }
             else if l.hasPrefix("+") { new.append(l.dropFirst()) }
             else { let t = l.hasPrefix(" ") ? l.dropFirst() : l; old.append(t); new.append(t) }
@@ -1016,6 +1084,7 @@ final class CodexBridge {
 
     /// 記一筆進自己的紀錄檔（只記訊息；太長的工具結果截掉，重開才不會慢）
     private func record(_ obj: [String: Any]) {
+        guard !closed else { return }
         var obj = obj
         obj["timestamp"] = obj["timestamp"] ?? Transcripts.stamp()   // 跟 Claude 紀錄同欄位：md 和交接看得到時間
         if var msg = obj["message"] as? [String: Any], var blocks = msg["content"] as? [[String: Any]] {

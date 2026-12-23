@@ -627,10 +627,16 @@ enum BugReportStore {
         collabFile.deletingLastPathComponent().appendingPathComponent("bug-reports", isDirectory: true)
     }
 
-    private static func acquireLockWithTimeout(_ lockPath: String, timeout: TimeInterval) -> Result<Int32, BugReportError> {
-        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR, 0o600)
+    private static func acquireLock(_ name: String, in dir: Int32, timeout: TimeInterval) -> Result<Int32, BugReportError> {
+        // 跟看板其他寫入處一樣：不跟捷徑（會在別處建檔）、不卡在管道、只認一般檔案
+        let fd = openat(dir, name, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         if fd < 0 {
             return .failure(.lockFailed(String(cString: strerror(errno))))
+        }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            return .failure(.lockFailed("鎖檔不是一般檔案"))
         }
         let deadline = Date().addingTimeInterval(max(0.05, timeout))
         while true {
@@ -648,6 +654,39 @@ enum BugReportStore {
             }
             usleep(50_000)
         }
+    }
+
+    private static func readFile(_ name: String, in dir: Int32) -> UnattendedModeStore.SafeReadResult {
+        let fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            return errno == ENOENT ? .notFound : .failed("\(name) 開不起來：\(String(cString: strerror(errno)))")
+        }
+        defer { Darwin.close(fd) }
+        return UnattendedModeStore.readRegularFile(fd: fd, name: name)
+    }
+
+    /// 換掉 dir 裡的 name：先寫進新的暫存檔（只有自己讀得到、不跟捷徑），全部寫完、存進磁碟才換上去。
+    /// 中途失敗就把暫存檔拿掉；寫到一半當掉，留下的只會是暫存檔，正式的檔不會壞。成功回傳 nil，失敗回傳原因
+    static func replaceFile(_ name: String, in dir: Int32, with data: Data,
+                            write: (Int32, UnsafeRawPointer, Int) -> Int = { Darwin.write($0, $1, $2) }) -> String? {
+        let tmp = ".\(name).\(getpid()).\(UUID().uuidString.prefix(8)).tmp"
+        let fd = openat(dir, tmp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return String(cString: strerror(errno)) }
+        var failure: Int32 = Darwin.fchmod(fd, 0o600) == 0 ? 0 : errno
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var done = 0
+            while failure == 0, done < raw.count {
+                let n = write(fd, base + done, raw.count - done)
+                if n > 0 { done += n } else if n == 0 || errno != EINTR { failure = n == 0 ? EIO : errno }
+            }
+        }
+        if failure == 0, fcntl(fd, F_FULLFSYNC) != 0, fsync(fd) != 0 { failure = errno }
+        if Darwin.close(fd) != 0, failure == 0 { failure = errno }
+        if failure == 0, renameat(dir, tmp, dir, name) != 0 { failure = errno }
+        guard failure != 0 else { return nil }
+        unlinkat(dir, tmp, 0)
+        return String(cString: strerror(failure))
     }
 
     /// 無損追加一則 bug 回報進 collab.json（不清理 7 天前舊完成項、5 秒鎖上限、損壞檔原封不動）。
@@ -699,9 +738,17 @@ enum BugReportStore {
             return .failure(.writeFailed("無法建立看板目錄：\(error.localizedDescription)"))
         }
 
-        let lockPath = targetFile.path + ".lock"
+        // 資料夾本身可以是捷徑（使用者搬到別處，跟 Store 一樣照用）：只在這裡解析一次，之後的鎖、讀、寫、刪都從同一個資料夾走，中途被換掉也不會寫到別處
+        guard let resolved = Darwin.realpath(parentDir.path, nil) else { return .failure(.writeFailed("找不到看板目錄：\(String(cString: strerror(errno)))")) }
+        let parentFD = Darwin.open(resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let openError = errno
+        Darwin.free(resolved)
+        guard parentFD >= 0 else { return .failure(.writeFailed("無法開啟看板目錄：\(String(cString: strerror(openError)))")) }
+        defer { Darwin.close(parentFD) }
+        let name = targetFile.lastPathComponent
+
         let lockFD: Int32
-        switch acquireLockWithTimeout(lockPath, timeout: lockTimeout) {
+        switch acquireLock(name + ".lock", in: parentFD, timeout: lockTimeout) {
         case .success(let fd): lockFD = fd
         case .failure(let err): return .failure(err)
         }
@@ -710,37 +757,23 @@ enum BugReportStore {
             Darwin.close(lockFD)
         }
 
-        var rootObj: [String: Any] = [:]
-        var previousElementCount: Int?
-        if isSymlinkPath(targetFile) {
+        var st = stat()
+        if fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
             return .failure(.writeFailed("collab.json 為符號連結，已拒絕讀取與寫入"))
         }
-        if fm.fileExists(atPath: targetFile.path) {
-            let readFD = Darwin.open(targetFile.path, O_RDONLY | O_NOFOLLOW)
-            if readFD < 0 {
-                return .failure(.corruptCollabFile("無法安全開檔（拒絕符號連結）：\(String(cString: strerror(errno)))"))
-            }
-            defer { Darwin.close(readFD) }
-            var st = stat()
-            guard Darwin.fstat(readFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-                return .failure(.corruptCollabFile("collab.json 非一般檔案，拒絕讀取"))
-            }
-            var rawData = Data()
-            var buf = [UInt8](repeating: 0, count: 8192)
-            while true {
-                let n = Darwin.read(readFD, &buf, buf.count)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return .failure(.corruptCollabFile("無法讀檔：\(String(cString: strerror(errno)))"))
-                }
-                if n == 0 { break }
-                rawData.append(buf, count: n)
-            }
-            guard let parsed = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
+        var rootObj: [String: Any] = [:]
+        var previousBoard: [String: Any]?
+        var previousBytes = Data()
+        switch readFile(name, in: parentFD) {
+        case .notFound: break
+        case .failed(let why): return .failure(.corruptCollabFile(why))
+        case .data(let bytes):
+            guard let parsed = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else {
                 return .failure(.corruptCollabFile("JSON 格式無效或非物件"))
             }
             rootObj = parsed
-            previousElementCount = CollabBoardModel.elementCount(parsed)
+            previousBoard = parsed
+            previousBytes = bytes
         }
 
         guard var items = CollabBoardModel.rawArray(rootObj["items"]) else {
@@ -754,24 +787,25 @@ enum BugReportStore {
 
         var savedShotURL: URL?
         var shotRelName: String?
+        var shotFD: Int32 = -1
+        defer { if shotFD >= 0 { Darwin.close(shotFD) } }
+        func dropShot() { if savedShotURL != nil { unlinkat(shotFD, "\(itemID).png", 0) } }
         if let png = screenshotPNG, !png.isEmpty {
-            do {
-                try fm.createDirectory(at: shotDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                let file = shotDir.appendingPathComponent("\(itemID).png")
-                let tmpShot = shotDir.appendingPathComponent(".shot.\(getpid()).\(itemID).tmp")
-                guard fm.createFile(atPath: tmpShot.path, contents: png, attributes: [.posixPermissions: 0o600]) else {
-                    return .failure(.writeFailed("無法建立截圖暫存檔"))
-                }
-                Store.fsyncFile(tmpShot.path)
-                guard Darwin.rename(tmpShot.path, file.path) == 0 else {
-                    try? fm.removeItem(at: tmpShot)
-                    return .failure(.writeFailed("無法儲存截圖檔：\(String(cString: strerror(errno)))"))
-                }
-                savedShotURL = file
-                shotRelName = "bug-reports/\(itemID).png"
-            } catch {
-                return .failure(.writeFailed("無法建立截圖目錄：\(error.localizedDescription)"))
+            // 截圖可能有私人聊天內容：資料夾是捷徑就不寫（會存到別處），也只讓自己看得到
+            if shotDir.deletingLastPathComponent().standardizedFileURL == parentDir.standardizedFileURL {
+                mkdirat(parentFD, shotDir.lastPathComponent, 0o700)      // 已經有就沿用
+                shotFD = openat(parentFD, shotDir.lastPathComponent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            } else {
+                try? fm.createDirectory(at: shotDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                shotFD = Darwin.open(shotDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             }
+            guard shotFD >= 0 else { return .failure(.writeFailed("截圖資料夾不能是捷徑，或開不起來：\(String(cString: strerror(errno)))")) }
+            guard Darwin.fchmod(shotFD, 0o700) == 0 else { return .failure(.writeFailed("截圖資料夾的權限改不了：\(String(cString: strerror(errno)))")) }
+            if let why = replaceFile("\(itemID).png", in: shotFD, with: png) {
+                return .failure(.writeFailed("無法儲存截圖檔：\(why)"))
+            }
+            savedShotURL = shotDir.appendingPathComponent("\(itemID).png")
+            shotRelName = "bug-reports/\(itemID).png"
         }
 
         let shortConv = conversationID.map { String($0.uuidString.prefix(8)).lowercased() }
@@ -827,35 +861,19 @@ enum BugReportStore {
         rootObj["items"] = items
 
         guard let outData = try? JSONSerialization.data(withJSONObject: rootObj, options: [.prettyPrinted, .sortedKeys]) else {
-            if let savedShotURL { try? fm.removeItem(at: savedShotURL) }
+            dropShot()
             return .failure(.writeFailed("JSON 序列化失敗"))
         }
 
         // 比照 CollabBoardModel.edit 的 .bak 輪替保護
-        let bakPath = targetFile.path + ".bak"
-        let bakCount = (try? Data(contentsOf: URL(fileURLWithPath: bakPath)))
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            .map(CollabBoardModel.elementCount)
-        let shouldRotateBackup = previousElementCount.map { oldCount in bakCount.map { oldCount >= $0 } ?? true } ?? false
-        if fm.fileExists(atPath: targetFile.path), shouldRotateBackup {
-            let btmp = targetFile.path + ".bak.\(getpid()).tmp"
-            try? fm.removeItem(atPath: btmp)
-            if (try? fm.copyItem(atPath: targetFile.path, toPath: btmp)) != nil {
-                _ = Darwin.rename(btmp, bakPath)
-            }
-        }
-
-        let tmpFile = parentDir.appendingPathComponent(".collab.\(getpid()).\(itemID).tmp")
-        guard fm.createFile(atPath: tmpFile.path, contents: outData, attributes: [.posixPermissions: 0o600]) else {
-            if let savedShotURL { try? fm.removeItem(at: savedShotURL) }
-            return .failure(.writeFailed("無法建立暫存寫入檔"))
-        }
-        Store.fsyncFile(tmpFile.path)
-        guard Darwin.rename(tmpFile.path, targetFile.path) == 0 else {
-            let errStr = String(cString: strerror(errno))
-            try? fm.removeItem(at: tmpFile)
-            if let savedShotURL { try? fm.removeItem(at: savedShotURL) }
-            return .failure(.writeFailed("原子寫入失敗：\(errStr)"))
+        // 用這個資料夾「現在」的路徑看備份：等鎖的時候可能被搬走了
+        var here = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let folder = fcntl(parentFD, F_GETPATH, &here) == 0 ? URL(fileURLWithPath: String(cString: here), isDirectory: true) : nil
+        let shouldRotateBackup = previousBoard.flatMap { board in folder.map { CollabBoardModel.prepareBackupRotation(current: board, for: $0.appendingPathComponent(name)) } } ?? false
+        if shouldRotateBackup { _ = replaceFile(name + ".bak", in: parentFD, with: previousBytes) }      // 存不成就留著原本的備份
+        if let why = replaceFile(name, in: parentFD, with: outData) {
+            dropShot()
+            return .failure(.writeFailed("原子寫入失敗：\(why)"))
         }
 
         return .success(BugReportReceipt(id: itemID, collabFile: targetFile, screenshotFile: savedShotURL, text: fullText))

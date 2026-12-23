@@ -69,6 +69,29 @@ final class ChatSession {
     private(set) var claudeSession: UUID
     /// 接手別處的對話：下次開程序時從這段複製一份新的（--fork-session），原本那段不受影響
     var forkFrom: UUID?
+    /// 分叉的程序已經開了、但新編號的紀錄還沒真的寫出來：這段期間 claudeSession 仍是舊的、forkFrom 留著。
+    /// claude 收到第一則訊息才寫新紀錄；先換編號的話，程序中途結束就會接到一段空白的新對話
+    private(set) var pendingFork: UUID?
+
+    /// 新紀錄確定存在（或第一則已回送）才換編號、存檔
+    private func confirmForkIfReady(_ o: [String: Any]) {
+        guard let new = pendingFork else { return }
+        let acknowledged = o["type"] as? String == "user" && o["isReplay"] as? Bool == true
+            && (o["uuid"] as? String).map { u in unacked.contains { $0.uuid == u.lowercased() } } == true
+        let started = ["system", "assistant", "result"].contains(o["type"] as? String ?? "")
+            && forkTranscriptExists(new)
+        guard acknowledged || started else { return }
+        pendingFork = nil
+        claudeSession = new
+        forkFrom = nil
+        onForked?(new)
+    }
+    var forkTranscriptExistsForTest: ((UUID) -> Bool)?
+    private func forkTranscriptExists(_ id: UUID) -> Bool {
+        if let forkTranscriptExistsForTest { return forkTranscriptExistsForTest(id) }
+        if let accountEnvironment { return (try? accountEnvironment.hasHistory(id)) == true }
+        return Store.claudeHasSession(id, path: directory)
+    }
     /// 開 claude 時用的名字（--name）：別的聊天室用這個名字聯絡（SendMessage／ListAgents）。開的那一刻才問，改名後下次啟動生效
     var nameProvider: (() -> String?)?
     /// 聊天室說明（Conversation.topic）：跟名字一起放進系統提示「你負責…」，改了在下一則訊息補一行
@@ -296,7 +319,11 @@ final class ChatSession {
     private(set) var pendingPermissionMode: String?
     private(set) var launchPermissionMode: String?
     var confirmedMode: String {
-        permissionMode ?? launchPermissionMode ?? PermissionMode.effectiveGeneralDefault(Prefs.shared.permissionMode)
+        permissionMode ?? launchPermissionMode ?? effectivePermissionMode
+    }
+    /// 這段實際會用的模式（沒選過時看引擎，PermissionMode.effectiveMode）：開 agy／Copilot、畫面、權限比較都用同一個
+    private var effectivePermissionMode: String {
+        PermissionMode.effectiveMode(category: modelCategory, stored: permissionMode, generalDefault: Prefs.shared.permissionMode)
     }
     private var confirmedClaudeRank: Int? { PermissionMode.rank(engine: .claude, mode: confirmedMode) }
 
@@ -310,7 +337,13 @@ final class ChatSession {
     /// 測試用：模擬 Claude 程序正在執行（搭配 outgoingWriteForTest），避免單測起真程序。
     var isRunningForTest: Bool?
     // 隔離測試只接受注入的腳本、紀錄與對話編號，不查正式設定或啟動登入 shell。
-    var fakeAgyForTest: (script: URL, transcript: URL, conversation: String?)?
+    var fakeAgyForTest: (script: URL, transcript: URL, conversation: String?)? = ChatSession.newSessionFakeAgyForTest
+    /// 單元測試：之後新開的格子一出生就接假 agy（測「格子還沒開，手機就送」）
+    static var newSessionFakeAgyForTest: (script: URL, transcript: URL, conversation: String?)?
+    /// 單元測試：不管哪一家，開程序時改跑這支腳本（參數照傳），不查登入 shell、不碰真的 CLI
+    var fakeCLIForTest: URL?
+    /// 單元測試：忘了接假程式、差點開到真的引擎時通知（測試接 XCTFail）。沒接也不會開
+    static var onRealEngineInUnitTest: ((String) -> Void)?
     private var agyConversation: String? {
         if let fakeAgyForTest { return fakeAgyForTest.conversation }
         return AgyBridge.conversation(for: claudeSession)
@@ -388,8 +421,11 @@ final class ChatSession {
     var localEndpoint: LocalModel? { didSet { if claudeAccountID == nil, let l = localEndpoint, l.token.isEmpty { KeyVault.prefetch(l.secretService) } } }      // 選了就先在背景讀金鑰（授權框不卡主執行緒）
     /// 不是 nil：這段改跑 agy（Gemini，AgyBridge.swift），值是 agy 的模型名稱
     var agyModel: String?
-    private var agy: AgyBridge?
-    private var agyCancelled: [String] = []   // ⌃ C／停止 關掉 agy 時正在做的那則：下一個 agy 送第一則時請它忽略
+    private var agy: AgyBridge? {
+        // 關掉時還沒被讀到的取消附註收回來，交給下一個 agy：連停兩次時，更早做到一半的那則才不會漏掉
+        didSet { if let old = oldValue, old !== agy { agyCancelled = AgyBridge.mergedCancelled(old.cancelled + agyCancelled) } }
+    }
+    private var agyCancelled: [String?] = []   // ⌃ C／停止 關掉 agy 時正在做的那則：下一個 agy 送第一則時請它忽略（nil＝還沒被讀到，不附原文）。順序由舊到新
     private var agyRetryWorkItems: [String: DispatchWorkItem] = [:]
     private var agyRetryGenerations: [String: UUID] = [:]
     private var steeringDrain: ChatDrain?
@@ -409,7 +445,24 @@ final class ChatSession {
     var appleModel: String?
     private var apple: AppleBridge?
 
-    private var process: Process?
+    private var process: Process? {
+        didSet {
+            guard oldValue !== process, !afterOutput.isEmpty else { return }
+            // 排到下一輪：這時候正在收尾，讓收尾補送的結果先走。真的跑完才清空，之前都還算在收
+            DispatchQueue.main.async { [self] in
+                let waiting = afterOutput
+                afterOutput = []
+                waiting.forEach { $0() }
+            }
+        }
+    }
+    private var afterOutput: [() -> Void] = []
+    /// 程序已經結束，最後一段輸出（可能就是這一輪的結果）還在收，或收完了、等著收尾的還沒跑
+    var isCollectingLastOutput: Bool { !afterOutput.isEmpty || process.map { !$0.isRunning } ?? false }
+    /// 程序不在了才叫。最後的輸出還在收就等收完（最多 0.3 秒）再照順序做，不然已經做完的會被當成沒做完
+    func afterLastOutput(_ body: @escaping () -> Void) {
+        if isCollectingLastOutput { afterOutput.append(body) } else { body() }
+    }
     private var processGroupID: pid_t?
     /// 針對無法直接走 terminate(reason:) 的管線異常（如 rawWrite 寫入失敗後呼叫 process.terminate()），暫存供 terminationHandler 寫入原因。
     private var pendingExitReason: ChatTerminationReason?
@@ -444,7 +497,7 @@ final class ChatSession {
     private var writeQueue = DispatchQueue(label: "codenv.chat.stdin")
     /// 這個程序的寫入閘：terminate 時關上，佇列裡還沒寫出去的就不寫了，保證「沒寫出去＝沒送到」，onLost 放回輸入框才不會跟 Claude 收到的重複（agy Opus 11/6）
     private var writeGate = WriteGate()
-    private var buffer = Data()
+    private var buffer = LineBuffer()
     private var stderrTail = ""
     private var pending: Set<String> = []          // 還沒回答的權限詢問
     private var heldPeerMessages: Set<String> = [] // 還沒核准／拒絕的跨聊天室保留訊息（peer_message_hold）
@@ -463,15 +516,13 @@ final class ChatSession {
     private(set) var status: ChatStatus = .idle {
         didSet {
             guard status != oldValue else { return }
-            if status == .idle, restartForEffortWhenIdle {
-                restartForEffortWhenIdle = false
-                if agy != nil, let pendingMode = pendingPermissionMode {
-                    permissionMode = pendingMode
-                    pendingPermissionMode = nil
-                    onPendingPermissionMode?(nil)
-                    onPermissionMode?(pendingMode)
+            if status == .idle {
+                if restartForEffortWhenIdle {
+                    applyPendingAgyMode()
+                    restartForSettings()
+                } else {
+                    sendNextAgyMessage()
                 }
-                restartAgyIfIdle()
             }
             onStatus?(status)
         }
@@ -517,9 +568,12 @@ final class ChatSession {
 
     /// 子聊天室把待記內容寫到各自草稿，由總指揮或每晚做夢合併；prompt 也明確禁止用 Bash 繞過。
     static func memoryDraftInstruction(for chatName: String) -> String {
+        return "請勿直接修改 ~/.claude/projects/*/memory/**（包括透過 Bash）；要記的事寫到 ~/Library/Application Support/codenv/memory-drafts/\(memoryDraftName(for: chatName)).md，由總指揮或每晚做夢合併。"
+    }
+    /// 草稿檔名（不含 .md）；沙盒名冊也記這個，每晚做夢才認得出哪份草稿是沙盒聊天室寫的
+    static func memoryDraftName(for chatName: String) -> String {
         let filename = String(chatName.map { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" ? $0 : "_" }.prefix(80))
-        let safeName = filename.isEmpty ? "未命名聊天室" : filename
-        return "請勿直接修改 ~/.claude/projects/*/memory/**（包括透過 Bash）；要記的事寫到 ~/Library/Application Support/codenv/memory-drafts/\(safeName).md，由總指揮或每晚做夢合併。"
+        return filename.isEmpty ? "未命名聊天室" : filename
     }
 
     /// 跨聊天室回信失敗時改用對方名字重送的提示（加進啟動系統提示，方便在休眠回收後靠名字 prewake 叫醒）
@@ -947,20 +1001,36 @@ final class ChatSession {
         return started
     }
 
+    /// 取消附註交給新的 agy。舊的可能剛退出、terminationHandler 還沒清掉它，要先把它手上的收回來；沒開成功就留著給下一次
+    private func handOverAgyCancelled(to bridge: AgyBridge, launch: () -> Bool) -> Bool {
+        if let old = agy {
+            agyCancelled = AgyBridge.mergedCancelled(old.cancelled + agyCancelled)
+            old.cancelled = []
+        }
+        bridge.cancelled = agyCancelled
+        guard launch() else { return false }
+        agyCancelled = []
+        return true
+    }
+
+    /// 沙盒名冊沒記好就不啟動；找不到這段聊天室（沒接上清單、已經刪掉）就沒辦法記，也不啟動
+    private func sandboxRegisterBlocker() -> String? {
+        guard let store = accountStore, let chat = accountConversationID.flatMap({ store.conversation($0) }) else { return L("找不到這段聊天室，沒辦法記進沙盒名冊") }
+        return store.sandboxRegister.blocker(chat)
+    }
+
     private func startNewProcess() -> Bool {
         if let fake = fakeAgyForTest, let model = agyModel {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/sh")
-            p.arguments = [fake.script.path] + AgyBridge.arguments(model: model, mode: nil, conversation: agyConversation)
+            p.arguments = [fake.script.path] + AgyBridge.arguments(model: model, mode: effectivePermissionMode, conversation: agyConversation)
             p.currentDirectoryURL = fake.script.deletingLastPathComponent()
             p.environment = ["PATH": "/usr/bin:/bin", "CODENV_COMPACT_DIR": directory]
             let bridge = AgyBridge(session: claudeSession, model: model, transcriptURL: fake.transcript)
-            bridge.cancelled = agyCancelled
-            agyCancelled = []
-            return launch(p, bridge: bridge)
+            return handOverAgyCancelled(to: bridge) { launch(p, bridge: bridge) }
         }
         let generalDefault = Prefs.shared.permissionMode
-        recordLaunchMode(permissionMode ?? PermissionMode.effectiveGeneralDefault(generalDefault))
+        recordLaunchMode(permissionMode ?? effectivePermissionMode)
         // 沙盒只包得住 Claude：換成 Gemini、ChatGPT、Copilot、本機、Apple 時不要假裝有包（agy Sonnet 11/6）
         if sandboxed, agyModel != nil || codexModel != nil || copilotModel != nil || mlxModel != nil || appleModel != nil {
             emit(["type": "result", "subtype": "error_during_execution", "is_error": true, "result": L("沙盒目前只支援 Claude 模型。換回 Claude，或右鍵關掉「在沙盒裡跑」")])
@@ -979,7 +1049,7 @@ final class ChatSession {
             if effectiveModel != m { agyModel = effectiveModel }
             if effectiveEffort != effort { effort = effectiveEffort }
             let run = AgyBridge.resolve(effectiveModel, effort: effectiveEffort)
-            let args = AgyBridge.arguments(model: run, mode: permissionMode ?? Prefs.shared.permissionMode,
+            let args = AgyBridge.arguments(model: run, mode: effectivePermissionMode,
                                            conversation: agyConversation)
             // 系統說沒網路就先不開 agy（不然它會開瀏覽器登入頁）；只看已知狀態，不卡主執行緒。ChatPane 送出前已經擋過一次
             guard AgyBridge.enabled else { onExit?(-1, L("agy 功能是關著的（設定 ⌘ , → 對話 → agy）。打開前會先請你看一段 Google 的條款說明。")); return false }
@@ -990,10 +1060,8 @@ final class ChatSession {
             }
             guard AgyNet.quickOK else { onExit?(-1, AgyNet.offlineMessage); return false }
             let b = AgyBridge(session: claudeSession, model: run)
-            b.cancelled = agyCancelled
-            agyCancelled = []
             let agyEnvironment = AgyBridge.testEnvironment()
-            if spawn(AgyBridge.executable, args, env: agyEnvironment, bridge: b) {
+            if handOverAgyCancelled(to: b, launch: { spawn(AgyBridge.executable, args, env: agyEnvironment, bridge: b) }) {
                 agyProcessStarts += 1
                 AgyBridge.recordTestProbe(["event": "process_started", "conversation": claudeSession.uuidString.lowercased(), "starts": agyProcessStarts])
                 let pIdentifier = process?.processIdentifier ?? 0
@@ -1076,7 +1144,7 @@ final class ChatSession {
                 return false
             }
             let b = CopilotBridge(session: claudeSession, directory: directory, model: m)
-            b.mode = permissionMode ?? Prefs.shared.permissionMode
+            b.mode = effectivePermissionMode
             b.send = { [weak self] in self?.rawWrite($0) }
             b.emit = { [weak self] in self?.emit($0) }
             b.onStartupFailure = { [weak self] in self?.terminate(reason: .other) }
@@ -1129,7 +1197,7 @@ final class ChatSession {
         if Prefs.shared.claudeInChrome, localEndpoint == nil, mcp.allowsChrome, !extra.contains("--no-chrome") { args += ["--chrome"] }
         // 精簡／不載入 MCP：測試用 --chat-args 自己給了 MCP 參數就不再加；單聊天室實驗另加 cbm --mcp-config
         args += launch.mcpArgs
-        // 接手：新的 id 等程序真的開起來才記下（開不起來就還是原本那段，下次再試）
+        // 接手：新的 id 等新紀錄真的寫出來才換上（confirmForkIfReady）；在那之前結束就還是原本那段，下次再分叉一次
         var forked: UUID?
         if let old = forkFrom {
             let new = UUID()
@@ -1230,6 +1298,11 @@ final class ChatSession {
             emit(["type": "result", "subtype": "error_during_execution", "is_error": true, "result": L("沙盒目前不支援本機模型。換回 Claude 模型，或右鍵關掉「在沙盒裡跑」")])
             return false
         }
+        if sandboxed, let why = sandboxRegisterBlocker() {
+            emit(["type": "result", "subtype": "error_during_execution", "is_error": true, "result": L("沙盒沒有啟動：") + why])
+            EventLog.log("聊天程序", "\(convTag)：沙盒沒有啟動（沙盒名冊沒寫成）")
+            return false
+        }
         if sandboxed {
             switch NonoSandbox.prepare(directory: directory) {
             case .failure(let why):
@@ -1256,11 +1329,7 @@ final class ChatSession {
             EventLog.log("聊天程序", "\(convTag)：啟動失敗")
             return false
         }
-        if let forked {
-            claudeSession = forked
-            forkFrom = nil
-            onForked?(forked)
-        }
+        pendingFork = forked
         // initialize 寫入成功代表 Claude 真的接受控制，才記已啟動；失敗就記啟動失敗加代碼
         if write(["type": "control_request", "request_id": UUID().uuidString, "request": ["subtype": "initialize"]]) {
             setPeerDeliveryShowsHeldMessages()
@@ -1284,6 +1353,17 @@ final class ChatSession {
         if let wrap { exe = wrap.map(q).joined(separator: " ") + " " + exe }
         p.arguments = ["-l", "-c", Self.claudeSpawnCommand(exe: exe, args: args, prependPath: prependPath)]
         p.currentDirectoryURL = URL(fileURLWithPath: directory)
+        if let fakeCLIForTest {
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            p.arguments = [fakeCLIForTest.path] + args
+            p.environment = ["PATH": "/usr/bin:/bin"]
+            return launch(p, bridge: bridge)
+        }
+        // 單元測試沒接假程式就走到這裡：真的 claude／agy／codex／copilot 會花額度、動到真的登入，一律不開
+        if ClaudeTestRoots.unitRoot != nil {
+            Self.onRealEngineInUnitTest?(command)
+            return false
+        }
         var env: [String: String] = [:]
         for kv in Workspace.environment() {
             if let i = kv.firstIndex(of: "=") { env[String(kv[..<i])] = String(kv[kv.index(after: i)...]) }
@@ -1320,16 +1400,22 @@ final class ChatSession {
 
     private func launch(_ p: Process, bridge: AgyBridge?) -> Bool {
         // 新程序開始：前一個程序留下的半行輸出和 stderr 不能黏到新程序的第一行
-        buffer = Data()
+        buffer = LineBuffer()
         stderrTail = ""
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
         p.standardError = errPipe
+        let outputEnded = DispatchSemaphore(value: 0)
         // 讀到空的＝對方關了：把 handler 拿掉，不然格子關掉或程序換掉之後它會一直空轉
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
-            if d.isEmpty { h.readabilityHandler = nil; return }
+            if d.isEmpty {
+                h.readabilityHandler = nil
+                DispatchQueue.main.async { if let self, self.process === p { self.finishOutput() } }
+                outputEnded.signal()
+                return
+            }
             // 只收「現在這個程序」的輸出：舊程序被 terminate 之後、管線還沒 EOF 前晚到的輸出不能混進新的對話
             DispatchQueue.main.async { guard let self, self.process === p else { return }; self.received(d) }
         }
@@ -1343,8 +1429,13 @@ final class ChatSession {
             }
         }
         p.terminationHandler = { [weak self] proc in
+            // 「結束了」可能比最後一段輸出先到，先收尾的話那段會被當成舊程序的丟掉：等輸出讀完再收尾。
+            // 它留下的子程序可能一直握著輸出，所以最多等 0.3 秒
+            _ = outputEnded.wait(timeout: .now() + 0.3)
             DispatchQueue.main.async {
                 guard let self, self.process === proc else { return }
+                self.finishOutput()
+                guard self.process === proc else { return }      // 最後一行可能讓這格自己關掉或重開程序
                 self.recordAccountHistory()
                 let unfinishedAgyTurn = proc.terminationStatus == 15 ? nil
                     : self.agy?.processExitFailure(code: proc.terminationStatus, stderr: self.stderrTail)
@@ -1394,6 +1485,7 @@ final class ChatSession {
                 let wasInTurn = self.status != .idle
                 let wasAlreadyIdle = self.status == .idle
                 self.shutdownDisconnected()
+                self.pendingFork = nil
                 self.status = .idle
                 if wasInTurn {
                     self.lastTurnEndedWithError = true
@@ -1661,6 +1753,7 @@ final class ChatSession {
         }
         write(["type": "control_response", "response": ["subtype": "success", "request_id": requestID, "response": r]])
         pending.remove(requestID)
+        SessionActivity.shared.approvalAnswered(requestID)
         if pending.isEmpty, heldPeerMessages.isEmpty, status == .waiting {
             status = inActiveTurn ? .working : .idle
         }
@@ -1822,9 +1915,11 @@ final class ChatSession {
         }
         if appleModel != nil { return }   // Apple 模型沒有強度可調
         if agyModel != nil || copilotModel != nil {
-            if agy != nil || steeringDrain != nil || copilot != nil {
-                if status == .idle {
-                    restartAgyIfIdle()
+            if steeringDrain != nil {
+                onEffortNotice?(L("已重開，用\(label)"))      // 新程序還沒開，開的時候就會帶新的強度
+            } else if agy != nil || copilot != nil {
+                if canRestartForSettingsNow {
+                    restartForSettings()
                     onEffortNotice?(L("已重開，用\(label)"))
                 } else {
                     restartForEffortWhenIdle = true
@@ -1835,8 +1930,9 @@ final class ChatSession {
             }
             return
         }
-        guard isRunning, let value else { return }
-        if !write(["type": "user", "message": ["role": "user", "content": "/effort \(value)"]]) {
+        guard isRunning else { return }
+        // nil＝回到 Claude 的設定：/effort auto 只清掉這個程序的強度（實測不改 settings.json）
+        if !write(["type": "user", "message": ["role": "user", "content": "/effort \(value ?? "auto")"]]) {
             effort = previous
             onEffortNotice?(L("沒辦法送出思考強度設定"))
         }
@@ -1911,10 +2007,11 @@ final class ChatSession {
             return true
         }   // 沒有工具，權限模式用不到
         if agy != nil || steeringDrain != nil {
-            if status == .idle {
+            // 正在重開（steeringDrain）：新程序還沒開，開的時候就會帶新的模式
+            if steeringDrain != nil || canRestartForSettingsNow {
                 permissionMode = mode
                 if pendingPermissionMode != nil { pendingPermissionMode = nil; onPendingPermissionMode?(nil) }
-                restartAgyIfIdle()
+                if steeringDrain == nil { restartForSettings() }
                 return true
             }
             // agy 正在這一輪執行中：實際程序仍以舊模式跑，等閒置重開時才正式切換並寫回 Store
@@ -1976,7 +2073,7 @@ final class ChatSession {
         permissionMode = "bypassPermissions"
         onPermissionMode?("bypassPermissions")
         terminate(reason: .settingRestart)
-        buffer = Data()   // 舊程序同一批剩下的輸出不再處理，免得蓋回舊模式
+        buffer = LineBuffer()   // 舊程序同一批剩下的輸出不再處理，免得蓋回舊模式
         onPermissionModeRestart?()
     }
 
@@ -1995,6 +2092,8 @@ final class ChatSession {
         fallbackGeneration = UUID()
         confirmedQuota = false
         if steeringDrain != nil { terminate(reason: .userStop); return }
+        // agy 兩輪之間（上一輪做完、下一則剛寫進去還沒回送）狀態是待命，但還有訊息在路上：一樣要停，並把沒做的全部退回
+        let agyHasMessages = agy.map { $0.hasIncompleteTurn || !agyDeferredUserWrites.isEmpty } ?? false
         cancelAgyRetry()
         guard isRunning else {
             clearStuckWorkingStatus()
@@ -2006,7 +2105,7 @@ final class ChatSession {
             }
             return
         }
-        guard status != .idle else {
+        guard status != .idle || agyHasMessages else {
             onStatus?(.idle)
             return
         }
@@ -2016,7 +2115,7 @@ final class ChatSession {
         // agy 沒有「停下這一輪」的指令：直接關掉，下一則用 --conversation 接回去
         if let agy {
             agy.recordStop()
-            if let t = agy.interruptedText() { agyCancelled.append(t) }
+            agyCancelled += agy.interrupted()
             emit(["type": "user", "message": ["role": "user", "content": "[Request interrupted by user]"]])
             emit(["type": "result", "subtype": "stopped", "stopped": true, "is_error": false, "result": L("已停止")])
             terminate(reason: .userStop)
@@ -2035,9 +2134,113 @@ final class ChatSession {
         if wasAlreadyIdle && status == .idle { onStatus?(.idle) }
     }
 
-    /// agy 開了就不能換模式、強度（copilot 不能換強度）：閒著就先關掉，下一則訊息用新的參數開（做到一半的就等下一次）
-    private func restartAgyIfIdle() {
-        if status == .idle { terminate(reason: .settingRestart) }
+    // MARK: 設定重開與排隊的訊息（agy、Copilot 共用的唯一關卡）
+    //
+    // agy 開了就不能換模式、強度，copilot 不能換強度，都要重開。原則：排隊中的訊息不無聲消失、也不重複送。
+    // 還沒交給引擎的留在本機（agyDeferredUserWrites、CopilotBridge.queue），重開後照順序送進新程序；
+    // 已經寫進管線、不確定有沒有被讀到的不自動重送，走 onLost 放回寄件匣讓使用者決定。
+
+    /// 閒著、而且沒有已寫進管線但還沒開始的訊息
+    private var canRestartForSettingsNow: Bool { status == .idle && agy?.hasIncompleteTurn != true }
+
+    private func applyPendingAgyMode() {
+        guard agyModel != nil, let mode = pendingPermissionMode else { return }
+        permissionMode = mode
+        pendingPermissionMode = nil
+        onPendingPermissionMode?(nil)
+        onPermissionMode?(mode)
+    }
+
+    private func restartForSettings() {
+        restartForEffortWhenIdle = false
+        guard status == .idle, steeringDrain == nil else { return }
+        let queued: [[String: Any]]
+        if let agy {
+            queued = agy.requiresRestart || agy.hasIncompleteTurn ? [] : agyDeferredUserWrites
+        } else {
+            queued = copilot?.takeQueuedMessages() ?? []
+        }
+        guard !queued.isEmpty, process != nil else { terminate(reason: .settingRestart); return }
+        reopen(resending: queued, reason: ChatTerminationReason.settingRestart.rawValue, steered: false)
+        onTerminated?()
+    }
+
+    /// 這輪做完：把下一則排隊的交給 agy（一次一則，重開、停止時其餘的才收得回來）
+    private func sendNextAgyMessage() {
+        guard let agy, steeringDrain == nil, agy.canAcceptNext, !agyDeferredUserWrites.isEmpty else { return }
+        let next = agyDeferredUserWrites.removeFirst()
+        guard let wire = agy.outgoing(next) else { return }
+        if !rawWrite(wire) { terminate(reason: .agyErrorRestart); return }
+        watchAgySilence()
+    }
+
+    /// agy 這一輪多久完全沒有輸出，就不再扣著後面排隊的訊息。
+    /// 沒有文件保證每則都會回 result，所以要有出路：取「可能卡住」監看預設值（5 分鐘）的兩倍，先提醒、再退回；工具跑著時本來就會安靜（編譯、測試），放寬到三倍。
+    var agySilenceLimit: TimeInterval = 10 * 60
+    private var agySilenceCheck: DispatchWorkItem?
+    private func watchAgySilence() {
+        agySilenceCheck?.cancel()
+        agySilenceCheck = nil
+        guard let agy, !agyDeferredUserWrites.isEmpty else { return }
+        let quiet = ProcessInfo.processInfo.systemUptime - agy.lastEventAt
+        let limit = agy.toolRunning ? agySilenceLimit * 3 : agySilenceLimit
+        // 一定非同步：這裡可能正在 send 裡，畫面還沒清掉輸入框，同步退回會被接著清掉
+        let item = DispatchWorkItem { [weak self, weak agy] in
+            guard let self, let agy, self.agy === agy else { return }
+            let quiet = ProcessInfo.processInfo.systemUptime - agy.lastEventAt
+            if quiet >= (agy.toolRunning ? self.agySilenceLimit * 3 : self.agySilenceLimit) { self.returnHeldAgyMessages() }
+            else { self.watchAgySilence() }
+        }
+        agySilenceCheck = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, limit - quiet), execute: item)
+    }
+
+    /// 還沒交給 agy 的那幾則退回寄件匣（輸入框空著就直接放回）。正在跑的那輪不動；它之後才回結果也沒有東西可以再送
+    private func returnHeldAgyMessages() {
+        let held = Set(agyDeferredUserWrites.compactMap { ($0["uuid"] as? String)?.lowercased() })
+        agyDeferredUserWrites.removeAll()
+        if let id = shutdownID, held.contains(id) { shutdownDisconnected() }
+        let lost = unacked.filter { held.contains($0.uuid) }
+        unacked.removeAll { held.contains($0.uuid) }
+        guard !lost.isEmpty else { return }
+        emit(["type": "system", "subtype": "api_retry",
+              "message": L("agy 很久沒有回應，後面排隊的 \(lost.count) 則沒有送出，已退回。要繼續請先按停止，再重新送。")])
+        onLost?(lost)
+        for m in lost { resolveDelivery(m.uuid, acknowledged: false) }
+    }
+
+    /// 結束舊程序，確認它真的停了才開新的，把 queue 照順序送進去
+    private func reopen(resending queue: [[String: Any]], reason: String, steered: Bool) {
+        steeringWrites = queue
+        cancelAgyRetry()
+        restartForEffortWhenIdle = false
+        applyPendingAgyMode()
+        if let t = conversationTag { BrowserServer.shared.revokeScopedTokens(conv: t) }
+        if let p = process { logProcessExitOnce(process: p, pid: p.processIdentifier, reason: reason) }
+        agy = nil
+        copilot?.close()
+        copilot = nil
+        currentTurnSawRateLimit = false
+        currentTurnSawApiError = false
+        drainProcess { [weak self] drain in
+            guard let self, self.steeringDrain === drain else { return }
+            self.steeringDrain = nil
+            let messages = self.steeringWrites
+            self.steeringWrites = []
+            guard !drain.isAlive, self.agyModel != nil || self.copilotModel != nil, self.start() else {
+                self.failUnacknowledgedInputs()
+                self.clearStuckWorkingStatus()
+                return
+            }
+            if steered { self.agy?.steered = true }
+            if !messages.isEmpty {
+                self.inActiveTurn = true
+                self.status = .working
+            }
+            for message in messages {
+                if !self.write(message) { self.terminate(reason: .agyErrorRestart); return }
+            }
+        }
     }
 
     /// 組合啟動 Claude 時透過 `--append-system-prompt` 帶入的完整提示文字。
@@ -2114,33 +2317,12 @@ final class ChatSession {
     }
 
     private func steerAgy(_ uuid: String, newMessage: [String: Any]? = nil) -> Bool {
-        guard steeringDrain == nil, let agy, let p = process, p.isRunning,
+        guard steeringDrain == nil, let agy, process?.isRunning == true,
               agyConversation?.isEmpty == false,
               let queue = agy.steeringQueue(first: uuid, additional: agyDeferredUserWrites + (newMessage.map { [$0] } ?? []))
         else { return false }
-        steeringWrites = queue
-        cancelAgyRetry()
         agy.recordStop()
-        if let t = conversationTag { BrowserServer.shared.revokeScopedTokens(conv: t) }
-        logProcessExitOnce(process: p, pid: p.processIdentifier, reason: "插話")
-        self.agy = nil
-        currentTurnSawRateLimit = false
-        currentTurnSawApiError = false
-        drainProcess { [weak self] drain in
-            guard let self, self.steeringDrain === drain else { return }
-            self.steeringDrain = nil
-            let messages = self.steeringWrites
-            self.steeringWrites = []
-            guard !drain.isAlive, self.agyModel != nil, self.start(), let bridge = self.agy else {
-                self.failUnacknowledgedInputs()
-                self.clearStuckWorkingStatus()
-                return
-            }
-            bridge.steered = true
-            for message in messages {
-                if !self.write(message) { self.terminate(reason: .agyErrorRestart); return }
-            }
-        }
+        reopen(resending: queue, reason: "插話", steered: true)
         return true
     }
 
@@ -2161,6 +2343,8 @@ final class ChatSession {
         fallbackGeneration = UUID()
         confirmedQuota = false
         recordAccountHistory()
+        pendingFork = nil
+        restartForEffortWhenIdle = false      // 都要關了，下次開就是新設定
         steeringDrain = nil
         steeringWrites = []
         cancelAgyRetry()
@@ -2181,7 +2365,9 @@ final class ChatSession {
         let waiting = settingRequests.values; settingRequests.removeAll(); waiting.forEach { $0(false) }
         let waitingMcp = mcpRequests.values; mcpRequests.removeAll(); waitingMcp.forEach { $0(nil) }
         agy = nil
+        codex?.close()
         codex = nil
+        copilot?.close()      // 這裡可能正在它的 reply 裡（result → 待命 → 設定重開）：關上才不會回去後又取下一則
         copilot = nil
         mlx?.close()
         mlx = nil
@@ -2239,27 +2425,18 @@ final class ChatSession {
         }
         let obj = obj
         if let agy {
-            // 重試等待時先留住新訊息；退避計時器送出重試訊息後才依序寫入這些訊息。
-            if agy.retryAwaitingSend, obj["type"] as? String == "user", obj["uuid"] != nil, obj["agyRetry"] as? Bool != true {
+            // 這輪還沒做完（含重試等待）：先留在本機排隊，做完才寫下一則（sendNextAgyMessage）。
+            if obj["type"] as? String == "user", obj["uuid"] != nil, obj["agyRetry"] as? Bool != true,
+               !agy.canAcceptNext || !agyDeferredUserWrites.isEmpty {
                 agyDeferredUserWrites.append(obj)
-                AgyBridge.recordTestProbe(["event": "queued_during_retry", "conversation": claudeSession.uuidString.lowercased(),
+                watchAgySilence()
+                if agy.retryAwaitingSend { AgyBridge.recordTestProbe(["event": "queued_during_retry", "conversation": claudeSession.uuidString.lowercased(),
                                            "uuid": obj["uuid"] as? String ?? "",
-                                           "text": (obj["message"] as? [String: Any]).flatMap { $0["content"] as? String } ?? ""])
+                                           "text": (obj["message"] as? [String: Any]).flatMap { $0["content"] as? String } ?? ""]) }
                 return true
             }
-            // outgoing 會把內部事件轉成 agy wire 格式並移除標記；先保存，
-            // 才能在重試訊息寫入後 flush 等待期間收到的插話。
-            let retry = obj["agyRetry"] as? Bool == true
             guard let wire = agy.outgoing(obj) else { return true }
-            guard rawWrite(wire) else { return false }
-            if retry {
-                let deferred = agyDeferredUserWrites
-                agyDeferredUserWrites.removeAll()
-                for queued in deferred {
-                    guard let wire = agy.outgoing(queued), rawWrite(wire) else { return false }
-                }
-            }
-            return true
+            return rawWrite(wire)
         }
         return rawWrite(obj)
     }
@@ -2291,11 +2468,19 @@ final class ChatSession {
         return true
     }
 
+    /// 測試用：把一塊輸出當成從程序的管線讀到的
+    func receiveForTest(_ d: Data) { received(d) }
+
+    /// 程序不會再輸出了：最後一行沒有換行也要收。半截的（解析不了）不算一行，丟掉，也不當成協定錯誤
+    private func finishOutput() {
+        let rest = buffer.finish()
+        guard !rest.isEmpty, (try? JSONSerialization.jsonObject(with: rest)) is [String: Any] else { return }
+        received(rest + Data([0x0a]))
+    }
+
     private func received(_ d: Data) {
         buffer.append(d)
-        while let nl = buffer.firstIndex(of: 0x0a) {
-            let lineData = buffer[buffer.startIndex..<nl]
-            buffer.removeSubrange(buffer.startIndex...nl)
+        while let lineData = buffer.next() {
             if lineData.isEmpty { continue }
             guard let line = String(data: lineData, encoding: .utf8),
                   let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
@@ -2397,16 +2582,28 @@ final class ChatSession {
         track(["type": "assistant"])
     }
 
+    /// Claude 的背景工作通知：system/task_notification，或帶 origin.kind 的 user 事件；
+    /// 沒帶來源欄位的舊版，整則以 <task-notification> 開頭才算（內文提到不算）
+    static func isTaskNotification(_ event: [String: Any]) -> Bool {
+        if event["type"] as? String == "system" { return event["subtype"] as? String == "task_notification" }
+        guard event["type"] as? String == "user" else { return false }
+        if let kind = (event["origin"] as? [String: Any])?["kind"] as? String { return kind == "task-notification" }
+        func isNote(_ text: String?) -> Bool {
+            text?.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<task-notification>") == true
+        }
+        let message = event["message"] as? [String: Any] ?? [:]
+        if let text = message["content"] as? String { return isNote(text) }
+        return (message["content"] as? [[String: Any]] ?? []).contains { isNote($0["text"] as? String) }
+    }
+
     private func track(_ o: [String: Any], isSwallowedRename: Bool = false) {
-        // Claude 的背景工作回報不是模型新一輪輸出。通知可能是 system/task_notification，
-        // 也可能以 user 事件包在 <task-notification> 標籤內；不能讓它把 result 後的 idle 拉回 working。
+        confirmForkIfReady(o)
+        // Claude 的背景工作回報不是模型新一輪輸出；不能讓它把 result 後的 idle 拉回 working。
+        // 我們自己送出去的那則回送（uuid 對得上）一律當一般訊息：裡面貼到通知的標籤時，以前送達確認會被吃掉
         func isBackgroundNotification(_ event: [String: Any]) -> Bool {
-            if event["type"] as? String == "system", event["subtype"] as? String == "task_notification" { return true }
-            guard event["type"] as? String == "user" else { return false }
-            let message = event["message"] as? [String: Any] ?? [:]
-            if let text = message["content"] as? String { return text.contains("<task-notification>") }
-            let blocks = message["content"] as? [[String: Any]] ?? []
-            return blocks.contains { ($0["text"] as? String)?.contains("<task-notification>") == true }
+            if event["isReplay"] as? Bool == true, let u = (event["uuid"] as? String)?.lowercased(),
+               shutdownIDs.contains(u) || unacked.contains(where: { $0.uuid == u }) { return false }
+            return Self.isTaskNotification(event)
         }
         if isBackgroundNotification(o) { expectBackgroundFollowUp(); return }
         if o["type"] as? String == "system", o["subtype"] as? String == "background_tasks_changed" {
@@ -2704,16 +2901,31 @@ enum PermissionMode {
         mode == "bypassPermissions" || isSilentAuto(engine: engine, mode: mode)
     }
 
+    /// 換到另一個引擎後要不要把模式降回 default：「全部不問」一律不沿用；換過去後 auto 等於全都不問（agy、Copilot）而這段沒確認過也不沿用。
+    /// stored 為 nil＝沒選過：換到 Copilot 時本來就是每次都問（effectiveMode），不用改存檔，換回 Claude 仍照一般預設。電腦選單、codenv-todo model、手機換模型都用這一條。
+    static func dropsOnEngineSwitch(toCategory category: String, stored: String?, generalDefault: String?, confirmed: Bool) -> Bool {
+        if stored == "bypassPermissions" { return true }
+        guard !confirmed, let engine = engine(category: category) else { return false }
+        return isSilentAuto(engine: engine, mode: effectiveMode(category: category, stored: stored, generalDefault: generalDefault))
+    }
+
     /// 一般新聊天室預設（Prefs.permissionMode）的有效模式：無效或 nil 收緊為 "default"。
     static func effectiveGeneralDefault(_ generalDefault: String?) -> String {
         guard let generalDefault, isValidMode(generalDefault) else { return "default" }
         return generalDefault
     }
 
-    /// 聊天室的有效權限（§10.1）：存檔非 nil 且有效用存檔值，存檔 nil 走一般預設，無法辨識收緊為 "default"。
-    static func effectiveMode(stored: String?, generalDefault: String?) -> String {
+    /// 聊天室的有效權限（§10.1）：存檔非 nil 且有效用存檔值，無法辨識收緊為 "default"；存檔 nil（沒選過）走一般預設，
+    /// 但 Copilot 最寬只到 "default"：一般預設的 auto 對它等於全部放行，沒選過不能當成同意；一般預設是 "plan" 就維持更嚴的 "plan"。
+    /// agy 不改：它在 codenv 用的模式不會詢問（askIgnored），改成 "default" 只會變成畫面寫要問、實際照做。
+    /// agy、Copilot 的啟動，以及所有引擎的畫面、換引擎、總指揮的權限比較都走這裡。只算不存，存檔維持 nil。
+    /// 例外是另外三家的啟動，它們自己接一般預設，不要改成走這裡：
+    /// - Claude（claudePermissionArguments）：存檔和一般預設都沒設時不帶 --permission-mode，讓 Claude 用自己的設定；帶 "default" 會蓋掉它。
+    /// - Codex、本機模型（CodexBridge／LocalBridge.mode）：直接收 nil，由它們自己決定沒設時怎麼問。
+    static func effectiveMode(category: String, stored: String?, generalDefault: String?) -> String {
         if let stored { return isValidMode(stored) ? stored : "default" }
-        return effectiveGeneralDefault(generalDefault)
+        let general = effectiveGeneralDefault(generalDefault)
+        return engine(category: category) == .copilot && general != "plan" ? "default" : general
     }
 
     /// 同引擎權限寬鬆度排序（§10.2）：
@@ -2795,9 +3007,24 @@ enum PermissionMode {
         isSilentAuto(engine: engine, mode: mode) ? L("全都不問") : L("全部不問")
     }
 
+    /// agy 1.6.2 實測（12/22）：「每次都問」「改檔不問」都不會停下來問，指令和改檔直接執行；只有「只規劃」會停。畫面要照實寫。
+    static func askIgnored(engine: Engine, mode: String) -> Bool {
+        engine == .agy && (mode == "default" || mode == "acceptEdits")
+    }
+    /// 選了會問的模式、實際卻不會問時的說明。電腦的按鈕提示和手機的提醒都用這一句；其他情況是 nil
+    static func askIgnoredWarning(engine: Engine, mode: String) -> String? {
+        askIgnored(engine: engine, mode: mode) ? L("agy 在 codenv 裡目前不會詢問，指令和改檔都會直接執行。要它先別動手，用「只規劃」。") : nil
+    }
+    /// 輸入框按鈕的寫法，由長到短；放不下就用下一個，最重要的「會直接執行」一定留著。完整的字在提示裡
+    static func buttonLabels(_ m: String, engine: Engine, pending: Bool) -> [String] {
+        let tail = pending ? L("（待生效）") : "", full = label(m, engine: engine) + tail
+        return askIgnored(engine: engine, mode: m) ? [full, L("直接執行") + tail, L("直接執行")] : [full]
+    }
+
     /// 不帶符號的模式名稱（資訊卡、codenv-todo 輸出用）
     static func displayName(engine: Engine, mode: String) -> String {
         if isSilentAuto(engine: engine, mode: mode) { return L("全都不問") }
+        if askIgnored(engine: engine, mode: mode) { return displayName(engine: .claude, mode: mode) + L("（agy 會直接執行）") }
         switch mode {
         case "acceptEdits": return L("改檔不問")
         case "plan": return L("只規劃")
@@ -2818,6 +3045,7 @@ enum PermissionMode {
     /// 輸入框上那顆按鈕的字
     static func label(_ m: String, engine: Engine = .claude) -> String {
         if isSilentAuto(engine: engine, mode: m) { return L("⏵⏵ 全都不問") }
+        if askIgnored(engine: engine, mode: m) { return label(m) + L("（agy 會直接執行）") }
         switch m {
         case "acceptEdits": return L("⏵⏵ 改檔不問")
         case "plan": return L("⏸ 只規劃")
@@ -2833,6 +3061,7 @@ enum PermissionMode {
     }
     /// 按各引擎實際收到的權限參數說明模式；僅供按鈕提示，不參與權限決策。
     static func tooltip(engine: Engine, mode: String) -> String {
+        if let warning = askIgnoredWarning(engine: engine, mode: mode) { return warning }
         switch (engine, mode) {
         case (.claude, "default"): return L("每次都問（Claude）：執行需要權限的操作前會詢問")
         case (.claude, "acceptEdits"): return L("改檔不問（Claude）：自動接受檔案編輯；其他需要權限的操作仍會詢問")
@@ -2844,8 +3073,6 @@ enum PermissionMode {
         case (.codex, "plan"): return L("只規劃（Codex）：唯讀沙盒；需要寫入時由 Codex 申請升權")
         case (.codex, "auto"): return L("自動（Codex）：專案資料夾內改檔、跑指令不問；要動資料夾外或連網才問")
         case (.codex, "bypassPermissions"): return L("全部不問（Codex）：不詢問核准，使用完整磁碟存取")
-        case (.agy, "default"): return L("每次都問（Hydrogen／agy）：不加略過權限參數，依 agy 預設詢問")
-        case (.agy, "acceptEdits"): return L("改檔不問（Hydrogen／agy）：使用 agy 的 accept-edits 模式")
         case (.agy, "plan"): return L("只規劃（Hydrogen／agy）：使用 agy 的 plan 模式")
         case (.agy, "auto"): return L("全都不問（Hydrogen／agy）：所有指令與寫檔（含專案外）都直接放行，不詢問")
         case (.copilot, "auto"): return L("全都不問（Copilot）：所有權限請求（含任意指令、寫入專案外）都直接放行，不詢問")
@@ -2952,7 +3179,8 @@ func resolveNewChatPermission(
             return ResolvedChatPermission(mode: "default", source: "每次都問")
         }
         if followGeneral {
-            return ResolvedChatPermission(mode: mode, source: "預設（跟一般新聊天室）")
+            // Copilot：使用者自己開、沒選過模式的聊天室是每次都問，跟這裡不一樣，來源要講清楚跟的是哪個設定
+            return ResolvedChatPermission(mode: mode, source: engine == .copilot ? "預設（跟「Claude 動檔案、跑指令前」）" : "預設（跟一般新聊天室）")
         }
         return ResolvedChatPermission(mode: mode, source: "預設")
     }
@@ -2977,7 +3205,7 @@ func resolveNewChatPermission(
                     base = ResolvedChatPermission(mode: stored, source: source)
                 }
             } else {
-                let effectiveOld = PermissionMode.effectiveGeneralDefault(generalDefault)
+                let effectiveOld = PermissionMode.effectiveMode(category: predecessor.modelCategory, stored: nil, generalDefault: generalDefault)
                 let source = PermissionMode.isSilentAuto(engine: engine, mode: effectiveOld)
                     ? "沿用舊格（\(oldTitle)，全都不問）"
                     : "沿用舊格（\(oldTitle)）"

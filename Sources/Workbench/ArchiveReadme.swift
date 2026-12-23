@@ -94,7 +94,60 @@ enum ArchiveReadme {
     static func existingReadme(for id: UUID) -> URL? {
         let suffix = "-\(id.uuidString.prefix(6).lowercased()).md"
         return (try? FileManager.default.contentsOfDirectory(at: outputDirectory, includingPropertiesForKeys: nil))?
-            .first { $0.lastPathComponent.lowercased().hasSuffix(suffix) }
+            .first { $0.lastPathComponent.lowercased().hasSuffix(suffix) && placeholderText($0) == nil }
+    }
+
+    // MARK: 沙盒聊天室「沒有摘要」的說明
+    // 沙盒聊天室只能在沙盒裡寫摘要，寫不成時沒有別的模型可以退，所以在 README 的位置留一份說明原因的檔。
+    // 它不算 README（existingReadme 跳過），之後補上摘要時就地換掉。
+
+    /// 說明檔的第一行；真的 README 第一行一定是「# 標題」，不會認錯
+    private static let placeholderMark = "<!-- codenv：沒有摘要 -->"
+
+    /// 是說明檔就回傳內容，不是就回 nil（安全讀取：捷徑不算）
+    private static func placeholderText(_ url: URL) -> String? {
+        guard case .data(let data) = UnattendedModeStore.safeReadRegularFile(url), data.starts(with: Data(placeholderMark.utf8)) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// 這段聊天室自己的說明檔（檔名只有 id 前 6 碼，再核對內容的完整 id，不拿別段的來蓋）
+    private static func placeholder(for id: UUID) -> URL? {
+        ((try? FileManager.default.contentsOfDirectory(at: outputDirectory, includingPropertiesForKeys: nil)) ?? []).first { url in
+            url.lastPathComponent.lowercased().contains("-\(id.uuidString.prefix(6).lowercased())") && placeholderText(url)?.contains(idLine(id)) == true
+        }
+    }
+
+    private static func idLine(_ id: UUID) -> String { "- 聊天室 ID：\(id.uuidString)" }
+
+    /// 寫 README（或說明檔）：有說明檔就換掉它，不會留兩份
+    private static func write(_ text: String, for conversation: Conversation, date: Date, mark: String = "") throws -> URL {
+        let version = Edition.version.isEmpty ? "未提供" : Edition.version
+        let body = mark + """
+        # \(safeTitle(conversation.title))
+
+        - 封存日期：\(dateString(date))
+        - codenv 版本：\(redact(version))
+        \(idLine(conversation.id))
+
+        \(redact(text).trimmingCharacters(in: .whitespacesAndNewlines))
+        """
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let url = placeholder(for: conversation.id) ?? destination(title: safeTitle(conversation.title), id: conversation.id, date: date)
+        try Data(body.utf8).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return url
+    }
+
+    /// 留下「沒有摘要、原因是什麼」。寫不進去就算了：封存已經完成，原因也會進事件紀錄
+    private static func leavePlaceholder(for conversation: Conversation, reason: String) {
+        let text = """
+        **沒有摘要。**\(reason)
+
+        這是沙盒聊天室，摘要只能在沙盒裡寫，不會改用沙盒外的模型。聊天室和對話紀錄都還在。
+        要補摘要：把這段聊天室取消封存，再封存一次。補上之後這個檔的內容會換成摘要。
+        """
+        do { _ = try write(text, for: conversation, date: currentDate(), mark: placeholderMark + "\n") }
+        catch { EventLog.log("封存", "「沒有摘要」的說明寫入失敗（\(String(conversation.id.uuidString.prefix(8)))）：\(error.localizedDescription)") }
     }
 
     static func modificationDate(of url: URL) -> Date? {
@@ -141,8 +194,10 @@ enum ArchiveReadme {
 
     static func generate(_ conversation: Conversation, transcript: URL, completion: @escaping (URL?, Date?, String?) -> Void) {
         guard reserve(conversation.id) else { return }
+        let sandboxed = conversation.sandbox == true
         DispatchQueue.global(qos: .utility).async {
             guard let turns = readTurns(from: transcript) else {
+                if sandboxed { leavePlaceholder(for: conversation, reason: "讀不到聊天室紀錄。") }
                 finish(conversation.id, retry: true)
                 return DispatchQueue.main.async { completion(nil, nil, "讀不到聊天室紀錄") }
             }
@@ -154,39 +209,27 @@ enum ArchiveReadme {
             let transcriptText = formatTranscript(turns)
             let prompt = summaryPrompt(title: redact(conversation.title), transcript: transcriptText)
             captureProbePrompt(prompt, conversationID: conversation.id)
+            // 先寫著：App 在這中間結束的話，留下來的就是這句
+            if sandboxed { leavePlaceholder(for: conversation, reason: "摘要還沒寫完。這句一直在的話，表示 codenv 在寫的時候結束了。") }
             DispatchQueue.main.async {
                 summarize(prompt, conversation: conversation) { summary, error in
                     guard let summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        let why = error ?? "摘要模型沒有回覆"
+                        if sandboxed { leavePlaceholder(for: conversation, reason: why) }
                         finish(conversation.id, retry: true)
-                        completion(nil, nil, error ?? "摘要模型沒有回覆")
+                        completion(nil, nil, why)
                         return
                     }
                     let now = currentDate()
-                    let title = safeTitle(conversation.title)
-                    let url = destination(title: title, id: conversation.id, date: now)
-                    let version = Edition.version.isEmpty ? "未提供" : Edition.version
-                    let body = """
-                    # \(redact(title))
-
-                    - 封存日期：\(dateString(now))
-                    - codenv 版本：\(redact(version))
-                    - 聊天室 ID：\(conversation.id.uuidString)
-
-                    \(redact(summary).trimmingCharacters(in: .whitespacesAndNewlines))
-                    """
                     do {
-                        try FileManager.default.createDirectory(
-                            at: outputDirectory,
-                            withIntermediateDirectories: true,
-                            attributes: [.posixPermissions: 0o700]
-                        )
-                        try Data(body.utf8).write(to: url, options: .atomic)
-                        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                        let url = try write(summary, for: conversation, date: now)
                         finish(conversation.id, retry: false)
                         completion(url, now, nil)
                     } catch {
+                        let why = "README 寫入失敗（\(error.localizedDescription)）"
+                        if sandboxed { leavePlaceholder(for: conversation, reason: why) }
                         finish(conversation.id, retry: true)
-                        completion(nil, nil, "README 寫入失敗（\(error.localizedDescription)）")
+                        completion(nil, nil, why)
                     }
                 }
             }
@@ -265,6 +308,8 @@ enum ArchiveReadme {
     }
 
     private static func summarize(_ prompt: String, conversation: Conversation, completion: @escaping (String?, String?) -> Void) {
+        // 排在所有模型前面：沙盒聊天室的內容不能在沙盒外交給任何模型，包括本機模型、agy、Codex
+        if conversation.sandbox == true { return summarizeInSandbox(prompt, conversation: conversation, completion: completion) }
         if let testSummarizeHandler {
             testSummarizeHandler(prompt, conversation, completion)
             return
@@ -351,6 +396,24 @@ enum ArchiveReadme {
             summarizeLocally(prompt, model: model) { summary, error in
                 if let summary { completion(summary, nil) }
                 else { summarizeWithAgyIfAllowed(prompt, fallbackError: error, completion: completion) }
+            }
+        }
+    }
+
+    /// 沙盒聊天室：跟交接同一個入口，在 nono 裡跑 claude；不給工具、不接 MCP、不存對話。
+    /// 只給遮過的摘錄，用不到專案資料夾，所以在暫存資料夾裡跑，不開放專案資料夾。摘錄最多 32 KB，用最便宜的 Haiku
+    private static func summarizeInSandbox(_ prompt: String, conversation: Conversation, completion: @escaping (String?, String?) -> Void) {
+        guard conversation.claudeAccountID == nil else { return completion(nil, L("非預設帳號不支援沙盒")) }
+        DispatchQueue.global(qos: .utility).async {
+            let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("codenv-archive-summary", isDirectory: true)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let result = Handoff.runClaude(["-p", "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--output-format", "json", "--model", "haiku", prompt],
+                                           directory: directory.path, sandbox: true, notStarted: L("沙盒沒有啟動，封存摘要沒有執行："), category: "封存")
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let text): completion(text, nil)
+                case .failure(let why): completion(nil, why.message)
+                }
             }
         }
     }

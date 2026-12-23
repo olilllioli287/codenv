@@ -147,7 +147,7 @@ final class Health0922RunnerTests: XCTestCase {
         bridge.incoming([
             "jsonrpc": "2.0", "id": "permission-1", "method": "session/request_permission",
             "params": [
-                "toolCall": ["kind": "edit", "rawInput": ["path": "/tmp/outside-project/settings.json"]],
+                "toolCall": ["kind": "edit", "rawInput": ["path": "/tmp/outside-project/settings.json", "diff": "@@ -1 +1 @@\n-a\n+b\n"]],
                 "options": [
                     ["kind": "allow_once", "optionId": "allow"],
                     ["kind": "reject_once", "optionId": "reject"],
@@ -263,9 +263,11 @@ final class Health0922RunnerTests: XCTestCase {
         let fakeGit = dir.appendingPathComponent("fake-git")
         try writeExecutable("""
         #!/bin/sh
+        [ "$1" = --warm ] && exit 0
         printf '%s\\n' "$$" > '\(pidFile.path)'
         exec /usr/bin/sleep 60
         """, to: fakeGit)
+        try warmUpScript(fakeGit.path)
         let transcript = dir.appendingPathComponent("transcript.jsonl")
         try Data().write(to: transcript)
 
@@ -357,9 +359,11 @@ final class Health0922RunnerTests: XCTestCase {
         let fakeTool = bin.appendingPathComponent("fake-tool")
         try writeExecutable("""
         #!/bin/sh
+        [ "$1" = --warm ] && exit 0
         printf '%s\\n' "$$" > '\(pidFile.path)'
         exec /usr/bin/sleep 60
         """, to: fakeTool)
+        try warmUpScript(fakeTool.path)
 
         let finished = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {

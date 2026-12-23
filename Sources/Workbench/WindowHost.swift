@@ -1320,9 +1320,10 @@ final class WindowHost: NSViewController {
     }
 
     /// 版面重建時目前那格的輸入框會被重新掛上，焦點會掉回視窗本身（或沒有）：這種要交回；焦點在別的格也交回；
-    /// 只有焦點在這個 WindowHost 外面（側欄、搜尋欄）才不搶
-    private static func shouldReclaimFocus(_ r: NSResponder?, host: NSView, frame: NSView) -> Bool {
+    /// 焦點在這個 WindowHost 外面（側欄、搜尋欄）或在畫面上的右欄裡（右欄搜尋框）不搶
+    private static func shouldReclaimFocus(_ r: NSResponder?, host: NSView, frame: NSView, rightColumn: NSView?) -> Bool {
         guard let v = r as? NSView else { return true }
+        if let rightColumn, v.isDescendant(of: rightColumn) { return false }
         return v.isDescendant(of: host) && !v.isDescendant(of: frame)
     }
 
@@ -1598,7 +1599,7 @@ final class WindowHost: NSViewController {
         }
         if let f = w.focused, let frame = frames[f], let pane = frame.content as? any ConversationPane,
            let win = view.window,
-           switchedPane || Self.shouldReclaimFocus(win.firstResponder, host: view, frame: frame) {
+           switchedPane || Self.shouldReclaimFocus(win.firstResponder, host: view, frame: frame, rightColumn: petColumnVisible ? petColumn : nil) {
             win.makeFirstResponder(pane.focusTarget)
         }
     }

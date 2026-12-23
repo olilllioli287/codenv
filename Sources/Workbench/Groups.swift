@@ -59,8 +59,10 @@ extension Store {
 
     /// 組屬於哪個總指揮：涵蓋它的組裡「最深」的那個勝出（A 組在 B 組底下，但另一個總指揮涵蓋 A → 歸那一個）。
     /// 獨立專區群組（含巢狀情況下的單字專區）一律最先排除，不受總指揮涵蓋；其餘沒有涵蓋的歸「其他」總指揮兜底（阿公 11/7）
-    func commanderSessionID(forGroup g: UUID) -> UUID? {
+    /// excluding：假設這個總指揮不在了會歸誰（刪除前的說明用同一套規則算，不另外寫一份）
+    func commanderSessionID(forGroup g: UUID, excluding gone: UUID? = nil) -> UUID? {
         if isInSpecialAreaGroup(g) { return nil }
+        let sessions = gone.map { id in self.sessions.filter { $0.id != id } } ?? self.sessions
         var best: (id: UUID, depth: Int)?
         for s in sessions where s.area == nil {
             for r in s.groups ?? [] where isGroup(g, within: r) {

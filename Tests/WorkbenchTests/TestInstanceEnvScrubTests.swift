@@ -22,4 +22,27 @@ final class TestInstanceEnvScrubTests: XCTestCase {
             XCTAssertFalse(ClaudeEnvironment.shouldScrubInheritedEnvironmentKey(key), key)
         }
     }
+
+    /// 直接繼承行程環境的子程序，實際跑 codenv-todo／codenv-browser 的路徑判定：都要落在測試資料夾。
+    func testInheritedEnvironmentKeepsToolsInsideStateDir() throws {
+        let state = "/private/tmp/codenv-test/env-probe"
+        let env = ClaudeTestRoots.isolationVariables(state: state, home: state + "/.claude")
+        let scripts = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("scripts")
+        // 只執行腳本裡決定路徑的那一行，不碰任何檔案。
+        for (tool, prefix, expected) in [("codenv-todo", "FILE = ", state + "/collab.json"),
+                                         ("codenv-browser", "DIR = ", state + "/browser")] {
+            let source = try String(contentsOf: scripts.appendingPathComponent(tool), encoding: .utf8)
+            let line = try XCTUnwrap(source.split(separator: "\n").first { $0.hasPrefix(prefix) })
+            let p = Process(), out = Pipe()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            p.arguments = ["-c", "import os\n\(line)\nprint(\(prefix.prefix { $0 != " " }))"]
+            p.environment = env.merging(["PATH": "/usr/bin:/bin", "HOME": "/fake-formal-home", "PYTHONIOENCODING": "utf-8"]) { a, _ in a }
+            p.standardOutput = out
+            try p.run()
+            let got = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            XCTAssertEqual(got.trimmingCharacters(in: .whitespacesAndNewlines), expected, tool)
+        }
+    }
 }

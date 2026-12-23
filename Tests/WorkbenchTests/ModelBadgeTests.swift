@@ -13,7 +13,7 @@ final class ModelBadgeTests: XCTestCase {
     }
 
     func testNewCliCommandsAndBadges() {
-        assertCommand("agyp --model gemini-4-neon-xhigh", tag: "Gemini 4 Neon・xhigh", tab: .gemini, text: "Neon・xhigh")
+        assertCommand("agyp --model gemini-4-neon-xhigh", tag: "agy Gemini 4 Neon・xhigh", tab: .agy, text: "Neon・xhigh")
         assertCommand("dspublic --public -m deepseek-flash", tag: "DeepSeek deepseek-flash", tab: .deepseek, text: "Flash")
         assertCommand("qwenapi --public", tag: "Qwen", tab: .qwen, text: "")
         assertCommand("qwenapi --public -m qwen4-max", tag: "Qwen qwen4-max", tab: .qwen, text: "Qwen4 Max")
@@ -21,13 +21,13 @@ final class ModelBadgeTests: XCTestCase {
         assertCommand("dsfree \"x\"", tag: "DeepSeek", tab: .deepseek, text: "")
         assertCommand("groqfree", tag: "Groq", tab: .groq, text: "")
         assertCommand("groqfree -m llama-3.3-70b", tag: "Groq llama-3.3-70b", tab: .groq, text: "Llama 3.3 70b")
-        assertCommand("gemfree", tag: "Gemini", tab: .gemini, text: "")
+        assertCommand("gemfree", tag: "Gemini API（免費）", tab: .gemini, text: "API（免費）")
         assertCommand("gemfree -m gemini-3.8-flash", tag: "Gemini 3.8 Flash", tab: .gemini, text: "3.8 Flash")
         assertCommand("echo x | dspublic --public", tag: "DeepSeek", tab: .deepseek, text: "")
         assertCommand("cat diff.txt | dspublic --public -m deepseek-flash", tag: "DeepSeek deepseek-flash", tab: .deepseek, text: "Flash")
-        assertCommand("AGYP_ACCOUNT=agy2 agyp --model gemini-4-neon-xhigh -p hi", tag: "Gemini 4 Neon・xhigh", tab: .gemini, text: "Neon・xhigh")
-        assertCommand("agyp --model claude-sonnet-5-5-high", tag: "Claude Sonnet 5.5・high", tab: .claude, text: "Sonnet 5.5・high")
-        assertCommand("agyp -p hi", tag: "agy", tab: .gemini, text: "agy")
+        assertCommand("AGYP_ACCOUNT=agy2 agyp --model gemini-4-neon-xhigh -p hi", tag: "agy Gemini 4 Neon・xhigh", tab: .agy, text: "Neon・xhigh")
+        assertCommand("agyp --model claude-sonnet-5-5-high", tag: "agy Claude Sonnet 5.5・high", tab: .agy, text: "Sonnet 5.5・high")
+        assertCommand("agyp -p hi", tag: "agy", tab: .agy, text: "agy")
     }
 
     func testMentionedOnlyCommandsAreIgnored() {
@@ -38,9 +38,9 @@ final class ModelBadgeTests: XCTestCase {
     }
 
     func testExistingCommandsRegression() {
-        assertCommand("agy --model gemini-4-argon-high", tag: "Gemini 4 Argon・high", tab: .gemini, text: "Argon・high")
-        assertCommand("agyp --model gemini-4-carbon-high", tag: "Gemini 4 Carbon・high", tab: .gemini, text: "Carbon・high")
-        assertCommand("agy --model gemini-4-hydrogen-xhigh", tag: "Gemini 4 Hydrogen・xhigh", tab: .gemini, text: "Hydrogen・xhigh")
+        assertCommand("agy --model gemini-4-argon-high", tag: "agy Gemini 4 Argon・high", tab: .agy, text: "Argon・high")
+        assertCommand("agyp --model gemini-4-carbon-high", tag: "agy Gemini 4 Carbon・high", tab: .agy, text: "Carbon・high")
+        assertCommand("agy --model gemini-4-hydrogen-xhigh", tag: "agy Gemini 4 Hydrogen・xhigh", tab: .agy, text: "Hydrogen・xhigh")
         assertCommand("codex -m gpt-6-luna", tag: "Codex gpt-6-luna", tab: .chatgpt, text: "Luna 6")
         assertCommand("copilot -p hi", tag: "Copilot", tab: .copilot, text: "")
         assertCommand("python3 -m mlx_lm.generate", tag: L("本機"), tab: .local, text: L("本機"))
@@ -50,6 +50,7 @@ final class ModelBadgeTests: XCTestCase {
         let expected: [ModelTab] = [.claude, .gemini, .chatgpt, .copilot, .local]
         XCTAssertEqual(ModelTab.popoverCases, expected)
         XCTAssertEqual(ModelTab.popoverCases.count, 5)
+        XCTAssertEqual(ModelTab.popoverCases.map(\.popoverMark), [.claude, .agy, .chatgpt, .copilot, .local], "Gemini 那頁列的都是經 agy 跑的")
 
         let model = ModelPanelModel()
         model.sections = [
@@ -66,6 +67,19 @@ final class ModelBadgeTests: XCTestCase {
     private static func privateIconPresent(_ name: String) -> Bool {
         let u = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/icons/\(name).svg")
         return FileManager.default.fileExists(atPath: u.path)
+    }
+
+    /// 沒裝 Antigravity.app：終端機符號（跟著字色）加文字 agy；裝了就是彩色的 A、只寫模型
+    func testAgyMarkWithoutTheApp() throws {
+        let fallback = try XCTUnwrap(AppIcons.agyMark(nil)), a = NSImage(size: NSSize(width: 8, height: 8))
+        XCTAssertTrue(fallback.template)
+        XCTAssertGreaterThan(fallback.image.size.width, 0)
+        XCTAssertFalse(fallback.image === ModelTab.gemini.image)
+        XCTAssertTrue(AppIcons.agyMark(a)?.image === a); XCTAssertEqual(AppIcons.agyMark(a)?.template, false)
+        for (tag, with, without) in [("agy Gemini 4 Neon・high", "Neon・high", "agy Neon・high"), ("agy", "agy", "agy"), ("agy gemini", "gemini", "agy gemini"), ("Gemini 桌面版", "桌面版", "桌面版")] {
+            XCTAssertEqual(ModelBadge.shown(tag, hasAgyIcon: true).text, with)
+            XCTAssertEqual(ModelBadge.shown(tag, hasAgyIcon: false).text, without)
+        }
     }
 
     func testAllModelTabImagesLoad() {
@@ -85,6 +99,6 @@ final class ModelBadgeTests: XCTestCase {
         let items = activity.running(id)
         XCTAssertEqual(items.count, 8)
         let tabs = items.compactMap { $0.tag.flatMap { ModelBadge.info($0).tab } }
-        XCTAssertEqual(tabs, [.gemini, .deepseek, .qwen, .deepseek, .groq, .muse, .gemini, .deepseek])
+        XCTAssertEqual(tabs, [.agy, .deepseek, .qwen, .deepseek, .groq, .muse, .gemini, .deepseek])
     }
 }

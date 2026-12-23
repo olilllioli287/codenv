@@ -2,6 +2,7 @@ import AppKit
 import WebKit
 import SwiftUI
 import Combine
+import CryptoKit
 
 /// 對話內容的網頁元件：檔案、圖片拖進來不要讓網頁吃掉（會被當成「打開這個檔案」），交給輸入框
 final class DropWebView: WKWebView {
@@ -15,9 +16,17 @@ final class DropWebView: WKWebView {
     override func draggingUpdated(_ s: NSDraggingInfo) -> NSDragOperation { wanted(s.draggingPasteboard) ? .copy : super.draggingUpdated(s) }
     override func prepareForDragOperation(_ s: NSDraggingInfo) -> Bool { wanted(s.draggingPasteboard) ? true : super.prepareForDragOperation(s) }
     override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
-        ChatTextView.dropLog("對話內容 收=\(wanted(s.draggingPasteboard))", s.draggingPasteboard)
-        if wanted(s.draggingPasteboard) { return onDrop?(s.draggingPasteboard) ?? false }
-        return super.performDragOperation(s)
+        let pb = s.draggingPasteboard
+        let accepts = wanted(pb)
+        ChatTextView.dropLog("對話內容 收=\(accepts)", pb)
+        guard accepts else { return super.performDragOperation(s) }
+        guard let onDrop else {
+            ChatTextView.dropLog("對話內容 未設定 onDrop 回傳=false", nil)
+            return false
+        }
+        let result = onDrop(pb)
+        ChatTextView.dropLog("對話內容 回傳=\(result)", nil)
+        return result
     }
 
     // MARK: 拖曳選取碰到上下邊緣自動捲（畫面外的字選不到）
@@ -221,7 +230,8 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
     private var unloadingWeb = false
     /// 網頁卸載前記下的閱讀位置（JSON 字串，重建後交給 wb.restoreAnchor）
     private var scrollAnchor: String?
-    private var queued: [String] = []
+    /// 網頁還沒好時排隊的 JS。userUUID：這句是在畫哪一則使用者訊息（放行時，歷史已經畫過同一則就略過）
+    private var queued: [(code: String, userUUID: String?)] = []
     private var onReadyCallbacks: [() -> Void] = []
     struct HeldPeerMessageMeta: Equatable {
         let holdID: String
@@ -295,7 +305,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
     var pendingHeldPeerItemsForTest: [HeldPeerMessageItem] { pendingHeldPeers }
     var heldPeerDecisionButtonsForTest: [HeldPeerDecisionButton] { heldPeerButtons }
     var isHeldPeerPanelHiddenForTest: Bool { heldPeerPanelView?.isHidden ?? true }
-    private var lastNotices: [String] = []
+    private(set) var lastNotices: [String] = []
     /// 對話壓縮完（本機模型的自動壓縮在回答完之後才做完）：md 紀錄要再寫一次，摘要才會進去
     var onCompacted: (() -> Void)?
     /// 背景替這段對話跑的模型（nil＝沒有）：右側欄「使用中」用
@@ -603,7 +613,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
     }
 
     private let draftCoordinator = DraftSaveCoordinator()
-    private var draftPersistence: DraftPersistence?
+    private(set) var draftPersistence: DraftPersistence?
     private var suppressDraftPersistence = false
     /// Isolated lifecycle probe can delay handoff writes to exercise the unchanged two-second deadline.
     var draftHandoffWriteDelayForTest: TimeInterval = 0
@@ -631,6 +641,26 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
                                              testWriteDelay: CommandLine.arguments.contains("--state-dir") ? draftHandoffWriteDelayForTest : 0)
         if ok { draftCoordinator.clearPendingAsyncDraftChange() }
         return ok
+    }
+
+    /// ⌘ Q 前確認草稿真的進了磁碟：先開始寫，回傳的函式等到 deadline 為止，說有沒有存好（好幾間可以同時寫、共用同一個期限）。
+    /// 1 MB 以上的走背景寫入，flushDraft 不等它、一律回 false，所以另外走這裡
+    func beginDraftSaveBeforeQuit(deadline: Date) -> () -> Bool {
+        guard inputBar.hasPendingInput else { return { true } }
+        let text = inputBar.textView.string
+        // 原樣放回來的寄件匣訊息：原文在寄件匣裡，這裡只是清掉舊草稿檔。清不掉也沒有東西會不見，不擋結束
+        // 但要先確認寄件匣那份此刻真的還在、內容沒變；不在了就當成一般草稿存，存不進去要照實說
+        if outboxStillHoldsDraft { flushDraft(lockDeadline: deadline); return { true } }
+        guard DraftPersistence.requiresBackground(text: text), let persistence = draftPersistence else {
+            let ok = flushDraft(lockDeadline: deadline)
+            return { ok }
+        }
+        let wait = persistence.beginWriteBeforeQuit(text: text, quotes: quotes, filePaths: inputBar.draftFilePaths, images: inputBar.draftImages, deadline: deadline)
+        return { [draftCoordinator] in
+            let ok = wait()
+            if ok { draftCoordinator.clearPendingAsyncDraftChange() }
+            return ok
+        }
     }
 
     func configureDraftPersistence(directory: URL) {
@@ -726,7 +756,8 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         inputBar.textView.didChangeText()
         inputBar.textView.undoManager?.removeAllActions()
         setQuotes([], syncWeb: true)
-        return flushDraft()
+        flushDraft()        // 只剩清掉來源的舊檔：新的那份已經存好，清不掉也不能說沒搬成
+        return true
     }
 
     private var toldOutboxWaiting = false
@@ -746,6 +777,12 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
     private func restoreOutbox(_ records: [OutboxPersistence.Record], from outbox: OutboxPersistence) throws {
         let records = records.filter { $0.isCommanderDispatch != true }
         guard !records.isEmpty else { return }
+        // 按停止時已經把同一則放回輸入框：認成同一份，不再另外放一次（不然之後會再冒出一則一樣的）
+        // 文字、引用、檔案、每張圖的內容都要一樣；有一項不同或讀不出來就當成兩份，兩份都留
+        if records.count == 1, let record = records.first, inputHoldsSameContent(as: record, in: outbox) {
+            rememberRecoveredOutbox(ids: [record.id])
+            return
+        }
         // 不覆蓋既有草稿、不拿焦點，也不把這些紀錄交回發送佇列。
         guard !inputBar.hasPendingInput else {
             // 原文還在寄件匣（不會丟），只是輸入框有字先不放；講清楚怎麼拿回來（agy Opus 11/6 審查）
@@ -796,8 +833,46 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         rememberRecoveredOutbox(ids: Set(records.map(\.id)))
     }
 
+    /// 輸入框現在的內容跟寄件匣這一筆完全相同（文字、引用、檔案清單、圖片位元組與標號）
+    private func inputHoldsSameContent(as record: OutboxPersistence.Record, in outbox: OutboxPersistence) -> Bool {
+        guard inputBar.hasPendingInput, inputBar.textView.string == record.text, quotes == record.quotes,
+              inputBar.draftFilePaths == record.filePaths, let saved = try? outbox.draftImages(record) else { return false }
+        let current = inputBar.draftImages
+        return current.count == saved.count && zip(current, saved).allSatisfy {
+            $0.data == $1.data && $0.mediaType == $1.mediaType && $0.no == $1.no && $0.edited == $1.edited
+        }
+    }
+
+    /// 寄件匣一筆的內容指紋：放回輸入框時記下，要刪草稿檔之前重讀一次比對（寄件匣超過時限會換成遮罩版、圖檔也可能不見）
+    private static func outboxFingerprint(_ record: OutboxPersistence.Record, in outbox: OutboxPersistence) -> String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let images = try? outbox.draftImages(record), let quotes = try? encoder.encode(record.quotes) else { return nil }
+        var hash = SHA256()
+        for part in [Data(record.text.utf8), quotes] + record.filePaths.map({ Data($0.utf8) }) + images.flatMap({ [Data($0.mediaType.utf8), $0.data] }) {
+            withUnsafeBytes(of: part.count) { hash.update(bufferPointer: $0) }      // 先寫長度，免得相鄰兩段接起來剛好一樣
+            hash.update(data: part)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+    private var recoveredOutboxFingerprints: [String: String] = [:]
+
+    /// 輸入框是寄件匣原樣放回的、而且寄件匣那幾筆此刻真的讀得到又沒變：才可以不另外存草稿
+    private var outboxStillHoldsDraft: Bool {
+        guard isUneditedOutboxDraft, let outbox = session.outboxPersistence, let records = try? outbox.read() else { return false }
+        return recoveredOutboxIDs.allSatisfy { id in
+            guard let expected = recoveredOutboxFingerprints[id], let record = records.first(where: { $0.id == id }) else { return false }
+            return Self.outboxFingerprint(record, in: outbox) == expected
+        }
+    }
+
     private func rememberRecoveredOutbox(ids: Set<String>) {
         recoveredOutboxIDs.formUnion(ids)
+        if let outbox = session.outboxPersistence, let records = try? outbox.read() {
+            for record in records where ids.contains(record.id) {
+                recoveredOutboxFingerprints[record.id] = Self.outboxFingerprint(record, in: outbox)
+            }
+        }
         recoveredOutboxDraft = (inputBar.textView.string, quotes, inputBar.draftFilePaths, inputBar.draftImages)
         flushDraft()
     }
@@ -865,7 +940,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         draftCoordinator.clearPendingAsyncDraftChange()
         // 原樣復原的快照仍由寄件匣保管，避免重開後先還原已送達的舊副本。
         // 使用者修改後就走既有草稿存圖，不建立第二套圖片關聯。
-        if isUneditedOutboxDraft { persistence.remove(); return }
+        if outboxStillHoldsDraft { persistence.remove(); return }
         if inputBar.hasPendingInput {
             let text = inputBar.textView.string
             let releaseIDs = recoveredOutboxIDs
@@ -893,7 +968,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
             return
         }
         // 先把改過的版本存成草稿，確定寫進去了才刪寄件匣；寫不進去就留著寄件匣（agy Argon 11/6 審查）
-        if inputBar.hasPendingInput, !flushDraft() {
+        if inputBar.hasPendingInput, draftPersistence == nil || !flushDraft() {
             notice(L("草稿存不進去（請檢查磁碟空間），寄件匣的原文先保留")); return
         }
         removeRecoveredOutboxAfterSave(ids: recoveredOutboxIDs)
@@ -903,20 +978,21 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         do {
             try session.outboxPersistence?.remove(ids: ids)
             recoveredOutboxIDs.subtract(ids)
+            for id in ids { recoveredOutboxFingerprints[id] = nil }
             if recoveredOutboxIDs.isEmpty { recoveredOutboxDraft = nil }
         } catch { notice(L("寄件匣更新失敗，已保留原檔；重開時會再對照對話紀錄。")) }
     }
 
-    /// 回傳草稿有沒有存好（沒有草稿設定、或沒東西要存都算 true）
+    /// 回傳草稿有沒有存好（沒有草稿設定、或沒東西要存都算 true）。lockDeadline：背景寫入正握著鎖時最多等到什麼時候，nil＝等到拿到為止
     @discardableResult
-    func flushDraft() -> Bool {
+    func flushDraft(lockDeadline: Date? = nil) -> Bool {
         guard let persistence = draftPersistence else { return true }
         draftCoordinator.clearPendingAsyncDraftChange()
-        if isUneditedOutboxDraft { persistence.remove(); return true }
+        if outboxStillHoldsDraft { return persistence.remove(lockDeadline: lockDeadline) }
         if inputBar.hasPendingInput {
-            return persistence.write(text: inputBar.textView.string, quotes: quotes, filePaths: inputBar.draftFilePaths, images: inputBar.draftImages)
+            return persistence.write(text: inputBar.textView.string, quotes: quotes, filePaths: inputBar.draftFilePaths, images: inputBar.draftImages, lockDeadline: lockDeadline)
         }
-        persistence.remove(); return true
+        return persistence.remove(lockDeadline: lockDeadline)
     }
 
     private func restoreSavedDraft() {
@@ -1032,8 +1108,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         }
         inputBar.onStop = { [weak self] in
             guard let self else { return }
-            ChatTextView.dropLog("按了停止（⌃ C 或停止鍵）\(self.conversationTitleForLog)", nil)
-            self.session.interrupt()
+            self.stopTurn("⌃ C 或停止鍵")
         }
         inputBar.quotesProvider = { [weak self] in self?.quotes ?? [] }
         inputBar.onRestoreQuotes = { [weak self] q in self?.setQuotes(q, syncWeb: true) }
@@ -1042,6 +1117,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         inputBar.onStopBang = { [weak self] in self?.stopBang() }
         inputBar.onBangCancel = { [weak self] in self?.dismissBang() }
         // 拖東西進來：工作台跳到最前面、游標進這格的輸入框，放完直接 ⌘ Enter 就能送
+        inputBar.onDropFailure = { [weak self] message in self?.notice(message) }
         inputBar.onDropped = { [weak self] in
             guard let self, !CommandLine.arguments.contains("--background") else { return }   // 背景測試不要搶走前景
             self.onWantFocus?()
@@ -1056,6 +1132,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         session.onLine = { [weak self] line, obj in
             guard let self else { return }
             let type = obj["type"] as? String
+            defer { self.remoteTap?(line, obj) }      // 手機版旁聽：這格自己的狀態更新完才通知
             self.markOwnActivity(final: type == "result")
             if let id = self.conversationID {
                 CommanderStuck.shared.output(id, event: obj, hasUnacknowledgedInput: self.session.hasUnacknowledgedInput)
@@ -1087,6 +1164,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
                let n = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
                 self.followOffset = UInt64(n); self.followPartial = Data()
             }
+            if type == "assistant" { self.onCommanderDispatchEvent?("", obj) }      // 派工的回答從這裡收，不翻紀錄檔
             if type == "result" {
                 if !self.pendingControlLines.isEmpty {
                     self.pendingControlLines.removeAll()
@@ -1097,7 +1175,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
             // Claude 收回權限詢問：畫面上那張卡也收掉，不要還能按
             if type == "control_cancel_request", let id = obj["request_id"] as? String {
                 self.removePendingControl(id)
-                self.js("wb.permissionResolved(\(Self.jsString(id)), \(Self.jsString(L("Claude 收回了這個詢問"))))")
+                self.js("wb.permissionResolved(\(Self.jsString(id)), \(Self.jsString(obj["codenv_note"] as? String ?? L("Claude 收回了這個詢問"))))")
             }
             var isPendingControl = false
             if type == "control_request",
@@ -1236,6 +1314,12 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
                 self.needsLayout = true
             }
         }
+        // 長對話會略過離畫面遠的舊訊息；開著 VoiceOver 時不略過，不然它找不到那些字
+        voiceOverSink = Self.voiceOverChanges().removeDuplicates().receive(on: RunLoop.main).sink { [weak self] on in
+            guard let self else { return }
+            self.voiceOver = on
+            if self.ready { self.js("wb.setKeepAll(\(on))") }      // 還沒 ready 的由 handleWebReady 送，載入中變的載完補送
+        }
         catalogSink = NotificationCenter.default.publisher(for: ModelCatalog.didUpdate)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -1279,6 +1363,10 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         return Prefs.shared.cloudCompactTokens
     }
     private var prefsSink: AnyCancellable?
+    private var voiceOverSink: AnyCancellable?
+    private var voiceOver = false
+    /// VoiceOver 開著沒、之後的開關（測試換成假的）
+    static var voiceOverChanges: () -> AnyPublisher<Bool, Never> = { NSWorkspace.shared.publisher(for: \.isVoiceOverEnabled).eraseToAnyPublisher() }
     private func applyScale() {
         web?.pageZoom = UIScale.shared.f
         inputBar.setFontScale(UIScale.shared.f)
@@ -1412,7 +1500,13 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         resetWebDocumentState()
         web = w
         w.navigationDelegate = self
-        w.onDrop = { [weak self] pb in self?.inputBar.takeDrop(pb) ?? false }
+        w.onDrop = { [weak self] pb in
+            guard let self else {
+                ChatTextView.dropLog("對話內容 ChatPane 已釋放 回傳=false", nil)
+                return false
+            }
+            return self.inputBar.takeDrop(pb)
+        }
         w.setValue(false, forKey: "drawsBackground")
         w.pageZoom = UIScale.shared.f
         addSubview(w, positioned: .below, relativeTo: inputBar)
@@ -1881,7 +1975,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
             panelModel.weekly = config?.permits(.weekly) == true
             panelModel.fiveHours = config?.permits(.five) == true
             panelModel.dailyBudget = config?.permits(.daily) == true
-            panelModel.claudeAccountBlockReason = store.claudeAccountManager.selectionBlockReason(conversationID: cid, allowTransfer: true)
+            panelModel.claudeAccountBlockReason = store.claudeAccountManager.selectionBlockReason(conversationID: cid, allowTransfer: true, leaving: true)
             if panelModel.claudeAccountBlockReason != nil {
                 panelModel.showingClaudeAccounts = false
             }
@@ -2038,34 +2132,15 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
             self?.setWindow(kind, enabled: enabled)
         }
         panelModel.onSelectClaudeAccount = { [weak self] accountID in
-            guard let self,
-                  let store = self.session.accountStore,
-                  let cid = self.conversationID ?? self.session.accountConversationID else {
-                return L("找不到聊天室")
+            guard let self else { return L("找不到聊天室") }
+            return self.selectClaudeAccount(accountID) { name in
+                let alert = NSAlert()
+                alert.messageText = "切換 Claude 帳號？"
+                alert.informativeText = "會把這段對話複製到『\(name)』，原帳號保留一份；切換後下一則訊息改用『\(name)』的額度。若目標已有這段對話，會先備份舊檔。"
+                alert.addButton(withTitle: "確認")
+                alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+                return alert.runModal() == .alertFirstButtonReturn
             }
-            if let c = store.conversation(cid), let source = try? store.accountTranscript(c),
-               FileManager.default.fileExists(atPath: source.path) {
-                self.switchClaudeHistory(to: accountID, confirm: { name in
-                    let alert = NSAlert()
-                    alert.messageText = "切換 Claude 帳號？"
-                    alert.informativeText = "會把這段對話複製到『\(name)』，原帳號保留一份；切換後下一則訊息改用『\(name)』的額度。若目標已有這段對話，會先備份舊檔。"
-                    alert.addButton(withTitle: "確認")
-                    alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
-                    return alert.runModal() == .alertFirstButtonReturn
-                }, completion: { [weak self] error in
-                    if let error { self?.notice(error) }
-                    self?.refreshPanel()
-                })
-                return nil
-            }
-            let err = store.claudeAccountManager.select(conversationID: cid, accountID: accountID)
-            self.refreshPanel()
-            if err == nil {
-                self.panelModel.fallbackAccount = nil
-                let label = self.claudeAccountDisplayLabel
-                self.notice(L("已切換 Claude 帳號為「\(label)」"))
-            }
-            return err
         }
         panelModel.onManageClaudeAccounts = { [weak self] in self?.panel?.close(); self?.openSettings?() }
         panelModel.onSetDefault = { [weak self] e in
@@ -2369,10 +2444,24 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
     /// 換引擎或換成新對話：已套用的「全部不問」不沿用，降回 default 並寫回聊天室設定，要用就重按一次。
     private func dropBypassMode() {
         bypassConfirmedFor = nil
-        guard session.permissionMode == "bypassPermissions" else { return }
+        // Claude／Codex 的 auto 帶到 agy／Copilot 等於全部放行；這段沒確認過就一樣降回來
+        let wasBypass = session.permissionMode == "bypassPermissions"
+        guard PermissionMode.dropsOnEngineSwitch(toCategory: session.modelCategory, stored: session.permissionMode,
+                                                 generalDefault: Prefs.shared.permissionMode, confirmed: silentAutoConfirmed) else {
+            // 沒選過模式換到 Copilot：存檔不動，但剛才照一般預設是「自動」、換過來變成每次都問，一樣要說
+            if session.permissionMode == nil, session.copilotModel != nil,
+               PermissionMode.isSilentAuto(engine: .copilot, mode: PermissionMode.effectiveGeneralDefault(Prefs.shared.permissionMode)) { noticeAutoNotCarried() }
+            return
+        }
         session.applyStoredPermissionMode("default")
         refreshMode()
         onPermissionModeChange?("default")
+        if !wasBypass { noticeAutoNotCarried() }
+    }
+    private func noticeAutoNotCarried() {
+        notice(session.agyModel != nil
+            ? L("換到 agy 後，權限改回「每次都問」，但 agy 目前不會詢問，會直接執行。要它先別動手，按 ⇧ Tab 換成「只規劃」。")
+            : L("換到 \(bypassEngineName) 後，「自動」等於全都不問，這段還沒確認過，先改回預設權限。要用請按 ⇧ Tab 切換並確認。"))
     }
     /// ⇧ Tab 或按輸入框上的模式按鈕：換到下一個模式
     func cycleMode() {
@@ -2507,14 +2596,15 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
     }
 
     /// 套用對話存的模型；本機和 Claude 之間切換要重開程序（下次送出時用 --resume 接回）
-    func applyModel(_ value: String?, switchJobs: [String] = []) {
+    /// restoring：建格時照存檔還原（權限模式接著另外套），不是使用者換引擎，不降權限也不提示
+    func applyModel(_ value: String?, switchJobs: [String] = [], restoring: Bool = false) {
         let unfinished = session.status != .idle || session.lastTurnEndedAbnormally
         let wasLocal = session.localEndpoint != nil
         let before = session.transcriptURL
         let beforeName = inputBar.modelTitle.components(separatedBy: " · ").first
         let engineBefore = engineIdentity
         defer {
-            if engineIdentity != engineBefore { dropBypassMode() }
+            if engineIdentity != engineBefore, !restoring { dropBypassMode() }
             // 建格還原模型時保留上次尚未送出的交接。local 端點可能共用 Claude 紀錄。
             if before != session.transcriptURL || wasLocal != (session.localEndpoint != nil) {
                 if let previous = pendingCarry {
@@ -2611,16 +2701,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
     private var lastBlockedNotice = Date.distantPast
     @discardableResult
     private func send(text: String, images: [(data: Data, mediaType: String)], now: Bool = false, messageID: String? = nil, restore: Bool = true, deliveryTimeout: TimeInterval? = 60, onDelivery: ((Bool) -> Void)? = nil, automatedSource: String? = nil) -> Bool {
-        if let cid = conversationID, let c = session.accountStore?.conversation(cid),
-           c.claudeAccountID == nil, c.permits(.daily),
-           reachedBudget(c, ClaudeAccountUsage.shared.snapshot(for: nil), now: Date()) {
-            checkMaxQuota(beforeSend: true)
-            if session.claudeAccountID != nil {
-                notice("已達今日合計 \(MaxWindow.dailyPoints) 個百分點，訊息尚未送出。請確認帳號後再送。")
-                return false
-            }
-            notice("已達今日合計 \(MaxWindow.dailyPoints) 個百分點，未切換備援帳號，繼續使用原帳號。")
-        }
+        if holdsForDailyBudget() { return false }
         let uuid = messageID?.lowercased() ?? UUID().uuidString.lowercased()
         let activeDispatchContext: DispatchDeliveryContext? = {
             guard automatedSource != nil,
@@ -2669,7 +2750,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         let queued = session.isRunning && session.status != .idle
         let sentTime = ReplyTimeFormat.label(for: Date()) ?? ""
         if let d = try? JSONSerialization.data(withJSONObject: ["text": text, "images": dataURLs, "uuid": uuid, "queued": queued, "now": now, "bang": bang?.count ?? 0, "quotes": selectedQuotes.map(\.preview), "notice": takenNotice ?? "", "automatedSource": automatedSource ?? "", "time": sentTime] as [String: Any]), let s = String(data: d, encoding: .utf8) {
-            js(automatedSource == nil ? "wb.localUser(\(s))" : "wb.localAutomatedNotice(\(s))")
+            js(automatedSource == nil ? "wb.localUser(\(s))" : "wb.localAutomatedNotice(\(s))", userUUID: uuid)
         }
         if !sentAny { sentAny = true; onFirstMessage?(text) }
         nextGuess.sent(text, uuid: uuid)
@@ -3005,6 +3086,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
 
     /// 畫面上一行系統提示（交接進度之類）
     func notice(_ s: String) {
+        remoteNotice?(s)
         // 格子看不到（隱藏）或網頁不在：先記著，等使用者真的看到才算數。網頁在背景會被重建又卸載，
         // 「放上網頁」不等於「看過」（Codex 11/6：背景重建時清掉，再卸載後使用者就看不到失敗提示）
         if web == nil || window == nil {
@@ -3520,6 +3602,62 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
     }
     /// 程式幫忙送一則附圖的訊息（瀏覽器格的截圖回報）
     func sendReport(text: String, images: [(data: Data, mediaType: String)]) -> Bool { send(text: text, images: images, restore: false) }
+    // MARK: 手機版入口（Remote/；沒開手機版時 remoteTap 是 nil，什麼都不多做）
+
+    /// 旁聽這格的事件（跟畫面收到的同一份）。主執行緒呼叫；回呼不能卡住
+    var remoteTap: ((String, [String: Any]) -> Void)?
+    /// 送出過程中的提示（被擋下的原因）另外給手機一份，只在 remoteSend 期間有值
+    private var remoteNotice: ((String) -> Void)?
+
+    /// 手機送來的訊息：走跟輸入框同一個 send()，同樣的檢查與佇列。回 nil＝送出了；字串＝沒送的原因（給手機顯示）
+    func remoteSend(text: String, images: [(data: Data, mediaType: String)], messageID: String) -> String? {
+        if let why = remoteReplyBlocker { return why }
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let why = RemoteText.refusal(t, hasImages: !images.isEmpty) { return why }
+        var reasons: [String] = []
+        remoteNotice = { reasons.append($0) }
+        defer { remoteNotice = nil }
+        guard send(text: t, images: images, messageID: messageID, restore: false) else {
+            return reasons.last ?? L("沒送出去：這段對話正在別處進行，或程序開不起來。")
+        }
+        clearFallbackButton()
+        onUserDidSend?()
+        return nil
+    }
+
+    /// 按停止（輸入框、手機共用）
+    func stopTurn(_ how: String) {
+        ChatTextView.dropLog("按了停止（\(how)）\(conversationTitleForLog)", nil)
+        session.interrupt()
+        // 程序已經不在，不會有 result：派工在這裡收尾。有送過 result 的這次什麼都不會做
+        if !session.isRunning {
+            self.session.afterLastOutput { [weak self] in self?.onCommanderDispatchEvent?("", TerminalTurnTracker.stoppedResult) }
+        }
+    }
+
+    /// 還沒回答的權限詢問（原始請求），跟畫面上的卡片同一份
+    var remotePendingRequests: [(id: String, request: [String: Any])] {
+        pendingControlLines.compactMap { item in
+            guard let o = (try? JSONSerialization.jsonObject(with: Data(item.line.utf8))) as? [String: Any],
+                  let r = o["request"] as? [String: Any] else { return nil }
+            return (item.id, r)
+        }
+    }
+
+    /// 手機回答權限詢問：只有「允許一次」或「拒絕」，不會變成永遠允許。回 nil＝回答了；字串＝沒回答的原因。
+    /// 對方沒給完整內容、手機上被截斷、或要看電腦上選項的詢問，伺服器端就不准允許，不只靠前端把按鈕反灰。拒絕一律可以
+    func remoteAnswerPermission(requestID: String, allow: Bool) -> String? {
+        guard let request = remotePendingRequests.first(where: { $0.id == requestID })?.request else { return L("這個詢問已經被回答或收回。") }
+        if allow, let why = RemotePermission.allowBlocker(request, RemotePermission.card(request)) ?? remoteReplyBlocker { return why }
+        guard removePendingControl(requestID) else { return L("這個詢問已經被回答或收回。") }
+        ChatTextView.dropLog("權限回覆：\(allow ? "allow" : "deny")（手機）\(conversationTitleForLog)", nil)
+        session.answerPermission(requestID: requestID, behavior: allow ? "allow" : "deny",
+                                 updatedInput: allow ? request["input"] : nil, updatedPermissions: nil,
+                                 message: allow ? nil : "使用者拒絕了這個操作。")
+        js("wb.permissionResolved(\(Self.jsString(requestID)), \(Self.jsString(L("已在手機上回答"))))")
+        return nil
+    }
+
     /// 橘色收納鈕按下去：由 Workspace 給選單（BrowserTools.swift）
     var onToolsMenu: ((NSView) -> Void)?
 
@@ -3566,10 +3704,15 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         return "eval"
     }
 
-    private func js(_ code: String) {
+    private func js(_ code: String, userUUID: String? = nil) {
         // 沒有網頁時由下次 loadHistory 從紀錄還原，不能再排隊重畫一次。
+        guard web != nil else { return }
+        guard ready else { queued.append((code, userUUID)); return }
+        runJS(code)
+    }
+
+    private func runJS(_ code: String) {
         guard let web else { return }
-        guard ready else { queued.append(code); return }
         if let evaluator = jsEvaluatorForTest {
             evaluator(code)
             return
@@ -3620,24 +3763,32 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         webDocId = docId
         lastWebEditingSequence = 0
         webEditing = false
-        let initialTimelineReporting = timelineReporting
+        let initialTimelineReporting = timelineReporting, initialVoiceOver = voiceOver
         // 時鐘分頁未開啟時先停用網頁端時間軸回報，避免載入歷史與串流時白做預覽計算；開分頁再要求立即同步。
         if jsEvaluatorForTest == nil, !initialTimelineReporting {
             web.evaluateJavaScript("wb.setTimelineReporting(false)", completionHandler: nil)
         }
+        // 語言、主題、VoiceOver 要在畫舊紀錄之前：載完就記住每段的高度，之後才換字級的話記到的都是舊的
+        let isStyle = { (code: String) in code.hasPrefix("wb.setLocale(") || code.hasPrefix("wb.setTheme(") }
+        let styles = queued.map(\.code).filter(isStyle)
+        queued.removeAll { isStyle($0.code) }
+        (styles + (initialVoiceOver ? ["wb.setKeepAll(true)"] : [])).forEach(runJS)
         // 先把舊紀錄畫上去，再放行排隊中的東西（不然 wb.history 會把剛送出的訊息、權限卡片清掉）
         loadBang()
-        loadHistory(docId: docId) { [weak self, weak web] in
+        loadHistory(docId: docId) { [weak self, weak web] drawnUserUUIDs in
             guard let self, let web, self.web === web, self.webDocId == docId else { return }
             self.ready = true
             self.readyCountForTest += 1
             self.refreshWebEditingFromPage()
             self.installPlainClickFocusScriptIfNeeded()
             let q = self.queued; self.queued = []
-            q.forEach(self.js)
+            // 送出後、讀歷史前就寫進紀錄的那則，剛才已經跟著歷史畫上去：不要再畫一次。
+            // 只認 uuid、不比文字：真的連送兩則一樣的話，兩則都要留著
+            for item in q where item.userUUID.map({ !drawnUserUUIDs.contains($0) }) ?? true { self.js(item.code) }
             if self.timelineReporting != initialTimelineReporting {
                 self.js("wb.setTimelineReporting(\(self.timelineReporting ? "true" : "false"))")
             }
+            if self.voiceOver != initialVoiceOver { self.js("wb.setKeepAll(\(self.voiceOver))") }
             self.setQuotes(self.quotes, syncWeb: true)
             self.pendingControlLines.forEach { self.js("wb.event(\($0.line))") }
             self.lastNotices.forEach { self.js("wb.notice(\(Self.jsString($0)))") }
@@ -3671,6 +3822,36 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
     /// 供單元測試直接驗證 WKScriptMessage 訊息分派（例如確認網頁端無法觸發任何 held peer 核准動作）。
     func handleScriptMessageBodyForTest(_ o: [String: Any]) {
         handleScriptMessageBody(o)
+    }
+
+    /// 網頁送回的權限回覆。能不能允許由這裡照「當初收到的請求」判斷（ApprovalContent），不只信網頁把按鈕反灰。
+    func answerPermissionFromWeb(_ o: [String: Any], type: String) {
+        guard let id = o["request_id"] as? String,
+              let pending = pendingControlLines.first(where: { $0.id == id }) else { return }
+        var behavior = type == "answer" ? "allow" : (o["behavior"] as? String ?? "deny")
+        var message = o["message"] as? String
+        let line = (try? JSONSerialization.jsonObject(with: Data(pending.line.utf8))) as? [String: Any]
+        let request = line?["request"] as? [String: Any] ?? [:]
+        if behavior != "deny", line == nil {
+            // 連請求本身都讀不出來：卡片放不回去，直接當成拒絕，不讓對方一直等
+            behavior = "deny"
+            message = ApprovalContent.missingReason
+            notice(ApprovalContent.missingReason)
+        }
+        if behavior != "deny", let why = ApprovalContent.refusal(request, sawEverything: o["shown"] as? Bool == true) {
+            ChatTextView.dropLog("權限回覆：沒有允許（\(type)，內容缺漏或沒有全部顯示）\(conversationTitleForLog)", nil)
+            notice(why)
+            js("wb.event(\(pending.line))")      // 網頁按下去就先把卡收掉了：還沒回答，放回來
+            return
+        }
+        guard removePendingControl(id) else { return }
+        // 查「明明沒按卻被拒絕」用：每次回覆權限詢問都記一筆
+        ChatTextView.dropLog("權限回覆：\(behavior)（\(type)）\(conversationTitleForLog)", nil)
+        // 只有選擇題的答案要用網頁填的；其他工具一律用檢查過的那份參數，網頁不能在允許時換掉內容
+        let input = request["tool_name"] as? String == "AskUserQuestion" ? o["updatedInput"] : request["input"]
+        session.answerPermission(requestID: id, behavior: behavior, updatedInput: input,
+                                 updatedPermissions: behavior == "deny" ? nil : o["updatedPermissions"], message: message)
+        window?.makeFirstResponder(inputBar.textView)
     }
 
     private func handleScriptMessageBody(_ o: [String: Any]) {
@@ -3708,13 +3889,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
             // chat.js：跟到底被關掉／需要補貼的原因（查「沒有貼底」用，寫進 drop.log）
             if let t = o["text"] as? String { ChatTextView.dropLog("捲動 " + t, nil) }
         case "permission", "answer":
-            guard let id = o["request_id"] as? String, removePendingControl(id) else { return }
-            let behavior = type == "answer" ? "allow" : (o["behavior"] as? String ?? "deny")
-            // 查「明明沒按卻被拒絕」用：每次回覆權限詢問都記一筆
-            ChatTextView.dropLog("權限回覆：\(behavior)（\(type)）\(conversationTitleForLog)", nil)
-            session.answerPermission(requestID: id, behavior: behavior, updatedInput: o["updatedInput"],
-                                     updatedPermissions: o["updatedPermissions"], message: o["message"] as? String)
-            window?.makeFirstResponder(inputBar.textView)
+            answerPermissionFromWeb(o, type: type)
         case "open":
             if var p = o["path"] as? String {
                 // chat.js 已經拿掉行號；這裡再保險一次（file.swift:42、:42:7、#L42）
@@ -4132,8 +4307,9 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         return out
     }
 
-    private func loadHistory(docId: String?, _ done: @escaping () -> Void) {
-        guard let web else { done(); return }
+    /// done 帶回這次畫上去的使用者訊息 uuid（沒畫成功就是空的）
+    private func loadHistory(docId: String?, _ done: @escaping (Set<String>) -> Void) {
+        guard let web else { done([]); return }
         let reader = ChainReader(session.allTranscripts)
         followOffset = reader.size
         followPartial = Data()
@@ -4141,7 +4317,7 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         historySeenQueuedUUIDs.removeAll()
         let bangs = bangRecords
         let applyS2T = ExternalModelServer.isExternalModelID(session.mlxModel)
-        guard reader.hasMore || !bangs.isEmpty else { older = nil; timeline.reset(); done(); return }
+        guard reader.hasMore || !bangs.isEmpty else { older = nil; timeline.reset(); done([]); return }
         older = reader
         let debug = ProcessInfo.processInfo.environment["AI_WORKBENCH_DEBUG"] != nil
         olderQueue.async { [weak self, weak web] in
@@ -4171,10 +4347,10 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
                         }
                         if more { self.js("wb.moreAbove()") }
                         if debug { FileHandle.standardError.write(Data(String(format: "載入紀錄 %.0f MB：挑訊息 %.2fs、畫面 %.2fs\n", Double(reader.size) / 1e6, tPick.timeIntervalSince(t0), Date().timeIntervalSince(tPick)).utf8)) }
-                        done()
+                        done(err == nil ? prepared.seenUserUUIDs : [])
                     }
                 } else {
-                    done()
+                    done([])
                 }
             }
         }
@@ -4475,14 +4651,15 @@ final class ChatPane: NSView, ConversationPane, WKNavigationDelegate {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         if fm.fileExists(atPath: url.path, isDirectory: &isDir) {
-            // .app 這類套件也是資料夾，但要選起來，不要打開（打開 Finder 會直接執行 App）
-            return isDir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: url.path) ? (url, false) : (url, true)
+            // .app 這類套件也是資料夾，但要選起來，不要打開（打開 Finder 會直接執行 App）；
+            // isFilePackage 對「指到 .app 的連結」回 false，要先解開連結再問
+            return isDir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: LocalBridge.kernelResolvedPath(url.path)) ? (url, false) : (url, true)
         }
         var dir = url.deletingLastPathComponent()
         while dir.path != "/", !fm.fileExists(atPath: dir.path) { dir = dir.deletingLastPathComponent() }
         if fm.fileExists(atPath: dir.path, isDirectory: &isDir) {
             let target = isDir.boolValue ? dir : URL(fileURLWithPath: dir.path, isDirectory: false)
-            return isDir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: dir.path) ? (target, false) : (target, true)
+            return isDir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: LocalBridge.kernelResolvedPath(dir.path)) ? (target, false) : (target, true)
         }
         return (dir, false)
     }
@@ -4749,10 +4926,58 @@ extension ChatPane {
         return UsageLog.weeklyIncrease(week, now: now) >= MaxWindow.dailyPoints
     }
 
+    /// 模型選單換 Claude 帳號。已有對話紀錄就先確認再整段搬過去；切回預設帳號時，原帳號已停用也要能走（跟自動切回同一條放行）。
+    func selectClaudeAccount(_ accountID: UUID?, confirm: @escaping (String) -> Bool) -> String? {
+        guard let store = session.accountStore, let cid = conversationID ?? session.accountConversationID else { return L("找不到聊天室") }
+        let source: URL?
+        do { source = try store.conversation(cid).map { try store.accountTranscript($0, leaving: accountID == nil) } }
+        catch {
+            let current = store.conversation(cid)?.claudeAccountID
+            let disabled = accountID != nil && store.claudeAccounts.contains { $0.id == current && $0.disabled }
+            return "沒有切換，對話留在原處：" + (disabled ? "目前帳號已停用，只能切回預設帳號" : error.localizedDescription)
+        }
+        if let source, FileManager.default.fileExists(atPath: source.path) {
+            switchClaudeHistory(to: accountID, confirm: confirm, completion: { [weak self] error in
+                if let error { self?.notice(error) }
+                self?.refreshPanel()
+            })
+            return nil
+        }
+        let err = store.claudeAccountManager.select(conversationID: cid, accountID: accountID)
+        refreshPanel()
+        if err == nil {
+            panelModel.fallbackAccount = nil
+            notice(L("已切換 Claude 帳號為「\(claudeAccountDisplayLabel)」"))
+        }
+        return err
+    }
+
+    /// 送出前看今日增加有沒有到上限。回 true＝剛切到備援，這則先不送，等使用者確認帳號。
+    func holdsForDailyBudget() -> Bool {
+        guard let cid = conversationID, let store = session.accountStore, let c = store.conversation(cid),
+              c.claudeAccountID == nil, c.permits(.daily), hasUsableFallback(c, store),
+              reachedBudget(c, ClaudeAccountUsage.shared.snapshot(for: nil), now: Date()) else { return false }
+        checkMaxQuota(beforeSend: true)
+        if session.claudeAccountID != nil {
+            notice("已達今日合計 \(MaxWindow.dailyPoints) 個百分點，訊息尚未送出。請確認帳號後再送。")
+            return true
+        }
+        notice("已達今日合計 \(MaxWindow.dailyPoints) 個百分點，未切換備援帳號，繼續使用原帳號。")
+        return false
+    }
+
+    /// 備援帳號停用、移除或需要重新登入時，當成沒有備援：不提示、不試切換。使用者存的設定不動，帳號恢復就照舊。
+    /// 已經切出去的不受影響，仍要能切回。
+    private func hasUsableFallback(_ c: Conversation, _ store: Store) -> Bool {
+        guard c.maxTrip == nil else { return true }
+        guard let target = c.claudeFallbackID else { return false }
+        return store.claudeAccountManager.fallbackUnavailable(target) == nil
+    }
+
     func checkMaxQuota(beforeSend: Bool = false) {
         guard let cid = conversationID, let store = session.accountStore, let c = store.conversation(cid),
               let target = c.configuredBackup, !switchingClaudeAccount, session.status == .idle,
-              c.permits(.daily) || c.permits(.five) || c.permits(.weekly) else { return }
+              c.permits(.daily) || c.permits(.five) || c.permits(.weekly), hasUsableFallback(c, store) else { return }
         let now = Date()
         guard !c.atSwitchLimit(now) else { quotaWarning("今天已自動切換 4 次，請手動處理或等到明天"); return }
         let usage = ClaudeAccountUsage.shared.snapshot(for: nil)
@@ -4768,7 +4993,7 @@ extension ChatPane {
                 return
             }
             guard now >= retryReturnAfter, c.canReturn(now, usage: usage, overBudget: over),
-                  store.claudeAccountManager.selectionBlockReason(conversationID: cid, allowTransfer: true) == nil else { return }
+                  store.claudeAccountManager.selectionBlockReason(conversationID: cid, allowTransfer: true, leaving: true) == nil else { return }
             retryReturnAfter = now.addingTimeInterval(60)
             switchClaudeHistory(to: nil, automaticReturn: true, confirm: { _ in true }) { [weak self] error in
                 if let error { self?.quotaWarning("尚未切回：" + error) }
@@ -4788,8 +5013,8 @@ extension ChatPane {
     }
 
     private func handleQuota(_ kind: MaxWindow, _ reset: Date?) {
-        guard let cid = conversationID, let c = session.accountStore?.conversation(cid),
-              c.permits(kind), let target = c.claudeFallbackID else { return }
+        guard let cid = conversationID, let store = session.accountStore, let c = store.conversation(cid),
+              c.permits(kind), let target = c.claudeFallbackID, hasUsableFallback(c, store) else { return }
         tryFallback(target, generation: session.fallbackGeneration, wake: fallbackWake, kind: kind, reset: reset)
     }
 
@@ -4865,7 +5090,8 @@ extension ChatPane {
         let perform = { [weak self] in
             guard let self, self.session.fallbackGeneration == generation,
                   let store = self.session.accountStore, let cid = self.conversationID,
-                  store.conversation(cid)?.claudeFallbackID == target else { return }
+                  let current = store.conversation(cid), current.claudeFallbackID == target,
+                  self.hasUsableFallback(current, store) else { return }
             let s = self.session
             let manager = store.claudeAccountManager
             func blockedBySchedule() -> Bool {
@@ -4900,7 +5126,8 @@ extension ChatPane {
             let reported = kind == .five ? (wake?.resetAt ?? reset) : nil
             let boundary = kind == .daily ? Calendar.current.dateInterval(of: .day, for: now)?.end
                 : [reported, snapshot.window(kind)?.resetAt].compactMap { $0 }.first { $0 > now }
-            let trip = MaxTrip(target: target, session: c.claudeSession, window: kind, left: now, reset: boundary)
+            let trip = MaxTrip(target: target, session: c.claudeSession, window: kind, left: now, reset: boundary,
+                               used: snapshot.freshUsed(kind, now: now))
             do {
                 let env = try manager.checked(target, cwd: s.directory, probe: true, requireLogin: true)
                 try ClaudeEnvironment.checkTransferTarget(env.transcript(c.claudeSession))
@@ -4982,7 +5209,7 @@ extension ChatPane {
                       current.canReturn(now, usage: usage, overBudget: reachedBudget(current, usage, now: now))
                 else { throw ClaudeBlock("額度或切換狀態已變更") }
             }
-            if let reason = manager.selectionBlockReason(conversationID: id, allowTransfer: true) {
+            if let reason = manager.selectionBlockReason(conversationID: id, allowTransfer: true, leaving: target == nil) {
                 throw ClaudeBlock(reason)
             }
             try ClaudeEnvironment.checkSessionOwners(sid, roots: sessionRoots(store), excluding: session.pid)
@@ -5012,37 +5239,7 @@ extension ChatPane {
                         guard try login.get() else { throw ClaudeBlock("請先登入目標帳號") }
                         try validate()
                         try manager.acceptTransferProbe(target, env: env)
-                        var destination = original
-                        destination.claudeAccountID = target
-                        let source = try store.accountTranscript(original)
-                        let dest = try store.accountTranscript(destination)
-                        try ClaudeEnvironment.checkTransferTarget(dest)
-                        _ = try env.hasHistory(sid)
-                        guard session.stopForFallback() else { throw ClaudeBlock("原程序尚未結束") }
-                        let roots = sessionRoots(store)
-                        try ClaudeEnvironment.checkSessionOwners(sid, roots: roots, excluding: nil)
-                        try ClaudeEnvironment.copyForFallback(from: source, to: dest, backupExisting: true, prunePrefix: automaticReturn) {
-                            guard let i = store.conversations.firstIndex(where: { $0.id == id }),
-                                  store.conversations[i].claudeSession == sid,
-                                  store.conversations[i].claudeAccountID == original.claudeAccountID,
-                                  !manager.scheduled(id), (try? env.hasHistory(sid)) == true,
-                                  (try? ClaudeEnvironment.checkSessionOwners(sid, roots: roots, excluding: nil)) != nil
-                            else { return false }
-                            let previous = store.conversations[i]
-                            store.conversations[i].claudeAccountID = target
-                            store.conversations[i].claudeHistoryExpected = true
-                            store.conversations[i].claudeFallbackID = automaticReturn ? original.maxTrip?.target : nil
-                            store.conversations[i].maxTrip = nil
-                            if automaticReturn { store.conversations[i].noteMove(Date()) }
-                            store.conversations[i].claudeAwaitingResume = nil
-                            guard store.saveNow() else { store.conversations[i] = previous; return false }
-                            return true
-                        }
-                        session.claudeAccountID = target
-                        inputBar.ctxStrip.usage.accountID = target
-                        fallbackButton?.removeFromSuperview()
-                        fallbackButton = nil
-                        needsLayout = true
+                        try moveClaudeHistory(original, store: store, env: env, to: target, automaticReturn: automaticReturn)
                         notice(automaticReturn ? "Max 額度已恢復，已切回預設帳號" : "已切換到「\(label)」，下一則訊息會接續這段對話。")
                         completion(nil)
                     } catch { completion(error.localizedDescription) }
@@ -5052,5 +5249,41 @@ extension ChatPane {
             switchingClaudeAccount = false
             completion(error.localizedDescription)
         }
+    }
+
+    /// 登入與狀態都確認過後，把整段對話複製到目標帳號並改綁；來源保留，任何一步失敗都不改綁。
+    func moveClaudeHistory(_ original: Conversation, store: Store, env: ClaudeEnvironment, to target: UUID?, automaticReturn: Bool) throws {
+        let manager = store.claudeAccountManager, id = original.id, sid = original.claudeSession
+        var destination = original
+        destination.claudeAccountID = target
+        let source = try store.accountTranscript(original, leaving: target == nil)
+        let dest = try store.accountTranscript(destination)
+        try ClaudeEnvironment.checkTransferTarget(dest)
+        _ = try env.hasHistory(sid)
+        guard session.stopForFallback() else { throw ClaudeBlock("原程序尚未結束") }
+        let roots = sessionRoots(store)
+        try ClaudeEnvironment.checkSessionOwners(sid, roots: roots, excluding: nil)
+        try ClaudeEnvironment.copyForFallback(from: source, to: dest, backupExisting: true, prunePrefix: automaticReturn) {
+            guard let i = store.conversations.firstIndex(where: { $0.id == id }),
+                  store.conversations[i].claudeSession == sid,
+                  store.conversations[i].claudeAccountID == original.claudeAccountID,
+                  !manager.scheduled(id), (try? env.hasHistory(sid)) == true,
+                  (try? ClaudeEnvironment.checkSessionOwners(sid, roots: roots, excluding: nil)) != nil
+            else { return false }
+            let previous = store.conversations[i]
+            store.conversations[i].claudeAccountID = target
+            store.conversations[i].claudeHistoryExpected = true
+            store.conversations[i].claudeFallbackID = automaticReturn ? original.maxTrip?.target : nil
+            store.conversations[i].maxTrip = nil
+            if automaticReturn { store.conversations[i].noteMove(Date()) }
+            store.conversations[i].claudeAwaitingResume = nil
+            guard store.saveNow() else { store.conversations[i] = previous; return false }
+            return true
+        }
+        session.claudeAccountID = target
+        inputBar.ctxStrip.usage.accountID = target
+        fallbackButton?.removeFromSuperview()
+        fallbackButton = nil
+        needsLayout = true
     }
 }

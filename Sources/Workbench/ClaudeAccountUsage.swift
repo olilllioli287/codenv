@@ -7,7 +7,22 @@ struct ClaudeUsageWindow: Equatable {
     let resetAt: Date?
     let sourceTimeZone: String?
 
-    // 僅接受完整的窗口清單，拒絕混入說明文字、部分解析或重複窗口。
+    /// 5 小時窗 0% 且沒有重置時間：還沒開始計時，或方案（例如 Ultra）沒有這個限制。
+    var isIdle: Bool { name == "session" && usedPercent == 0 && resetAt == nil }
+
+    private static var loggedUnknown: Set<String> = []
+    private static let logLock = NSLock()
+    /// 官方加了新的行：略過並記一筆（每種只記一次；只留冒號前的窗口名稱）。
+    private static func logUnknown(_ line: String) {
+        let name = line.hasPrefix("Current ") ? String(line.prefix { $0 != ":" }.prefix(60)) : "其他說明文字"
+        logLock.lock()
+        let isNew = loggedUnknown.insert(name).inserted
+        logLock.unlock()
+        if isNew { EventLog.log("用量", "Claude /usage 有不認得的行，已略過：\(name)") }
+    }
+
+    // 5 小時與每週（all models）兩行讀不懂就整份不收；其他不認得的 Current 行略過。
+    // 說明文字只有在官方開頭之後才容忍，避免把模型的回答當成用量。
     static func parse(_ text: String, now: Date) -> [Self]? {
         let pattern = #"^Current (session|week \((?:all models|Opus|Sonnet|Haiku|Fable)\)): (100|[1-9]?[0-9])% (used|remaining)(?: · (?:[0-9]+h(?: [0-9]+m)? of 5h|day [1-7] of 7))?(?: · resets ([A-Z][a-z]{2} [0-9]{1,2} at (?:1[012]|[1-9])(?::[0-5][0-9])?[ap]m) \(([^() ]+)\))?$"#
         guard text.utf8.count <= 65536, let re = try? NSRegularExpression(pattern: pattern) else { return nil }
@@ -18,12 +33,16 @@ struct ClaudeUsageWindow: Equatable {
         if let end = lines.firstIndex(of: "What's contributing to your usage?") {
             lines.removeSubrange(end...)
         }
-        if lines.first == "You are currently using your subscription to power your Claude Code usage" {
-            lines.removeFirst()
-        }
+        let official = lines.first == "You are currently using your subscription to power your Claude Code usage"
+        if official { lines.removeFirst() }
         if lines.last == "Approximate · sessions on this machine only · shares overlap" { lines.removeLast() }
         for line in lines {
-            guard let match = re.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else { return nil }
+            guard let match = re.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else {
+                let required = line.hasPrefix("Current session") || line.hasPrefix("Current week (all models)")
+                guard !required, official || line.hasPrefix("Current ") else { return nil }
+                logUnknown(line)
+                continue
+            }
             func field(_ index: Int) -> String? {
                 Range(match.range(at: index), in: line).map { String(line[$0]) }
             }

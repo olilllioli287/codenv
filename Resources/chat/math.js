@@ -33,6 +33,12 @@
     return out;
   }
 
+  // $ 開頭但其實是金額：數字後面接中文或全形標點（$5 跑、$5/月，）、結尾是標點（$5, 或 $5–；$0^-$ 這種上下標不算），或寫在數字後面（10$，20$）
+  const CJK = '[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}，。、；：！？（）「」]';
+  const AMOUNT = new RegExp('^\\d[\\d,.]*\\s*[kKmMbB]?\\s*/?\\s*' + CJK, 'u');
+  const AFTER_NUMBER = new RegExp('^(?:' + CJK + '|[,;)])', 'u');
+  const isMoney = (tex, before) => AMOUNT.test(tex) || (/^\d/.test(tex) && /(?:[,;:/(–—，。、；：（]|[^^_]-)$/.test(tex)) || (/\d/.test(before) && AFTER_NUMBER.test(tex));
+
   function protect(src) {
     const items = [];
     // 只用英數字，marked 不會改寫；原文若剛好有同名文字就換一組。
@@ -51,7 +57,8 @@
         for (let j = start; j < s.length; j++) {
           if (!display && /[\r\n]/.test(s[j])) break;
           if (!s.startsWith(close, j) || escaped(s, j)) continue;
-          if (open === '$' && (/\s/.test(s[j - 1]) || /[0-9$]/.test(s[j + 1] || '') || s[j - 1] === '$')) continue;
+          // 行內式裡不會再有 $：碰到的第一個不能當結尾，前面那個就不是數學式的開頭，不能跳過它去配更後面的
+          if (open === '$' && (/\s/.test(s[j - 1]) || /[0-9$]/.test(s[j + 1] || '') || s[j - 1] === '$' || isMoney(s.slice(start, j), s[i - 1] || ''))) break;
           end = j; break;
         }
         // 串流中的未收尾區塊整段留下，不能再拿第二個 $ 當行內開頭。

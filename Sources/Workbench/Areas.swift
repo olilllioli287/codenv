@@ -28,6 +28,12 @@ extension Store {
             for c in childGroups(of: g.id) { walk(c, depth: depth + 1, parent: g.id) }
         }
         for r in s.groups ?? [] { for c in childGroups(of: r) { walk(c, depth: 1, parent: nil) } }
+        // 沒有任何總指揮直接涵蓋、靠兜底歸過來的最上層組（例如原本的總指揮刪掉了）：底下的區也要列，不然聊天室歸這裡、區卻找不到
+        let covered = Set(sessions.filter { $0.area == nil }.flatMap { $0.groups ?? [] })
+        for g in groups where g.parentID == nil && !covered.contains(g.id) && commanderSessionID(forGroup: g.id) == s.id {
+            seen.insert(g.id)
+            for c in childGroups(of: g.id) { walk(c, depth: 1, parent: nil) }
+        }
         return out
     }
 
@@ -120,8 +126,7 @@ extension Store {
     }
 
     private func areaCaller(_ conv: String?) -> (caller: Conversation, session: SessionLayout, chief: Bool)? {
-        guard let cv = conv?.lowercased(), !cv.isEmpty,
-              let c = conversations.first(where: { $0.id.uuidString.lowercased().hasPrefix(cv) }),
+        guard let c = conversation(callerPrefix: conv),
               let s = commander(of: c.id) else { return nil }
         return (c, s, s.chief == c.id)
     }

@@ -283,6 +283,12 @@ final class Prefs: ObservableObject {
     @Published var agyEnabled: Bool { didSet { d.set(agyEnabled, forKey: "agyEnabled"); Self.syncAgyMarker(agyEnabled) } }
     /// 程式碼學習專區的預設版面（CodeLabView.Mode）：1＝上下分（below）、2＝F10 整塊換成執行畫面、3＝F10 跳出執行視窗、4＝不用 AI
     @Published var codeLabLayout: Int { didSet { d.set(codeLabLayout, forKey: "codeLabLayout") } }
+    /// 手機版（Remote/）：總開關預設關；本機埠（只聽 127.0.0.1）；對外的公開網址（Cloudflare Tunnel 之類的位址，只是設定值，程式不連外）
+    @Published var remoteEnabled: Bool { didSet { d.set(remoteEnabled, forKey: "remoteEnabled") } }
+    /// 允許手機操作「全部不問」（含 Copilot／agy 的「全都不問」）的聊天室。預設關：這種聊天室手機只能看
+    @Published var remoteAllowBypass: Bool { didSet { d.set(remoteAllowBypass, forKey: "remoteAllowBypass") } }
+    @Published var remotePort: Int { didSet { d.set(remotePort, forKey: "remotePort") } }
+    @Published var remotePublicOrigin: String { didSet { d.set(remotePublicOrigin, forKey: "remotePublicOrigin") } }
     /// 程式碼學習專區的 AI 位置：true＝左程式碼、右 AI（預設）；false＝左 AI、右程式碼（舊版）
     @Published var codeLabAIOnRight: Bool { didSet { d.set(codeLabAIOnRight, forKey: "codeLabAIOnRight") } }
 
@@ -452,6 +458,10 @@ final class Prefs: ObservableObject {
         autoImportLive = d.bool(forKey: "autoImportLive")
         allModels = d.bool(forKey: "allModels")
         codeLabLayout = Self.initialCodeLabLayout(defaults: d)
+        remoteEnabled = d.bool(forKey: "remoteEnabled")
+        remoteAllowBypass = d.bool(forKey: "remoteAllowBypass")
+        remotePort = d.object(forKey: "remotePort") as? Int ?? 8899
+        remotePublicOrigin = d.string(forKey: "remotePublicOrigin") ?? ""
         codeLabAIOnRight = Self.initialCodeLabAIOnRight(defaults: d)
         language = d.string(forKey: "language") ?? "system"
         autoCheckUpdates = d.object(forKey: "autoCheckUpdates") as? Bool ?? true
@@ -498,7 +508,7 @@ final class Prefs: ObservableObject {
 
     1. 拿 agy 的登入去開第三方軟體（例如 Claude Code、OpenCode）是違反服務條款，可能被停權。codenv 沒有這樣做：它不讀、不轉用你的登入，只是呼叫官方的 `agy -p`。
 
-    2. `agy -p` 是給「直接寫腳本和 CI」用的；把 agy 包進第三方的 coding agent 或 App，個人方案「不支援」。codenv 的 Gemini 聊天室、灰字建議、用量查詢，以及看板讓 Claude 自動派工作給 agy，都屬於這一類。
+    2. `agy -p` 是給「直接寫腳本和 CI」用的；把 agy 包進第三方的 coding agent 或 App，個人方案「不支援」。codenv 的 agy 聊天室、灰字建議、用量查詢，以及看板讓 Claude 自動派工作給 agy，都屬於這一類。
 
     FAQ 原文：
 

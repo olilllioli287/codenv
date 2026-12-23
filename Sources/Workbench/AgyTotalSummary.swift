@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 
 // MARK: - agy 帳號方案倍率（存在 appDefaults["agyPlanMultipliers"]，純邏輯可單測）
 
@@ -185,6 +185,25 @@ struct AgyTotalSummary: Equatable {
         ]
     }
 
+    /// 合計照舊算進很久沒更新、或不知道何時讀的帳號，但要說出來，免得跟全是新讀數的合計長得一樣。沒有這種帳號時回 nil。
+    static func outdatedText(_ accounts: [AgySwapAccountDisplay], now: Date) -> String? {
+        var old = 0, unknown = 0
+        for account in accounts where account.state == .live {
+            if readTimes(account).contains(where: { $0.map { now.timeIntervalSince($0) > 86400 } == true }) { old += 1 }
+            if lacksReadTime(account) { unknown += 1 }
+        }
+        let parts = [old > 0 ? L("含 \(old) 個帳號一天前的讀數") : nil, unknown > 0 ? L("含 \(unknown) 個帳號讀數時間不明") : nil].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "｜")
+    }
+
+    /// 有算進合計的窗不知道是何時讀的。帳號列與合計都用這個判斷，說法才會一致。
+    static func lacksReadTime(_ account: AgySwapAccountDisplay) -> Bool {
+        account.state == .live && readTimes(account).contains(where: { $0 == nil })
+    }
+    private static func readTimes(_ account: AgySwapAccountDisplay) -> [Date?] {
+        account.buckets.filter { fixedOrderLabels.contains($0.label) }.map { $0.sampledAt ?? account.readAt }
+    }
+
     /// 固定額度種類與順序（依 `parseAgy` / `SyrtisQuotaReader` 實際產出標籤）。
     static var fixedOrderLabels: [String] {
         let five = L("5 小時")
@@ -316,5 +335,26 @@ struct AgyTotalSummary: Equatable {
             isWeighted: isWeighted,
             rows: rows
         )
+    }
+}
+
+/// 合計的標題；提醒放在標題下方自己一行，太長就換行，不擠標題。
+struct AgyTotalHeader: View {
+    @Environment(\.uiScale) private var s
+    let title: String
+    let outdated: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2 * s) {
+            Text(title)
+                .font(InterfaceFont.swiftUIFont(size: 12 * s, weight: .semibold))
+                .foregroundStyle(.secondary)
+            if let outdated {
+                Text(outdated)
+                    .font(InterfaceFont.swiftUIFont(size: 10 * s))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
