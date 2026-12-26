@@ -95,17 +95,15 @@ codenv 一開始是個人日常工具，因此有幾個功能會用到下載包�
 
 ## agy（Google Antigravity CLI）：使用前請看
 
-agy 聊天室、灰字下一句建議、用量查詢，以及看板讓 Claude 自動派工作給 agy，都是由 codenv 呼叫 Google 的 `agy` 執行。Google 官方 FAQ（<https://antigravity.google/docs/faq/>）說明了兩件不同的事：
+agy 聊天室、灰字下一句建議、用量查詢，以及看板讓 Claude 自動派工作給 agy，都是由 codenv 呼叫 Google 官方的 `agy` 執行。Google 已更新官方 FAQ（<https://antigravity.google/docs/faq/>，2026-12-26 查證）：
 
-1. **轉用登入違反服務條款**：拿 agy 的登入去開第三方軟體（例如 Claude Code、OpenCode）屬於違反服務條款，可能被停權。codenv 沒有這樣做——它不讀、不轉用你的登入，只是呼叫官方的 `agy -p`。
+1. **允許**：執行沒有修改過的 `agy`，包括放在第三方介面裡用，或由別的工具呼叫。codenv 就是這樣做，只呼叫官方的 `agy -p`。
 
-   > Using third-party software, tools, or services to access Antigravity is a violation of our Terms of Service … Such actions can result in suspension or termination of your account.
+   > Yes, running the unmodified Antigravity CLI in headless mode (`agy -p`)—including calling it as a tool or subagent from another harness—is permitted under our Terms of Service.
 
-2. **個人方案不支援包裝進第三方 App**：`agy -p` 原本是給「直接寫腳本和 CI」用的；把 agy 包進第三方 coding agent 或 App，在個人方案下「不支援」。**codenv 的上述功能都屬於這一類。**
+2. **不允許**：把 agy 的登入憑證直接拿到第三方軟體裡用、修改或繞過 Antigravity、把它當成其他 agent 的模型代理，以及多人共用、合併或轉售個人方案。codenv 不讀、也不轉用你的登入；也請不要多人共用帳號。
 
-   > Antigravity CLI headless mode (`agy -p`) is intended for direct scripting and CI workflows. Wrapping `agy` inside third-party coding agents or applications, or automating account rotation, is not supported under consumer plans.
-
-> **風險說明**：這個功能**預設開啟**。當 codenv 偵測到你的 Mac 裝了 `agy` 時，會跳出一次性提醒卡片（按鈕為「知道了」和「前往設定」），寫明 codenv 用 agy 做哪些事、Google 個人方案不支援這種用法，以及關閉的位置；想關隨時可以到 **設定（⌘ ,）→ 對話 → agy** 關掉。實際狀況請自行查證相關文章與 Google 最新說明；**codenv 不保證你的帳號不會出事，風險由你自己承擔，也沒有做任何隱藏自己的處理。**
+> **使用提醒**：這個功能**預設開啟**。當 codenv 偵測到你的 Mac 裝了 `agy` 時，會跳出一次性提醒卡片（按鈕為「知道了」和「前往設定」），寫明 codenv 用 agy 做哪些事，以及關閉的位置。目前下載版的卡片引用的還是 Google 舊的說法（不支援這種用法），之後的版本會更正。想關隨時可以到 **設定（⌘ ,）→ 對話 → agy** 關掉。條款可能再變，請自行查看 FAQ；**codenv 無法保證你的帳號狀況，也沒有做任何隱藏自己的處理。**
 
 ## 更新提醒
 

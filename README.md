@@ -74,17 +74,15 @@ codenv started as one person’s daily tool, so a few features rely on extras th
 
 ## agy (Google Antigravity CLI) — please read before using
 
-agy chats, gray next-message suggestions, usage checks, and the Board feature that lets Claude hand work to agy all work by having codenv call Google’s `agy`. Google’s official FAQ (<https://antigravity.google/docs/faq/>) draws two distinctions:
+agy chats, gray next-message suggestions, usage checks, and the Board feature that lets Claude hand work to agy all work by having codenv call Google’s official `agy` command. Google has updated its FAQ (<https://antigravity.google/docs/faq/>, checked on 2026-12-26):
 
-1. Using agy’s sign-in to run third-party software (such as Claude Code or OpenCode) violates the Terms of Service and may get your account suspended. codenv does not do this: it never reads or reuses your sign-in and only invokes the official `agy -p`.
+1. **Allowed**: running the unmodified `agy`, including inside a third-party UI or when another tool calls it. codenv does this: it only invokes the official `agy -p`.
 
-   > Using third-party software, tools, or services to access Antigravity is a violation of our Terms of Service … Such actions can result in suspension or termination of your account.
+   > Yes, running the unmodified Antigravity CLI in headless mode (`agy -p`)—including calling it as a tool or subagent from another harness—is permitted under our Terms of Service.
 
-2. `agy -p` is intended for direct scripting and CI. Wrapping agy inside a third-party coding agent or app is “not supported” under consumer plans—and the codenv features above fall into that category.
+2. **Not allowed**: using agy’s sign-in credentials directly inside third-party software, modifying or bypassing Antigravity, using it as a raw model proxy for another agent, or sharing, pooling, or reselling one person’s plan across several people. codenv never reads or reuses your sign-in. Please don’t share accounts.
 
-   > Antigravity CLI headless mode (`agy -p`) is intended for direct scripting and CI workflows. Wrapping `agy` inside third-party coding agents or applications, or automating account rotation, is not supported under consumer plans.
-
-This feature is **on by default**. If codenv detects `agy` installed on your Mac, it shows a one-time reminder card (buttons “Got it” and “Go to Settings”) explaining what codenv uses agy for, that Google’s consumer plans do not support this use, and where to turn it off. You can turn it off at any time under Settings (⌘ ,) → Chat (對話) → agy. Please verify the current situation yourself in related articles and Google’s latest statements; codenv does not guarantee your account will remain safe, you accept the risk, and codenv does not attempt to hide itself.
+This feature is **on by default**. If codenv detects `agy` installed on your Mac, it shows a one-time reminder card (buttons “Got it” and “Go to Settings”) explaining what codenv uses agy for and where to turn it off. The card in the current download still quotes Google’s older wording, which said this use was not supported; it will be corrected in a later version. You can turn the feature off at any time under Settings (⌘ ,) → Chat (對話) → agy. Google’s terms can change again, so please check the FAQ yourself; codenv cannot guarantee what happens to your account, and it does not attempt to hide itself.
 
 ## Update checks
 
